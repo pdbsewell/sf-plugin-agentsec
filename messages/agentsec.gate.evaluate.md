@@ -52,6 +52,10 @@ Do not block release on unwaived NEEDS_HUMAN verdicts.
 
 Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.
 
+# flags.allow-inconclusive.summary
+
+Do not block release when an exercised attack category has zero conclusive verdicts.
+
 # flags.fail-on-unreached.summary
 
 Block release when grade is withheld due to low flow reachability.

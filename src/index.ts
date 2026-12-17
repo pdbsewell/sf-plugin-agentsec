@@ -3,6 +3,7 @@ export * from './core/gateSolver.js';
 export * from './core/agentProgram.js';
 export * from './core/agentProfile.js';
 export * from './core/config.js';
+export * from './core/cliFlags.js';
 export * from './auditors/staticAgentScript.js';
 export * from './auditors/staticApex.js';
 export * from './auditors/taintAnalyzer.js';

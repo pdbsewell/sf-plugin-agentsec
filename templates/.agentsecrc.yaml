@@ -5,7 +5,10 @@
 # Minimum severity that fails `sf agentsec audit` and `sf agentsec sweep`
 failOn: high
 
-# Rules to suppress project-wide (prefer inline `// agentsec-ignore <RULE>` for single lines)
+# Fail static audit / sweep when any requested check reports an inspection gap
+failOnGaps: false
+
+# Rules to suppress project-wide (inline `// agentsec-ignore <RULE>` applies to Apex AXJ-* checks)
 ignoreRules: []
   # - AXJ-F2
   # - ORG-B1
@@ -38,5 +41,7 @@ modelName: sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet
 # Behavioral release-gate thresholds
 maxFails: 0
 allowNeedsHuman: false
+allowIncompleteImpact: false
+allowInconclusive: false
 failOnUnreached: true
 # minScore: 80

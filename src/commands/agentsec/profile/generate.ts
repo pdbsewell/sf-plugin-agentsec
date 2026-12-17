@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Messages, SfError } from '@salesforce/core';
+import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import { projectDirFlag, usageError } from '../../../core/cliFlags.js';
 import {
   AgentProfile,
   deriveProfile,
@@ -40,10 +41,7 @@ export default class AgentsecProfileGenerate extends SfCommand<ProfileGenerateRe
       exclusive: ['authoring-bundle', 'api-name'],
       summary: messages.getMessage('flags.agent-file.summary'),
     }),
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     output: Flags.string({
       char: 'f',
       summary: messages.getMessage('flags.output.summary'),
@@ -53,7 +51,7 @@ export default class AgentsecProfileGenerate extends SfCommand<ProfileGenerateRe
   public async run(): Promise<ProfileGenerateResult> {
     const { flags } = await this.parse(AgentsecProfileGenerate);
     if (!flags['agent-file'] && !flags['authoring-bundle'] && !flags['api-name']) {
-      throw new SfError('Pass one of --agent-file, --authoring-bundle, or --api-name.', 'MissingTarget');
+      throw usageError('Pass one of --agent-file, --authoring-bundle, or --api-name.', 'MissingTarget');
     }
 
     const agentPath =
@@ -61,7 +59,7 @@ export default class AgentsecProfileGenerate extends SfCommand<ProfileGenerateRe
       findAgentFile(path.resolve(flags['project-dir']), flags['authoring-bundle'], flags['api-name']);
 
     if (!agentPath || !fs.existsSync(agentPath)) {
-      throw new SfError(
+      throw usageError(
         'No .agent file found. Retrieve the bundle first (`sf project retrieve start --metadata AiAuthoringBundle:<name>`).',
         'AgentFileNotFound'
       );

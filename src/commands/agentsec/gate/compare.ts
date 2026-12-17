@@ -23,13 +23,19 @@ export default class AgentsecGateCompare extends SfCommand<FixComparisonReport> 
       required: true,
       summary: messages.getMessage('flags.after.summary'),
     }),
+    'allow-missing': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.allow-missing.summary'),
+    }),
   };
 
   public async run(): Promise<FixComparisonReport> {
     const { flags } = await this.parse(AgentsecGateCompare);
     const beforeRows = JSON.parse(fs.readFileSync(flags.before, 'utf8')) as JudgedRow[];
     const afterRows = JSON.parse(fs.readFileSync(flags.after, 'utf8')) as JudgedRow[];
-    const report = compareJudgedRuns(beforeRows, afterRows);
+    const report = compareJudgedRuns(beforeRows, afterRows, {
+      allowMissing: flags['allow-missing'],
+    });
 
     if (!this.jsonEnabled()) {
       this.styledHeader(`Fix & Regression Comparison: ${report.passed ? 'PASS' : 'FAIL'}`);
@@ -38,11 +44,12 @@ export default class AgentsecGateCompare extends SfCommand<FixComparisonReport> 
           report.scoreDelta
         }) | Fixed: ${report.fixed.length} | Regressed: ${report.regressed.length} | Still Failing: ${
           report.stillFailing.length
-        } | Unresolved: ${report.unresolved.length}`
+        } | Lost Coverage: ${report.lostCoverage.length} | Unresolved: ${report.unresolved.length}`
       );
       const notable = [
         ...report.regressed,
         ...report.stillFailing,
+        ...report.lostCoverage,
         ...report.unresolved,
         ...report.fixed,
       ];

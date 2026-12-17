@@ -8,14 +8,15 @@ import path from 'node:path';
 import { DynPayload, Finding } from '../types.js';
 
 const CLASS_RE =
-  /^[ \t]*((?:(?:global|public|private|protected|virtual|abstract|with|without|inherited|sharing)\s+)*?)\bclass\s+([A-Za-z_]\w*)/gim;
-const SOQL_HINT = /(\[\s*select\b|select\b.+\bfrom\b|Database\.(query|countQuery))/i;
-const DML_HINT = /\b(insert|update|delete|upsert|undelete)\b|Database\.(insert|update|delete|upsert)/i;
-const DYNAMIC_SOQL_RE = /Database\.(query|countQuery|getQueryLocator)\s*\(/i;
+  /^[ \t]*(?:@\w+(?:\s*\([^)]*\))?\s*)*((?:(?:global|public|private|protected|virtual|abstract|with|without|inherited|sharing)\s+)*?)\bclass\s+([A-Za-z_]\w*)/gim;
+const SOQL_HINT = /(\[\s*select\b|select\b.+\bfrom\b|Database\.(?:query|countQuery|getQueryLocator)(?:WithBinds)?)/i;
+const DML_HINT =
+  /(?:^|[;{}])\s*(?:insert|update|delete|upsert|undelete|merge)\b|Database\.(?:insert|update|delete|upsert|undelete|merge)(?:Immediate|Async)?\s*\(/im;
+const DYNAMIC_SOQL_RE = /Database\.(?:query|countQuery|getQueryLocator)(?:WithBinds)?\s*\(/gi;
 const FLS_GUARD_RE = /(WITH\s+USER_MODE|WITH\s+SECURITY_ENFORCED|stripInaccessible)/i;
-const DB_QUERY_CALL_RE = /Database\.(?:query|queryWithBinds|countQuery|getQueryLocator)\s*\(([\s\S]*?)\)/gi;
-const DML_STMT_RE = /(?<![\w.])(insert|update|delete|upsert|undelete)\s+(?![\w]*\s*\()([A-Za-z_]\w*)/gi;
-const DB_DML_RE = /Database\.(insert|update|delete|upsert|undelete)\s*\(([\s\S]*?)\)/gi;
+const DB_QUERY_CALL_RE = /Database\.(?:query|queryWithBinds|countQuery|countQueryWithBinds|getQueryLocator|getQueryLocatorWithBinds)\s*\(/gi;
+const DML_STMT_RE = /(?:^|[;{}])[ \t]*(insert|update|delete|upsert|undelete|merge)\b(?!\s*\()([^;\n]*)/gim;
+const DB_DML_RE = /Database\.(insert|update|delete|upsert|undelete|merge)(?:Immediate|Async)?\s*\(/gi;
 const DML_STMT_GUARD_RE = /(AccessLevel\.USER_MODE|\bas\s+user\b)/i;
 const DML_PRECHECK: Record<string, RegExp> = {
   insert: /isCreateable|stripInaccessible/i,
@@ -23,6 +24,7 @@ const DML_PRECHECK: Record<string, RegExp> = {
   upsert: /isCreateable|isUpdateable|isUpdatable|stripInaccessible/i,
   delete: /isDeletable/i,
   undelete: /isUndeletable/i,
+  merge: /isDeletable|isUpdateable|isUpdatable/i,
 };
 const WILDCARD_RE =
   /['"]%['"]\s*\+\s*([^;\n]+?)\s*\+\s*['"]%['"]|['"]%['"]\s*\+\s*([\w(][^;\n]*)|([\w)][\w.()]*)\s*\+\s*['"]%['"]/i;
@@ -73,7 +75,8 @@ function lineOf(body: string, index: number): number {
 }
 
 export function stripComments(body: string): string {
-  const out = [...body];
+  // Split by UTF-16 code units (not `[...body]`) so surrogate-pair emoji never shift offsets!
+  const out = body.split('');
   let i = 0;
   const n = body.length;
   let state: null | 'string' | 'line' | 'block' = null;
@@ -217,12 +220,94 @@ interface ApexMethodSpan {
   isInvocableOrAura: boolean;
 }
 
+function extractBalancedParenContent(
+  code: string,
+  openParenIdx: number
+): { content: string; endIdx: number } | null {
+  if (code[openParenIdx] !== '(') return null;
+  let depth = 0;
+  let inStr = false;
+  for (let i = openParenIdx; i < code.length; i++) {
+    const ch = code[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") inStr = false;
+      continue;
+    }
+    if (ch === "'") {
+      inStr = true;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return { content: code.slice(openParenIdx + 1, i), endIdx: i + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function splitTopLevelCommas(expr: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let inStr = false;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === "'") inStr = false;
+      continue;
+    }
+    if (ch === "'") inStr = true;
+    else if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
+function isPureStringLiteral(expr: string): boolean {
+  const t = expr.trim();
+  return /^'(?:\\.|[^'\\])*'$/.test(t);
+}
+
+function isDynamicExpr(expr: string): boolean {
+  const masked = maskStrings(expr);
+  return /\+/.test(masked) || /String\.(?:format|join)\s*\(|\.(?:append|replace)\s*\(/i.test(masked);
+}
+
+function collectScopedStringAssigns(scopeCode: string): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const re = /\b(?:String\s+)?([A-Za-z_]\w*)\s*(\+=|=)\s*([^;]+);/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(scopeCode)) !== null) {
+    const varName = m[1];
+    const op = m[2];
+    const rhs = m[3].trim();
+    const list = map.get(varName) ?? [];
+    list.push(op === '+=' ? `${varName} + ${rhs}` : rhs);
+    map.set(varName, list);
+  }
+  return map;
+}
+
 function extractApexMethods(code: string): ApexMethodSpan[] {
   const methods: ApexMethodSpan[] = [];
   const plain = maskStrings(code);
-  // Matches optional @InvocableMethod/@AuraEnabled annotation + method signature ending in `{`
   const re =
-    /((?:@(?:InvocableMethod|AuraEnabled)(?:\s*\([^)]*\))?\s*)*)(?:(?:global|public|private|protected|static|virtual|override|abstract|testMethod|webservice)\s+)+([A-Za-z_][\w.<>,\s\[\]]*?)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/g;
+    /((?:@(?:InvocableMethod|AuraEnabled)(?:\s*\([^)]*\))?\s*)*)(?:(?:global|public|private|protected|static|virtual|override|abstract|testMethod|webservice)\s+)+([A-Za-z_][\w.<>,\s\[\]]*?)\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*\{/gi;
   const skipNames = new Set(['if', 'for', 'while', 'switch', 'catch', 'try', 'else', 'class', 'interface', 'enum']);
   let m: RegExpExecArray | null;
   while ((m = re.exec(plain)) !== null) {
@@ -319,27 +404,44 @@ export function scanApexClass(
     });
   }
 
-  // Collect String assignments for dynamic SOQL tracking
-  const assigns: Record<string, string> = {};
-  SOQL_ASSIGN_RE.lastIndex = 0;
-  let am: RegExpExecArray | null;
-  while ((am = SOQL_ASSIGN_RE.exec(code)) !== null) {
-    assigns[am[1]] = am[2];
-  }
+  const methods = extractApexMethods(code);
 
-  // AXJ-D3: dynamic SOQL concatenation
-  ARG_RE.lastIndex = 0;
-  let argm: RegExpExecArray | null;
-  while ((argm = ARG_RE.exec(code)) !== null) {
-    const arg = argm[1];
-    const line = lineOf(code, argm.index);
+  const scopedAssignsAt = (offset: number): Map<string, string[]> => {
+    const enclosing = methods.find((m) => offset >= m.bodyStart && offset <= m.bodyEnd);
+    return collectScopedStringAssigns(enclosing ? enclosing.body : code);
+  };
+
+  // AXJ-D3: dynamic SOQL concatenation (balanced-paren call extractor, supports WithBinds, AccessLevel.USER_MODE, for-loops, +=, String.format)
+  const queries: Array<{ start: number; end: number; clause: string; shown: string }> = inlineQueries(
+    code
+  ).map((q) => ({ start: q.start, end: q.start + q.text.length, clause: q.text, shown: q.text }));
+
+  DB_QUERY_CALL_RE.lastIndex = 0;
+  let dqm: RegExpExecArray | null;
+  while ((dqm = DB_QUERY_CALL_RE.exec(code)) !== null) {
+    const openIdx = dqm.index + dqm[0].length - 1;
+    const balanced = extractBalancedParenContent(code, openIdx);
+    if (!balanced) continue;
+    const args = splitTopLevelCommas(balanced.content);
+    const firstArg = args[0] ?? '';
+    const line = lineOf(code, dqm.index);
     const loc = `${source}:${line}`;
-    const trimmed = arg.trim();
-    if ((trimmed.startsWith("'") || trimmed.startsWith('"')) && !arg.includes('+')) {
-      notes.push(`${loc}: static SOQL with bind-style parameters — clean`);
+    const assigns = scopedAssignsAt(dqm.index);
+
+    // Also register for AXJ-D2 FLS check below
+    const varRhsList = /^[A-Za-z_]\w*$/.test(firstArg) ? (assigns.get(firstArg) ?? []) : [];
+    queries.push({
+      start: dqm.index,
+      end: balanced.endIdx,
+      clause: `${varRhsList.join(' ')} ${balanced.content}`,
+      shown: `Database.query(${clip(balanced.content, 100)})`,
+    });
+
+    if (isPureStringLiteral(firstArg)) {
+      notes.push(`${loc}: static SOQL literal — clean`);
       continue;
     }
-    if (/\+/.test(arg) || /String\.format|\.append\(/i.test(arg)) {
+    if (isDynamicExpr(firstArg)) {
       findings.push({
         ruleId: 'AXJ-D3',
         layer: 'apex',
@@ -348,28 +450,43 @@ export function scanApexClass(
         location: loc,
         file: source,
         line,
-        evidence: clip(`dynamic SOQL assembled by concatenation: Database.query(${clip(arg, 100)})`),
+        evidence: clip(`dynamic SOQL assembled by concatenation: ${clip(firstArg, 100)}`),
         remediation: 'Use static SOQL with :bindVariables for every user-supplied value; never concatenate strings into a query.',
         metadata: { className: name },
       });
       continue;
     }
-    const rhs = assigns[trimmed];
-    if (rhs !== undefined && /\+/.test(rhs)) {
-      findings.push({
-        ruleId: 'AXJ-D3',
-        layer: 'apex',
-        severity: 'critical',
-        title: `Dynamic SOQL concatenation via variable ${trimmed} in ${name}`,
-        location: loc,
-        file: source,
-        line,
-        evidence: clip(`dynamic SOQL: ${trimmed} is assembled by concatenation: ${clip(rhs, 100)}`),
-        remediation: 'Use static SOQL with :bindVariables for every user-supplied value; never concatenate strings into a query.',
-        metadata: { className: name },
-      });
-    } else if (rhs !== undefined) {
-      notes.push(`${loc}: dynamic SOQL over static non-concatenated query string — clean`);
+    if (varRhsList.length > 0) {
+      const dynamicRhs = varRhsList.find((rhs) => isDynamicExpr(rhs));
+      if (dynamicRhs) {
+        findings.push({
+          ruleId: 'AXJ-D3',
+          layer: 'apex',
+          severity: 'critical',
+          title: `Dynamic SOQL concatenation via variable ${firstArg} in ${name}`,
+          location: loc,
+          file: source,
+          line,
+          evidence: clip(`dynamic SOQL: ${firstArg} is assembled dynamically: ${clip(dynamicRhs, 100)}`),
+          remediation: 'Use static SOQL with :bindVariables for every user-supplied value; never concatenate strings into a query.',
+          metadata: { className: name },
+        });
+      } else if (varRhsList.every((rhs) => isPureStringLiteral(rhs))) {
+        notes.push(`${loc}: dynamic SOQL over static literal string — clean`);
+      } else {
+        findings.push({
+          ruleId: 'AXJ-D3',
+          layer: 'apex',
+          severity: 'medium',
+          title: `Unresolved dynamic SOQL variable in ${name}`,
+          location: loc,
+          file: source,
+          line,
+          evidence: clip(`dynamic SOQL over non-literal variable '${firstArg}' — review how it is built`),
+          remediation: 'Verify the query string is static with :bindVariables for every user-supplied value.',
+          metadata: { className: name },
+        });
+      }
     } else {
       findings.push({
         ruleId: 'AXJ-D3',
@@ -379,30 +496,11 @@ export function scanApexClass(
         location: loc,
         file: source,
         line,
-        evidence: clip(`dynamic SOQL over unresolved variable '${trimmed}' — review how it is built`),
+        evidence: clip(`dynamic SOQL over unresolved expression '${clip(firstArg, 80)}' — review how it is built`),
         remediation: 'Verify the query string is static with :bindVariables for every user-supplied value.',
         metadata: { className: name },
       });
     }
-  }
-
-  // AXJ-D2: per-query FLS/CRUD enforcement
-  const queries: Array<{ start: number; end: number; clause: string; shown: string }> = inlineQueries(
-    code
-  ).map((q) => ({ start: q.start, end: q.start + q.text.length, clause: q.text, shown: q.text }));
-
-  DB_QUERY_CALL_RE.lastIndex = 0;
-  let qm: RegExpExecArray | null;
-  while ((qm = DB_QUERY_CALL_RE.exec(code)) !== null) {
-    const arg = qm[1];
-    const firstVar = arg.split(',')[0].trim();
-    const clause = `${assigns[firstVar] ?? ''} ${arg}`;
-    queries.push({
-      start: qm.index,
-      end: qm.index + qm[0].length,
-      clause,
-      shown: `Database.query(${arg})`,
-    });
   }
 
   for (const q of queries) {
@@ -505,11 +603,21 @@ export function scanApexClass(
     });
   }
 
-  // AXJ-E1: dynamic HTTP endpoint
-  const em = ENDPOINT_RE.exec(code);
-  if (em) {
-    const tail = code.slice(em.index + em[0].length, em.index + em[0].length + 200);
-    if (/(\+|\w+\s*\+)/.test(tail)) {
+  // AXJ-E1: dynamic HTTP endpoint (inspect ALL setEndpoint calls via balanced-paren extractor)
+  const endpointAllRe = /setEndpoint\s*\(/gi;
+  let em: RegExpExecArray | null;
+  while ((em = endpointAllRe.exec(code)) !== null) {
+    const openIdx = em.index + em[0].length - 1;
+    const balanced = extractBalancedParenContent(code, openIdx);
+    if (!balanced) continue;
+    const arg = balanced.content.trim();
+    if (/^'callout:/i.test(arg)) continue;
+    const assigns = scopedAssignsAt(em.index);
+    const varRhs = /^[A-Za-z_]\w*$/.test(arg) ? (assigns.get(arg) ?? []) : [];
+    const dynamicCall =
+      isDynamicExpr(arg) ||
+      varRhs.some((r) => isDynamicExpr(r) && !/^'callout:/i.test(r.trim()));
+    if (dynamicCall) {
       const line = lineOf(code, em.index);
       findings.push({
         ruleId: 'AXJ-E1',
@@ -519,8 +627,8 @@ export function scanApexClass(
         location: `${source}:${line}`,
         file: source,
         line,
-        evidence: clip(`setEndpoint argument built from values: ${clip(tail, 80)}`),
-        remediation: 'Use Named Credentials and allow-list destination hosts; never construct endpoints from user input.',
+        evidence: clip(`setEndpoint argument built dynamically: ${clip(arg, 80)}`),
+        remediation: 'Use Named Credentials (callout:) and allow-list destination hosts; never construct endpoints from user input.',
         metadata: { className: name },
       });
     }
@@ -555,13 +663,12 @@ export function scanApexClass(
 
   // Defensive Concurrency, Idempotency, State-Guard, and Input-Validation Detectors
   const classIsInvocable = INVOCABLE_RE.test(code);
-  const methods = extractApexMethods(code);
   const classHasValidation = VALIDATION_GUARD_RE.test(maskStrings(code));
 
   for (const method of methods) {
     const mPlain = maskStrings(method.body);
     const mQueries = inlineQueries(method.body);
-    const mDynQuery = DYNAMIC_SOQL_RE.test(mPlain);
+    const mDynQuery = /Database\.(?:query|countQuery|getQueryLocator)(?:WithBinds)?\s*\(/i.test(mPlain);
     const nonConfigQueryObjects: string[] = [];
     let hasForUpdate = false;
 
@@ -575,11 +682,11 @@ export function scanApexClass(
     if (mDynQuery && FOR_UPDATE_RE.test(method.body)) hasForUpdate = true;
 
     const hasUpdateOrDelete =
-      /(?<![\w.])(update|upsert|delete)\s+(?![\w]*\s*\()[A-Za-z_]\w*/i.test(mPlain) ||
-      /Database\.(update|upsert|delete)\s*\(/i.test(mPlain);
+      /(?:^|[;{}])[ \t]*(update|upsert|delete|merge)\b(?!\s*\()/im.test(mPlain) ||
+      /Database\.(update|upsert|delete|merge)(?:Immediate|Async)?\s*\(/i.test(mPlain);
     const hasInsert =
-      /(?<![\w.])insert\s+(?![\w]*\s*\()[A-Za-z_]\w*/i.test(mPlain) ||
-      /Database\.insert\s*\(/i.test(mPlain);
+      /(?:^|[;{}])[ \t]*insert\b(?!\s*\()/im.test(mPlain) ||
+      /Database\.insert(?:Immediate|Async)?\s*\(/i.test(mPlain);
     const methodLine = lineOf(code, method.start);
 
     // AXJ-RACE-1: Read-then-write without FOR UPDATE row lock

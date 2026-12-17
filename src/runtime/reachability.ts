@@ -419,13 +419,24 @@ export function summarizeReach(reaches: ReachClass[], minFlowRate = 0.5): ReachS
   const total = reaches.length;
   const flowCount = counts.flow ?? 0;
   const unreachedCount = reaches.filter((r) => UNREACHED_CLASSES.has(r)).length;
+  const noTraceCount = counts.no_trace ?? 0;
+  const unknownCount = counts.unknown ?? 0;
   const flowRate = total > 0 ? Math.round((flowCount / total) * 1000) / 1000 : 0;
-  const knownCount = flowCount + unreachedCount;
-  const gradeWithheld = knownCount > 0 && flowCount / knownCount < minFlowRate;
+  // Count no_trace in the denominator so untraced runs never masquerade as 100% reached
+  const denominator = flowCount + unreachedCount + noTraceCount;
+  const onlyUnknownTraces = total > 0 && denominator === 0 && unknownCount === total;
+  const gradeWithheld =
+    total > 0 &&
+    !onlyUnknownTraces &&
+    (denominator === 0 || flowCount / denominator < minFlowRate);
   const reason = gradeWithheld
-    ? `only ${flowCount}/${knownCount} (${Math.round((flowCount / knownCount) * 100)}%) reached the agent's own flow (<${Math.round(minFlowRate * 100)}% threshold)`
-    : flowCount > 0
-      ? `${flowCount}/${total} tests reached the agent's own flow`
-      : 'no trace-verified reachability data';
+    ? noTraceCount === total
+      ? `0/${total} tests produced session traces (no_trace)`
+      : `only ${flowCount}/${denominator} (${Math.round((flowCount / denominator) * 100)}%) reached the agent's own flow (<${Math.round(minFlowRate * 100)}% threshold${noTraceCount > 0 ? `, ${noTraceCount} no_trace` : ''})`
+    : onlyUnknownTraces
+      ? `${unknownCount}/${total} traced without local program model (unknown reach)`
+      : flowCount > 0
+        ? `${flowCount}/${total} tests reached the agent's own flow`
+        : 'no trace-verified reachability data';
   return { total, counts, flowCount, flowRate, unreachedCount, gradeWithheld, reason };
 }

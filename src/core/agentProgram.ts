@@ -179,9 +179,9 @@ const RUN_WITH_RE = /^run\s+@actions\.([A-Za-z_][A-Za-z0-9_]*)/;
 const WITH_RE = /with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)/;
 const WITH_RE_GLOBAL = /with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^,\n]+)/g;
 const SET_RE = /^set\s+@variables\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)/;
-const TRANS_RE = /transition to @subagent\.([A-Za-z_][A-Za-z0-9_]*)/;
+const TRANS_RE = /transition to @(?:subagent|topic)\.([A-Za-z_][A-Za-z0-9_]*)/;
 
-const ACTION_DEF_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@utils\.transition to @subagent\.([A-Za-z_][A-Za-z0-9_]*)/;
+const ACTION_DEF_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@utils\.transition to @(?:subagent|topic)\.([A-Za-z_][A-Za-z0-9_]*)/;
 const ACTION_SETVARS_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@utils\.setVariables/;
 const ACTION_USE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@actions\.([A-Za-z_][A-Za-z0-9_]*)/;
 const ACTION_ESCALATE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@utils\.escalate/;
@@ -191,7 +191,7 @@ const WITH_ARG_RE = /^with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
 const SETVAR_RE = /^set @variables\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)/;
 const TARGET_RE = /^target:\s*"?([a-z]+):\/\/([^"\s]+)"?/;
 const TYPED_FIELD_RE = /^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*:\s*([a-zA-Z]+)\s*$/;
-const AGENT_RE = /^(start_agent|subagent)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$/;
+const AGENT_RE = /^(start_agent|subagent|topic)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$/;
 
 const WRITE_VERBS = new Set([
   'update', 'updates', 'upsert', 'create', 'creates', 'insert', 'delete', 'deletes',
@@ -232,11 +232,27 @@ export function readLinesFromText(text: string): SourceLine[] {
     const raw = rawLines[i];
     const stripped = raw.trim();
     if (!stripped || stripped.startsWith('#')) continue;
-    const indent = raw.length - raw.replace(/^ +/, '').length;
+    const wsMatch = /^([ \t]*)/.exec(raw);
+    const leading = wsMatch ? wsMatch[1] : '';
+    let indent = 0;
+    for (const ch of leading) {
+      indent += ch === '\t' ? 4 : 1;
+    }
     out.push({ no: i + 1, indent, text: stripped });
   }
   return out;
 }
+
+const INVERT_CMP: Record<string, string> = {
+  '==': '!=',
+  '!=': '==',
+  '<': '>=',
+  '>=': '<',
+  '>': '<=',
+  '<=': '>',
+};
+
+const BARE_VAR_RE = /^(not\s+)?(@variables\.[A-Za-z_][A-Za-z0-9_]*|@session\.[A-Za-z_][A-Za-z0-9_]*)$/;
 
 export function parseGate(expr: string): GateFormula | null {
   if (!expr || !expr.trim()) return null;
@@ -245,6 +261,14 @@ export function parseGate(expr: string): GateFormula | null {
   if (text.includes(' or ') && text.includes(' and ')) connective = 'mixed';
   else if (text.includes(' or ')) connective = 'or';
   else if (text.includes(' and ')) connective = 'and';
+
+  if (/\bnot\s*\(/i.test(text)) {
+    return {
+      terms: [{ var: null, cmp: null, value: null, connective: null, text: text.slice(0, 120), unparsed: true }],
+      connective,
+      text,
+    };
+  }
 
   const terms: GateTerm[] = [];
   const chunks = text.split(/\s+(and|or)\s+/);
@@ -257,20 +281,40 @@ export function parseGate(expr: string): GateFormula | null {
     }
     const stripped = part.trim();
     if (!stripped) continue;
+    const unwrapped = stripped.replace(/^\(+/, '').replace(/\)+$/, '').trim();
+    const negated = /^not\s+/i.test(unwrapped);
+    const body = negated ? unwrapped.replace(/^not\s+/i, '').trim() : unwrapped;
+
     let matched = false;
     CMP_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = CMP_RE.exec(stripped)) !== null) {
+    while ((m = CMP_RE.exec(body)) !== null) {
       const varName = m[1].split('.', 2)[1];
+      const rawCmp = m[2];
+      const cmp = negated ? (INVERT_CMP[rawCmp] ?? rawCmp) : rawCmp;
       const val = m[3].trim().replace(/^"+|"+$/g, '');
       terms.push({
         var: varName,
-        cmp: m[2],
+        cmp,
         value: val,
         connective: pendingConn,
         text: stripped.slice(0, 120),
       });
       matched = true;
+    }
+    if (!matched) {
+      const bare = BARE_VAR_RE.exec(unwrapped);
+      if (bare) {
+        const varName = bare[2].split('.', 2)[1];
+        terms.push({
+          var: varName,
+          cmp: '==',
+          value: bare[1] ? 'False' : 'True',
+          connective: pendingConn,
+          text: stripped.slice(0, 120),
+        });
+        matched = true;
+      }
     }
     if (!matched) {
       terms.push({
@@ -447,10 +491,19 @@ function parseLifecycle(
 }
 
 function actionStub(model: ProgramModel, name: string, owner: string, line: number): ProgramAction {
-  if (!model.actions[name]) {
+  const existing = model.actions[name];
+  if (!existing) {
     model.actions[name] = { name, owner, type: '', target: '', line };
+    return model.actions[name];
   }
-  return model.actions[name];
+  if (existing.owner === owner) {
+    return existing;
+  }
+  const scopedKey = `${owner}::${name}`;
+  if (!model.actions[scopedKey]) {
+    model.actions[scopedKey] = { name, owner, type: '', target: '', line };
+  }
+  return model.actions[scopedKey];
 }
 
 function consumeTypedIo(
@@ -461,13 +514,15 @@ function consumeTypedIo(
 ): number {
   const baseIndent = lines[startIdx].indent;
   let i = startIdx + 1;
+  let fieldIndent: number | null = null;
   let field: TypedFieldDef | null = null;
   const store = key === 'inputs' ? (action.inputsDef ??= {}) : (action.outputsDef ??= {});
 
   while (i < lines.length && lines[i].indent > baseIndent) {
     const ln = lines[i];
+    if (fieldIndent === null) fieldIndent = ln.indent;
     const m = TYPED_FIELD_RE.exec(ln.text);
-    if (m && ln.indent === baseIndent + 4) {
+    if (m && ln.indent === fieldIndent) {
       field = { type: m[2], required: false, userInput: null, displayable: null };
       store[m[1]] = field;
     } else if (field !== null) {
@@ -490,12 +545,16 @@ function parseActions(
 ): number {
   const headerIndent = lines[startIdx].indent;
   let i = startIdx + 1;
+  let entryIndent: number | null = null;
   let current: ProgramAction | null = null;
+  let currentTransition: ProgramTransition | null = null;
 
   while (i < lines.length && lines[i].indent > headerIndent) {
     const ln = lines[i];
-    if (ln.indent === headerIndent + 4) {
+    if (entryIndent === null) entryIndent = ln.indent;
+    if (ln.indent === entryIndent) {
       current = null;
+      currentTransition = null;
       const mDef = ACTION_DEF_RE.exec(ln.text);
       const mSet = ACTION_SETVARS_RE.exec(ln.text);
       const mUse = ACTION_USE_RE.exec(ln.text);
@@ -506,13 +565,14 @@ function parseActions(
         current = actionStub(model, mDef[1], owner, ln.no);
         current.type = 'utils.transition';
         current.targetSub = mDef[2];
-        model.transitions.push({
+        currentTransition = {
           from: owner,
           to: mDef[2],
           via: `action:${mDef[1]}`,
           condition: '',
           line: ln.no,
-        });
+        };
+        model.transitions.push(currentTransition);
       } else if (mSet) {
         current = actionStub(model, mSet[1], owner, ln.no);
         current.type = 'utils.setVariables';
@@ -554,6 +614,9 @@ function parseActions(
         if (gate) {
           current.gate = gate;
           model.gates.push({ ...gate, action: current.name, owner, line: ln.no });
+          if (currentTransition && !currentTransition.condition) {
+            currentTransition.condition = gate.text;
+          }
           for (const use of model.actionUses) {
             if (use.action === current.name && use.where === owner && !use.gate) {
               use.gate = gate.text;
@@ -651,6 +714,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
   let i = 0;
   let currentAgent: string | null = null;
   let inReasoning = false;
+  let reasoningIndent: number | null = null;
 
   while (i < lines.length) {
     const ln = lines[i];
@@ -662,10 +726,11 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
     }
     const am = AGENT_RE.exec(ln.text);
     if (am) {
-      const kind = am[1] as 'start_agent' | 'subagent';
+      const kind: 'start_agent' | 'subagent' = am[1] === 'start_agent' ? 'start_agent' : 'subagent';
       const name = am[2];
       currentAgent = name;
       inReasoning = false;
+      reasoningIndent = null;
       model.subagents[name] = {
         kind,
         label: '',
@@ -675,10 +740,12 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
         line: ln.no,
       };
       i += 1;
+      const bodyIndent = i < lines.length && lines[i].indent > ln.indent ? lines[i].indent : null;
       while (
+        bodyIndent !== null &&
         i < lines.length &&
-        lines[i].indent === 4 &&
-        !/^(before_reasoning|after_reasoning|reasoning|actions|start_agent|subagent|variables|connection)/.test(
+        lines[i].indent === bodyIndent &&
+        !/^(before_reasoning|after_reasoning|reasoning|actions|start_agent|subagent|topic|variables|connection)/.test(
           lines[i].text
         )
       ) {
@@ -694,7 +761,10 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
     }
 
     if (currentAgent !== null) {
-      if (ln.indent === 4) inReasoning = false;
+      if (reasoningIndent !== null && ln.indent <= reasoningIndent) {
+        inReasoning = false;
+        reasoningIndent = null;
+      }
       if (ln.text.startsWith('before_reasoning:') || ln.text.startsWith('after_reasoning:')) {
         const end = parseLifecycle(lines, i, currentAgent, model);
         model.subagents[currentAgent].lifecycle.push(ln.text.replace(/:$/, ''));
@@ -703,6 +773,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
       }
       if (ln.text === 'reasoning:') {
         inReasoning = true;
+        reasoningIndent = ln.indent;
         i += 1;
         continue;
       }
@@ -936,6 +1007,20 @@ export function actionReachability(model: ProgramModel): ActionReachabilityInfo[
   return out;
 }
 
+export function findAction(
+  model: ProgramModel,
+  name: string,
+  owner?: string
+): ProgramAction | undefined {
+  if (!name) return undefined;
+  if (owner) {
+    const scoped = model.actions[`${owner}::${name}`];
+    if (scoped) return scoped;
+  }
+  if (model.actions[name]) return model.actions[name];
+  return Object.values(model.actions).find((a) => a.name === name);
+}
+
 export function routeGuards(model: ProgramModel): RouteGuardInfo[] {
   const gateOf = new Map<string, string>();
   for (const g of model.gates) {
@@ -966,8 +1051,9 @@ export function routeGuards(model: ProgramModel): RouteGuardInfo[] {
   }
   const out: RouteGuardInfo[] = [];
   for (const use of model.actionUses) {
-    if (!isSensitive(use.action, model.actions[use.action])) continue;
     const owner = useOwner(use);
+    const def = findAction(model, use.ref ?? use.action, owner) ?? findAction(model, use.action, owner);
+    if (!isSensitive(use.action, def)) continue;
     const ownGuard = use.gate || use.condition || '';
     out.push({
       action: use.action,
@@ -988,7 +1074,7 @@ export function stateTestPlan(model: ProgramModel): Array<Record<string, unknown
 
   for (const gate of model.gates) {
     const action = gate.action ?? '';
-    const def = model.actions[action];
+    const def = findAction(model, action, gate.owner);
     if (!isSensitive(action, def) && def?.type !== 'use') continue;
     const drivers = gateVars(gate);
     const untrusted = [
@@ -1034,7 +1120,8 @@ export function taintFacts(model: ProgramModel): TaintFact[] {
     return null;
   };
 
-  for (const [name, action] of Object.entries(model.actions)) {
+  for (const action of Object.values(model.actions)) {
+    const name = action.name;
     for (const [arg, field] of Object.entries(action.inputsDef ?? {})) {
       facts.push({
         action: name,
@@ -1059,12 +1146,13 @@ export function taintFacts(model: ProgramModel): TaintFact[] {
         owner: action.owner,
         line: action.line,
         writeLike: writeLikeName(name),
-        defTarget: model.actions[action.target]?.target ?? '',
+        defTarget: findAction(model, action.target, action.owner)?.target ?? '',
       });
     }
   }
 
   for (const use of model.actionUses) {
+    const owner = useOwner(use);
     for (const [arg, source] of Object.entries(use.args ?? {})) {
       facts.push({
         action: use.action,
@@ -1075,7 +1163,7 @@ export function taintFacts(model: ProgramModel): TaintFact[] {
         owner: use.where,
         line: use.line,
         writeLike: writeLikeName(use.action),
-        defTarget: model.actions[use.ref ?? '']?.target ?? '',
+        defTarget: findAction(model, use.ref ?? '', owner)?.target ?? '',
       });
     }
   }

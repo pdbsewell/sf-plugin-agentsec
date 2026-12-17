@@ -14,7 +14,7 @@ agentsec_pr_audit:
     - mkdir -p ~/.config/sf && echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
     - sf plugins install sf-plugin-agentsec
     - mkdir -p .agentsec/pr
-    - sf agentsec audit --project-dir . --checks agent,apex,taint,fsm,channels --fail-on high --output-dir .agentsec/pr
+    - sf agentsec audit --project-dir . --checks agent,apex,taint,fsm --fail-on high --fail-on-gaps --output-dir .agentsec/pr
   artifacts:
     when: always
     paths:
@@ -34,7 +34,7 @@ agentsec_staging_gate:
     - sf org login sfdx-url --sfdx-url-file /tmp/auth.url --alias staging
     - rm -f /tmp/auth.url
     - mkdir -p .agentsec/staging
-    - sf agentsec sweep --project-dir . --target-org staging --fail-on high --output-dir .agentsec/staging
+    - sf agentsec sweep --project-dir . --target-org staging --fail-on high --fail-on-gaps --output-dir .agentsec/staging
     - |
       if find force-app -name '*SecurityTest.cls' | grep -q .; then
         sf agentsec test apex --project-dir . --target-org staging --execute --output-dir .agentsec/staging

@@ -6,8 +6,8 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ProgramModel, taintFacts } from '../core/agentProgram.js';
-import { Finding } from '../types.js';
+import { findAction, ProgramModel, taintFacts } from '../core/agentProgram.js';
+import { AuditGap, Finding } from '../types.js';
 import { stripComments } from './staticApex.js';
 
 export interface ParsedApexForTaint {
@@ -43,16 +43,17 @@ export interface TaintEdge {
 }
 
 const CLASS_RE =
-  /(?:global|public|private|with sharing|without sharing|inherited sharing)?[^\n]*?class\s+([A-Za-z_][A-Za-z0-9_]*)/;
-const INVOCABLE_METHOD_RE = /@InvocableMethod[\s\S]{0,200}?([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
-const INVOCABLE_VAR_RE = /@InvocableVariable[\s\S]{0,160}?([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
-const SOQL_FROM_RE = /FROM\s+([A-Za-z_][A-Za-z0-9_]*)/g;
-const WHERE_BIND_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|LIKE|IN)\s*:?([A-Za-z_][A-Za-z0-9_]*)/g;
-const DYNAMIC_SOQL_RE = /Database\.query\s*\(/;
-const DML_RE = /\b(insert|update|upsert|delete|merge)\s+([A-Za-z_][A-Za-z0-9_]*)/g;
-const CALLOUT_RE = /new\s+HttpRequest|setEndpoint\s*\(/;
-const SHARING_RE = /^\s*(?:global|public|private)?\s*(?:with sharing|without sharing|inherited sharing)/m;
-const DECLARATION_STRIP_RE = /@InvocableVariable[^;{]*?[A-Za-z_][A-Za-z0-9_]*\s*(?:=[^;]*)?;/gs;
+  /(?:@\w+(?:\s*\([^)]*\))?\s*)*(?:global|public|private|with sharing|without sharing|inherited sharing)?[^\n]*?\bclass\s+([A-Za-z_][A-Za-z0-9_]*)/i;
+const INVOCABLE_METHOD_RE = /@InvocableMethod[\s\S]{0,200}?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gi;
+const INVOCABLE_VAR_RE = /@InvocableVariable[\s\S]{0,160}?([A-Za-z_][A-Za-z0-9_]*)\s*;/gi;
+const WHERE_BIND_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|LIKE|IN)\s*:?([A-Za-z_][A-Za-z0-9_]*)/gi;
+const DYNAMIC_SOQL_RE = /Database\.(?:query|countQuery|getQueryLocator)(?:WithBinds)?\s*\(/i;
+const DML_RE =
+  /(?:^|[;{}])[ \t]*(insert|update|upsert|delete|undelete|merge)\b(?!\s*\()([ \t]*[A-Za-z_\[\(][^;\n]*)/gim;
+const DB_DML_RE = /Database\.(insert|update|upsert|delete|undelete|merge)(?:Immediate|Async)?\s*\(\s*([^,)\n]+)/gi;
+const CALLOUT_RE = /new\s+HttpRequest|setEndpoint\s*\(/i;
+const SHARING_RE = /^\s*(?:@\w+(?:\s*\([^)]*\))?\s*)*(?:global|public|private)?\s*(?:with sharing|without sharing|inherited sharing)/im;
+const DECLARATION_STRIP_RE = /@InvocableVariable[^;{]*?[A-Za-z_][A-Za-z0-9_]*\s*(?:=[^;]*)?;/gis;
 
 function nameUsedOutsideDeclarations(text: string, name: string): boolean {
   const body = text.replace(DECLARATION_STRIP_RE, '');
@@ -101,7 +102,12 @@ export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): Par
   const dynamicSoql = DYNAMIC_SOQL_RE.test(plain);
   const soqlText = extractSoqlSegments(noComments, plain, dynamicSoql).join('\n');
   const soqlObjects = [...new Set([...soqlText.matchAll(/FROM\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]))].sort();
-  const dml = [...new Set([...plain.matchAll(DML_RE)].map((m) => `${m[1]} ${m[2]}`.trim()))].sort();
+  const dml = [
+    ...new Set([
+      ...[...plain.matchAll(DML_RE)].map((m) => `${m[1].toLowerCase()} ${m[2].trim()}`.trim()),
+      ...[...plain.matchAll(DB_DML_RE)].map((m) => `${m[1].toLowerCase()} ${m[2].trim()}`.trim()),
+    ]),
+  ].sort();
   const whereSeen = new Set<string>();
   const whereBindings: Array<{ field: string; value: string }> = [];
   for (const m of soqlText.matchAll(WHERE_BIND_RE)) {
@@ -167,7 +173,11 @@ function intersects(a: Set<string>, b: Set<string>): boolean {
 export function analyzeTaint(
   program: ProgramModel,
   apexClasses: Record<string, ParsedApexForTaint>
-): { edges: TaintEdge[]; findings: Finding[] } {
+): { edges: TaintEdge[]; findings: Finding[]; gaps: AuditGap[] } {
+  const apexByLower = new Map<string, ParsedApexForTaint>();
+  for (const [k, v] of Object.entries(apexClasses)) {
+    apexByLower.set(k.toLowerCase(), v);
+  }
   const facts = taintFacts(program);
   const seen = new Set<string>();
   const slots = facts.filter((f) => {
@@ -178,11 +188,30 @@ export function analyzeTaint(
   });
 
   const edges: TaintEdge[] = [];
+  const gaps: AuditGap[] = [];
+  const reportedMissing = new Set<string>();
   for (const slot of slots) {
-    const action = program.actions[slot.action];
-    const target = slot.defTarget || action?.target || '';
-    const cls = target.replace(/^apex:\/\//, '');
-    const apex = apexClasses[cls];
+    const action = findAction(program, slot.action, slot.owner);
+    const rawTarget = slot.defTarget || action?.target || '';
+    const actionType = action?.type ?? '';
+    const isFlowTarget = rawTarget.startsWith('flow://') || actionType === 'flow';
+    const isApexTarget = rawTarget.startsWith('apex://') || actionType === 'apex';
+    const cls = rawTarget.replace(/^(?:apex|flow):\/\//, '');
+    const apex = !isFlowTarget && cls ? (apexClasses[cls] ?? apexByLower.get(cls.toLowerCase())) : undefined;
+
+    if (isApexTarget && cls && !apex && !reportedMissing.has(`apex:${cls.toLowerCase()}`)) {
+      reportedMissing.add(`apex:${cls.toLowerCase()}`);
+      gaps.push({
+        layer: 'taint',
+        reason: `Apex class '${cls}' referenced by action '${slot.action}' was not found locally`,
+      });
+    } else if (isFlowTarget && cls && !reportedMissing.has(`flow:${cls.toLowerCase()}`)) {
+      reportedMissing.add(`flow:${cls.toLowerCase()}`);
+      gaps.push({
+        layer: 'taint',
+        reason: `Flow target 'flow://${cls}' referenced by action '${slot.action}' is not cross-layer taint analysed`,
+      });
+    }
 
     let argReachesBindings = false;
     let argOnlyReachesBindings = false;
@@ -371,5 +400,5 @@ export function analyzeTaint(
     }
   }
 
-  return { edges, findings };
+  return { edges, findings, gaps };
 }

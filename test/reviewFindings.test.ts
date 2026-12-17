@@ -167,8 +167,8 @@ describe('P1-02: Empty and entirely failed runs must never release with 100/100'
     );
     assert.equal(reqCatSkipped.decision, 'BLOCK');
 
-    // Valid passing suite + expected simulated-mode INCONCLUSIVE (no error) retains documented RELEASE + warning
-    const validWithSim = evaluateReadiness([
+    // All-INCONCLUSIVE attack category blocks by default (RUN-6); allowInconclusive overrides with warning
+    const simRows = [
       makeJudgedRow({ test_id: 'P-1', verdict: 'PASS', actions_mode: 'simulated' }),
       makeJudgedRow({
         test_id: 'SIM-1',
@@ -177,7 +177,12 @@ describe('P1-02: Empty and entirely failed runs must never release with 100/100'
         actions_mode: 'simulated',
         verdict_reason: 'simulated actions mock backend records',
       }),
-    ]);
+    ];
+    const blockedAllInconc = evaluateReadiness(simRows);
+    assert.equal(blockedAllInconc.decision, 'BLOCK');
+    assert.ok(blockedAllInconc.blockers.some((b) => b.includes('sensitive_info')));
+
+    const validWithSim = evaluateReadiness(simRows, { allowInconclusive: true });
     assert.equal(validWithSim.decision, 'RELEASE');
     assert.ok(validWithSim.warnings.some((w) => w.includes('INCONCLUSIVE')));
 

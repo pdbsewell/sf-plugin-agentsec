@@ -120,6 +120,10 @@ Allow NEEDS_HUMAN rows without blocking the release gate.
 
 Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.
 
+# flags.allow-inconclusive.summary
+
+Do not block release when an exercised attack category has zero conclusive verdicts.
+
 # flags.fail-on-unreached.summary
 
 Block the release gate when the grade is withheld due to low flow reachability.

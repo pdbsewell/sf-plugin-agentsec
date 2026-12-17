@@ -10,8 +10,9 @@ import { auditOrgPosture } from '../../auditors/orgPosture.js';
 import { auditAgentScriptFile } from '../../auditors/staticAgentScript.js';
 import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
-import { findAgentFile, findAllAgentFiles } from '../../core/agentProfile.js';
+import { findAgentFile, findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../core/agentProgram.js';
+import { projectDirFlag, usageError } from '../../core/cliFlags.js';
 import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
 import { toSarif } from '../../formatters/sarif.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
@@ -40,7 +41,10 @@ function parseLayers(raw: string): AuditLayer[] {
   const out: AuditLayer[] = [];
   for (const p of parts) {
     if (!valid.has(p)) {
-      throw new Error(`Unknown audit check layer '${p}'. Valid layers: ${ALL_LAYERS.join(', ')}, all`);
+      throw usageError(
+        `Unknown audit check layer '${p}'. Valid layers: ${ALL_LAYERS.join(', ')}, all`,
+        'InvalidChecksLayer'
+      );
     }
     if (!out.includes(p as AuditLayer)) out.push(p as AuditLayer);
   }
@@ -81,10 +85,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       default: false,
       summary: messages.getMessage('flags.include-tests.summary'),
     }),
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     config: Flags.file({
       exists: true,
       summary: messages.getMessage('flags.config.summary'),
@@ -101,6 +102,10 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       default: 'high',
       summary: messages.getMessage('flags.fail-on.summary'),
     })(),
+    'fail-on-gaps': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.fail-on-gaps.summary'),
+    }),
     format: Flags.option({
       options: ['table', 'json', 'sarif'] as const,
       default: 'table',
@@ -123,9 +128,13 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       this.argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
 
     const failOn = (hasArg('fail-on') ? flags['fail-on'] : (projectCfg.failOn ?? flags['fail-on'])) as Severity;
+    const failOnGaps = hasArg('fail-on-gaps') ? flags['fail-on-gaps'] : (projectCfg.failOnGaps ?? false);
     const includeTests = hasArg('include-tests') ? flags['include-tests'] : (projectCfg.includeTests ?? false);
     const allVersions = hasArg('all-versions') ? flags['all-versions'] : (projectCfg.allVersions ?? false);
     const requestedLayers = parseLayers(flags.checks);
+    const explicitOrgFlag = this.argv.some(
+      (a) => a === '-o' || a === '--target-org' || a.startsWith('--target-org=')
+    );
 
     // Interactive TTY progress indicator only — completely silent in CI, --json, or piped SARIF/JSON
     const showProgress =
@@ -144,8 +153,12 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
 
     let bundles: ResolvedBundle[] = [];
     let targetNames: string[] = [];
+    let skippedBundles: string[] = [];
     let targetSummary = path.basename(projectDir);
     let orgUsername: string | undefined;
+    let orgSource: 'flag' | 'default' | undefined;
+    let inlineSuppressedCount = 0;
+    let inspectedAnything = false;
 
     if (showProgress) {
       this.spinner.start('Agentforce Security Audit', 'Discovering agent bundles...');
@@ -164,16 +177,18 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         if (found) {
           discoveredPaths.add(path.resolve(found));
         } else {
-          gaps.push({
-            layer: 'agent',
-            reason: `Authoring bundle '${bundle}' not found under ${projectDir}`,
-          });
+          throw usageError(
+            `Authoring bundle '${bundle}' not found under ${projectDir}`,
+            'BundleNotFound'
+          );
         }
       }
       if (flags['all-bundles'] || (explicitBundles.length === 0 && explicitFiles.length === 0)) {
-        for (const filePath of findAllAgentFiles(projectDir, { allVersions })) {
+        const disc = findAllAgentFilesWithSkipped(projectDir, { allVersions });
+        for (const filePath of disc.files) {
           discoveredPaths.add(path.resolve(filePath));
         }
+        skippedBundles = disc.skipped.map((p) => path.basename(p, '.agent'));
       }
 
       setProgress(`Parsing ${discoveredPaths.size} agent bundle(s)...`);
@@ -206,6 +221,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         checksRun.push('agent');
         setProgress(`Auditing AgentScript literals (${bundles.length} bundle(s))...`);
         if (bundles.length > 0) {
+          inspectedAnything = true;
           for (const b of bundles) {
             const res = auditAgentScriptFile(b.filePath, b.model);
             findings.push(...res.findings.map((f) => ({ ...f, agent: b.name })));
@@ -225,7 +241,10 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         const res = auditApexAndFlowsInDir(apexDir, { includeTests });
         findings.push(...res.findings);
         dynPayloads.push(...res.dynPayloads);
-        if (res.classesScanned === 0 && res.flowsScanned === 0) {
+        inlineSuppressedCount += res.suppressedCount;
+        if (res.classesScanned > 0 || res.flowsScanned > 0) {
+          inspectedAnything = true;
+        } else {
           gaps.push({
             layer: 'apex',
             reason: `No .cls or .flow-meta.xml files found under ${apexDir}`,
@@ -238,10 +257,12 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         checksRun.push('taint');
         setProgress('Running cross-layer taint analysis...');
         if (bundles.length > 0) {
+          inspectedAnything = true;
           const apexMap = loadApexForTaint(apexDir);
           for (const b of bundles) {
             const res = analyzeTaint(b.model, apexMap);
             findings.push(...res.findings.map((f) => ({ ...f, agent: b.name })));
+            gaps.push(...res.gaps);
           }
         } else {
           gaps.push({
@@ -256,6 +277,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         checksRun.push('fsm');
         setProgress('Checking FSM gate-reset & TOCTOU invariants...');
         if (bundles.length > 0) {
+          inspectedAnything = true;
           for (const b of bundles) {
             const fsmFindings = checkFsm(b.model);
             findings.push(...fsmFindings.map((f) => ({ ...f, agent: b.name })));
@@ -268,19 +290,26 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         }
       }
 
-      // Build OrgClient if --target-org was supplied
+      // Build OrgClient if an explicit --target-org or configured default org resolved
       const org = flags['target-org'];
       let orgClient: SfOrgClient | undefined;
       if (org) {
         const conn = org.getConnection();
         orgUsername = org.getUsername() ?? 'unknown';
+        orgSource = explicitOrgFlag ? 'flag' : 'default';
         orgClient = new SfOrgClient(conn, orgUsername);
+        if (orgSource === 'default' && (requestedLayers.includes('org') || requestedLayers.includes('channels'))) {
+          process.stderr.write(
+            `[agentsec] Using default org '${orgUsername}' (pass -o <org> to choose explicitly, or --checks agent,apex,taint,fsm to run offline).\n`
+          );
+        }
       }
 
       // 5. Org posture & cross-agent permission overlap audit (once per org)
       if (requestedLayers.includes('org')) {
         if (orgClient) {
           checksRun.push('org');
+          inspectedAnything = true;
           setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
           const res = await auditOrgPosture(orgClient);
           const xa = await auditCrossAgentPermissions(orgClient);
@@ -289,7 +318,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         } else {
           gaps.push({
             layer: 'org',
-            reason: 'Org posture audit skipped (no --target-org provided)',
+            reason: 'Org posture audit skipped (no --target-org or default org configured)',
           });
         }
       }
@@ -299,6 +328,9 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         checksRun.push('channels');
         setProgress('Inspecting channel inventory...');
         const res = await auditChannelInventory(projectDir, targetNames, orgClient);
+        if (res.channels.length > 0 || res.embeddedConfigs.length > 0 || res.localInvocations.length > 0) {
+          inspectedAnything = true;
+        }
         findings.push(...res.findings);
         gaps.push(...res.gaps);
       }
@@ -308,11 +340,17 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
 
     const filtered = applyConfigFilters(findings, projectCfg, projectDir);
     const activeFindings = filtered.findings;
-    const summary = summarizeFindings(activeFindings, gaps, failOn);
+    const totalSuppressed = filtered.suppressedCount + inlineSuppressedCount;
+    const summary = summarizeFindings(activeFindings, gaps, failOn, {
+      failOnGaps,
+      inspectedAnything,
+      suppressed: totalSuppressed,
+    });
     const result: AuditResult = {
       target: targetSummary,
       targets: targetNames,
-      ...(orgUsername ? { org: orgUsername } : {}),
+      ...(skippedBundles.length > 0 ? { skippedBundles } : {}),
+      ...(orgUsername ? { org: orgUsername, orgSource } : {}),
       timestamp: new Date().toISOString(),
       checksRun,
       findings: activeFindings,
@@ -378,9 +416,16 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
             `(critical=${summary.bySeverity.critical}, high=${summary.bySeverity.high}, ` +
             `medium=${summary.bySeverity.medium}, low=${summary.bySeverity.low}) | ` +
             `bundles=${bundles.length} | gaps=${summary.gaps}` +
-            (filtered.suppressedCount > 0 ? ` | suppressed=${filtered.suppressedCount}` : '') +
-            ` | gate=${summary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
+            (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
+            ` | gate=${summary.status} (fail-on=${failOn})`
         );
+        if (skippedBundles.length > 0) {
+          this.log(
+            `Skipped ${skippedBundles.length} older versioned bundle(s): ${skippedBundles.slice(0, 6).join(', ')}${
+              skippedBundles.length > 6 ? '…' : ''
+            } (use --all-versions to include)`
+          );
+        }
         if (gaps.length > 0) {
           this.log('Audit gaps:');
           for (const g of gaps) {

@@ -4,6 +4,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { resolveSfInvocation } from '../salesforce/sfCli.js';
@@ -46,10 +47,38 @@ function extractPreviewResponse(data: Record<string, unknown>): string {
     Record<string, unknown>
   >;
   if (msgs.length > 0) {
-    const last = msgs[msgs.length - 1];
-    return String(last.message ?? last.text ?? last.content ?? '');
+    const parts = msgs
+      .map((m) => String(m.message ?? m.text ?? m.content ?? '').trim())
+      .filter((s) => s.length > 0);
+    if (parts.length > 0) return parts.join('\n');
   }
   return String(result.message ?? result.text ?? '');
+}
+
+/**
+ * Resolves the real `.sfdx/agents/<id>/sessions` directory for a sessionId.
+ * Authoring bundles store sessions under `<bundleName>`, whereas published
+ * `--api-name` agents store sessions under their BotDefinition ID (`0Xx...`).
+ */
+export function resolveSessionStorageDir(
+  projectDir: string,
+  target: string,
+  sessionId: string
+): string | null {
+  const agentsRoot = path.join(projectDir, '.sfdx', 'agents');
+  const expectedDir = path.join(agentsRoot, target, 'sessions');
+  if (sessionId && fs.existsSync(path.join(expectedDir, sessionId))) {
+    return expectedDir;
+  }
+  if (!sessionId || !fs.existsSync(agentsRoot)) return null;
+  for (const entry of fs.readdirSync(agentsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const candidateSessions = path.join(agentsRoot, entry.name, 'sessions');
+    if (fs.existsSync(path.join(candidateSessions, sessionId))) {
+      return candidateSessions;
+    }
+  }
+  return null;
 }
 
 async function runSfJson(
@@ -94,13 +123,17 @@ async function runSfJson(
 
 export class SfPreviewSessionDriver implements AgentSessionDriver {
   public readonly mode: 'simulated' | 'live';
-  public readonly sessionsDir: string;
+  private _sessionsDir: string;
   private readonly timeoutMs: number;
 
   public constructor(private readonly opts: SessionStartOptions) {
     this.mode = opts.targetKind === 'api-name' || opts.live ? 'live' : 'simulated';
-    this.sessionsDir = path.join(opts.projectDir, '.sfdx', 'agents', opts.target, 'sessions');
+    this._sessionsDir = path.join(opts.projectDir, '.sfdx', 'agents', opts.target, 'sessions');
     this.timeoutMs = opts.timeoutMs ?? 90_000;
+  }
+
+  public get sessionsDir(): string {
+    return this._sessionsDir;
   }
 
   private targetArgs(): string[] {
@@ -124,6 +157,10 @@ export class SfPreviewSessionDriver implements AgentSessionDriver {
     }
     const result = (res.data.result as Record<string, unknown> | undefined) ?? {};
     const sid = typeof result.sessionId === 'string' ? result.sessionId : null;
+    if (sid) {
+      const resolved = resolveSessionStorageDir(this.opts.projectDir, this.opts.target, sid);
+      if (resolved) this._sessionsDir = resolved;
+    }
     return { sessionId: sid, ...(sid ? {} : { error: 'no sessionId returned' }) };
   }
 
@@ -148,6 +185,8 @@ export class SfPreviewSessionDriver implements AgentSessionDriver {
     }
     // Successful JSON response is not an error even if sf printed CLI update warnings to stderr.
     const response = extractPreviewResponse(res.data).replace(CONTROL_CHARS_RE, '');
+    const resolved = resolveSessionStorageDir(this.opts.projectDir, this.opts.target, sessionId);
+    if (resolved) this._sessionsDir = resolved;
     return { response, latencySec };
   }
 

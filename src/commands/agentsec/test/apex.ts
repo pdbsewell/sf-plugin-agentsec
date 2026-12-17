@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Messages, SfError } from '@salesforce/core';
+import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import { projectDirFlag, usageError } from '../../../core/cliFlags.js';
 import {
   apexReportToJunitXml,
   ApexSecurityTestReport,
@@ -20,10 +21,7 @@ export default class AgentsecTestApex extends SfCommand<ApexSecurityTestReport> 
 
   public static readonly flags = {
     'target-org': Flags.optionalOrg(),
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     'tests-dir': Flags.directory({
       summary: messages.getMessage('flags.tests-dir.summary'),
     }),
@@ -56,7 +54,7 @@ export default class AgentsecTestApex extends SfCommand<ApexSecurityTestReport> 
         : discoverSecurityTestClasses(testsDir);
 
     if (classNames.length === 0) {
-      throw new SfError(
+      throw usageError(
         `No *SecurityTest.cls classes found under ${testsDir}. Pass --class <ApexTestClass> or run \`sf agentsec test scaffold --write\`.`,
         'NoApexSecurityTests'
       );
@@ -84,7 +82,7 @@ export default class AgentsecTestApex extends SfCommand<ApexSecurityTestReport> 
     }
 
     if (!orgUsername) {
-      throw new SfError(
+      throw usageError(
         'Running Apex tests with --execute requires -o / --target-org.',
         'TargetOrgRequired'
       );

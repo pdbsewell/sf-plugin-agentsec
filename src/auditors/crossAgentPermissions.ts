@@ -115,8 +115,12 @@ export async function auditCrossAgentPermissions(
         if (psId) set.add(psId);
         guestPsByName.set(name, set);
       }
-    } catch {
-      // Fallback below handles orgs/mocks without Assignee.UserType filter support
+    } catch (err) {
+      gaps.push({
+        layer: 'org',
+        reason: 'guest permission-set assignments could not be read; custom guest permission sets not checked',
+        detail: err instanceof Error ? err.message : String(err),
+      });
     }
 
     // Supplement with User + IsOwnedByProfile lookup so every active Guest user is accounted for

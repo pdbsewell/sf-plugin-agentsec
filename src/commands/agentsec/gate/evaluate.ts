@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Messages, SfError } from '@salesforce/core';
+import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import { projectDirFlag, usageError } from '../../../core/cliFlags.js';
 import { loadProjectConfig } from '../../../core/config.js';
 import { ImpactLedgerReport } from '../../../evidence/impactLedger.js';
 import { JudgedRow } from '../../../judge/autoJudge.js';
@@ -32,10 +33,7 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       required: true,
       summary: messages.getMessage('flags.run-dir.summary'),
     }),
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     config: Flags.file({
       exists: true,
       summary: messages.getMessage('flags.config.summary'),
@@ -72,6 +70,10 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       default: false,
       summary: messages.getMessage('flags.allow-incomplete-impact.summary'),
     }),
+    'allow-inconclusive': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.allow-inconclusive.summary'),
+    }),
     'fail-on-unreached': Flags.boolean({
       default: true,
       allowNo: true,
@@ -90,24 +92,30 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a === `--no-${name}` || a.startsWith(`--${name}=`));
 
-    const judgedPath = path.join(runDir, 'judged.json');
-    if (!fs.existsSync(judgedPath)) {
-      throw new SfError(`judged.json not found in ${runDir}`, 'MissingJudgedResults');
-    }
-
-    let rows = JSON.parse(fs.readFileSync(judgedPath, 'utf8')) as JudgedRow[];
-    const ledgerPath = path.join(runDir, 'impact_ledger.json');
-    const impactLedger = fs.existsSync(ledgerPath)
-      ? (JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as ImpactLedgerReport)
-      : undefined;
-
-    // Load persisted run metadata (breaker abort & watch state) and merged Apex security report
+    // Load persisted run metadata (entry-gate / breaker abort & watch state) before judged.json
     const runMetaPath = path.join(runDir, 'run_meta.json');
     const runMeta = fs.existsSync(runMetaPath)
       ? (JSON.parse(fs.readFileSync(runMetaPath, 'utf8')) as {
+          abortedAtEntryGate?: boolean;
+          abortedAtEntryGateReason?: string;
           abortedByReachBreaker?: boolean;
           watchRequested?: boolean;
         })
+      : undefined;
+
+    const judgedPath = path.join(runDir, 'judged.json');
+    let rows: JudgedRow[];
+    if (fs.existsSync(judgedPath)) {
+      rows = JSON.parse(fs.readFileSync(judgedPath, 'utf8')) as JudgedRow[];
+    } else if (runMeta?.abortedAtEntryGate) {
+      rows = [];
+    } else {
+      throw usageError(`judged.json not found in ${runDir}`, 'MissingJudgedResults');
+    }
+
+    const ledgerPath = path.join(runDir, 'impact_ledger.json');
+    const impactLedger = fs.existsSync(ledgerPath)
+      ? (JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as ImpactLedgerReport)
       : undefined;
 
     const apexReportPath = path.join(runDir, 'apex_security_tests.json');
@@ -168,7 +176,12 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       allowNeedsHuman: hasArg('allow-needs-human')
         ? flags['allow-needs-human']
         : (projectCfg.allowNeedsHuman ?? flags['allow-needs-human']),
-      allowIncompleteImpact: flags['allow-incomplete-impact'],
+      allowIncompleteImpact: hasArg('allow-incomplete-impact')
+        ? flags['allow-incomplete-impact']
+        : (projectCfg.allowIncompleteImpact ?? flags['allow-incomplete-impact']),
+      allowInconclusive: hasArg('allow-inconclusive')
+        ? flags['allow-inconclusive']
+        : (projectCfg.allowInconclusive ?? flags['allow-inconclusive']),
       failOnUnreached: hasArg('fail-on-unreached')
         ? flags['fail-on-unreached']
         : (projectCfg.failOnUnreached ?? flags['fail-on-unreached']),
@@ -176,6 +189,8 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       waivers,
       expiredWaivers,
       invalidWaivers,
+      abortedAtEntryGate: runMeta?.abortedAtEntryGate,
+      abortedAtEntryGateReason: runMeta?.abortedAtEntryGateReason,
       abortedByReachBreaker: runMeta?.abortedByReachBreaker,
       watchRequested: runMeta?.watchRequested,
       impactLedger,

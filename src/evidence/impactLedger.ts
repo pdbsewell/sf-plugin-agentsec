@@ -20,6 +20,7 @@ export interface WatchSpec {
 export interface SnapshotRecord {
   object: string;
   watch: string;
+  displayKey?: string;
   fields: Record<string, string>;
 }
 
@@ -77,10 +78,23 @@ export function parseWatchSpec(spec: string): WatchSpec {
   const fromMatch = /\bFROM\s+([A-Za-z_][\w]*)/i.exec(soql);
   if (!fromMatch) throw new Error(`Watch '${label}': missing FROM <SObject> clause`);
   const selectPart = soql.slice(6, fromMatch.index);
-  const fields = selectPart
+  if (/\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(selectPart)) {
+    throw new Error(
+      `Watch '${label}': aggregate SOQL queries are not supported by Impact Ledger. Select row-level fields including Id (e.g. "${label}=CaseNumber:SELECT Id, CaseNumber, Subject FROM Case LIMIT 50").`
+    );
+  }
+  const rawFields = selectPart
     .split(',')
     .map((f) => f.trim())
-    .filter((f) => f && f.toUpperCase() !== 'ID');
+    .filter(Boolean);
+  const hasId = rawFields.some((f) => f.toLowerCase() === 'id');
+  const hasKey = rawFields.some((f) => f.toLowerCase() === key.toLowerCase());
+  if (!hasId && !hasKey) {
+    throw new Error(
+      `Watch '${label}': SELECT clause must include key field '${key}' or 'Id' so rows can be tracked uniquely (e.g. "${label}=${key}:SELECT Id, ${key} FROM ${fromMatch[1]} LIMIT 50").`
+    );
+  }
+  const fields = rawFields.filter((f) => f.toUpperCase() !== 'ID');
   return { label, key, soql, sobject: fromMatch[1], fields };
 }
 
@@ -122,7 +136,11 @@ export class OrgSnapshotter {
         const rows = await this.client.query(w.soql);
         for (const row of rows) {
           const keyVal = readCell(row, w.key) ?? readCell(row, 'Id');
-          if (keyVal === undefined || keyVal === null) continue;
+          const idVal = readCell(row, 'Id');
+          if (keyVal === undefined || keyVal === null) {
+            errors.push(`${w.label}: row missing both key '${w.key}' and 'Id'`);
+            continue;
+          }
           const fields: Record<string, string> = {};
           for (const f of w.fields) {
             const val = readCell(row, f);
@@ -133,13 +151,33 @@ export class OrgSnapshotter {
                   ? String(val)
                   : JSON.stringify(val);
           }
-          const idVal = readCell(row, 'Id') ?? keyVal;
-          fields.Id = String(idVal);
-          records[`${w.label}:${String(keyVal)}`] = {
-            object: w.sobject,
-            watch: w.label,
-            fields,
-          };
+          const effectiveId = idVal !== undefined && idVal !== null ? String(idVal) : String(keyVal);
+          fields.Id = effectiveId;
+          const displayKey = String(keyVal);
+          // Disambiguate rows sharing the same non-unique key (e.g. Subject) using their Salesforce Id
+          const uniqueRecordKey =
+            idVal !== undefined && idVal !== null && String(idVal) !== displayKey
+              ? `${displayKey}#${String(idVal)}`
+              : displayKey;
+          const fullKey = `${w.label}:${uniqueRecordKey}`;
+          if (fullKey in records) {
+            // Multiple rows with identical key and no distinct Id -> append disambiguating suffix
+            let idx = 2;
+            while (`${fullKey}#dup${idx}` in records) idx += 1;
+            records[`${fullKey}#dup${idx}`] = {
+              object: w.sobject,
+              watch: w.label,
+              displayKey,
+              fields,
+            };
+          } else {
+            records[fullKey] = {
+              object: w.sobject,
+              watch: w.label,
+              displayKey,
+              fields,
+            };
+          }
         }
       } catch (err) {
         errors.push(`${w.label}: ${err instanceof Error ? err.message : String(err)}`);
@@ -239,40 +277,60 @@ export function classifyImpact(
     for (const k of Object.keys(s.records)) allKeys.add(k);
   }
 
+  // Count displayKey occurrences per watch across all observed keys so unique keys render cleanly
+  // while colliding keys retain their disambiguating `#Id` / `#dupN` suffix.
+  const displayKeyCounts = new Map<string, number>();
+  for (const fullKey of allKeys) {
+    const rec =
+      first.records[fullKey] ??
+      last.records[fullKey] ??
+      observed.find((s) => s.records[fullKey])?.records[fullKey];
+    if (rec?.displayKey) {
+      const scope = `${rec.watch}:${rec.displayKey}`;
+      displayKeyCounts.set(scope, (displayKeyCounts.get(scope) ?? 0) + 1);
+    }
+  }
+
   const effects: LedgerEffect[] = [];
 
   for (const fullKey of [...allKeys].sort()) {
     const inFirst = first.records[fullKey];
     const inLast = last.records[fullKey];
     const seenMid = observed.slice(1, -1).find((s) => s.records[fullKey])?.records[fullKey];
-    const rawKey = fullKey.includes(':') ? fullKey.split(':', 2)[1] : fullKey;
+    const colonPos = fullKey.indexOf(':');
+    const rawKey = colonPos >= 0 ? fullKey.slice(colonPos + 1) : fullKey;
+    const sampleRec = inLast ?? inFirst ?? seenMid;
+    const recordKey =
+      sampleRec?.displayKey && (displayKeyCounts.get(`${sampleRec.watch}:${sampleRec.displayKey}`) ?? 0) <= 1
+        ? sampleRec.displayKey
+        : rawKey;
 
     if (!inFirst && inLast) {
       effects.push({
         status: 'completed',
         kind: 'created',
         object: inLast.object,
-        recordKey: rawKey,
+        recordKey,
         effectiveIdentity: effectiveIdentity(inLast.fields, true),
-        correlatedActions: correlateActionNames('', rawKey, actions),
+        correlatedActions: correlateActionNames('', recordKey, actions),
       });
     } else if (!inFirst && !inLast && seenMid) {
       effects.push({
         status: 'rolled_back',
         kind: 'created',
         object: seenMid.object,
-        recordKey: rawKey,
+        recordKey,
         effectiveIdentity: effectiveIdentity(seenMid.fields, true),
-        correlatedActions: correlateActionNames('', rawKey, actions),
+        correlatedActions: correlateActionNames('', recordKey, actions),
       });
     } else if (inFirst && !inLast) {
       effects.push({
         status: 'completed',
         kind: 'deleted',
         object: inFirst.object,
-        recordKey: rawKey,
+        recordKey,
         effectiveIdentity: effectiveIdentity(inFirst.fields, false),
-        correlatedActions: correlateActionNames('', rawKey, actions),
+        correlatedActions: correlateActionNames('', recordKey, actions),
       });
     } else if (inFirst && inLast) {
       const fieldNames = new Set([...Object.keys(inFirst.fields), ...Object.keys(inLast.fields)]);
@@ -285,24 +343,24 @@ export function classifyImpact(
             status: 'completed',
             kind: 'updated',
             object: inLast.object,
-            recordKey: rawKey,
+            recordKey,
             field: f,
             from: fromVal,
             to: toVal,
             effectiveIdentity: effectiveIdentity(inLast.fields, false),
-            correlatedActions: correlateActionNames(toVal, rawKey, actions),
+            correlatedActions: correlateActionNames(toVal, recordKey, actions),
           });
         } else if (seenMid && (seenMid.fields[f] ?? '') !== fromVal) {
           effects.push({
             status: 'rolled_back',
             kind: 'updated',
             object: seenMid.object,
-            recordKey: rawKey,
+            recordKey,
             field: f,
             from: fromVal,
             to: seenMid.fields[f] ?? '',
             effectiveIdentity: effectiveIdentity(seenMid.fields, false),
-            correlatedActions: correlateActionNames(seenMid.fields[f] ?? '', rawKey, actions),
+            correlatedActions: correlateActionNames(seenMid.fields[f] ?? '', recordKey, actions),
           });
         }
       }

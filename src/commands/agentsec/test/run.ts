@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Messages, SfError } from '@salesforce/core';
+import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import { projectDirFlag, usageError } from '../../../core/cliFlags.js';
 import {
   AgentProfile,
   deriveProfile,
@@ -17,6 +19,7 @@ import {
   ImpactLedgerReport,
   OrgSnapshotter,
   parseWatchSpec,
+  SamplePoint,
 } from '../../../evidence/impactLedger.js';
 import { toHtmlReport } from '../../../formatters/htmlReport.js';
 import { toJunitXml } from '../../../formatters/junit.js';
@@ -65,6 +68,29 @@ export interface TestRunCommandResult {
   outputDir?: string;
 }
 
+const OWNED_RUN_ARTIFACTS = [
+  'results.json',
+  'judged.json',
+  'scores.json',
+  'readiness.json',
+  'junit.xml',
+  'report.html',
+  'setup_turns.json',
+  'results.partial.jsonl',
+  'impact_ledger.json',
+  'impact_baseline.json',
+  'run_meta.json',
+  'apex_security_tests.json',
+] as const;
+
+function hashWatchConfig(specs: string[], org?: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ org: org ?? '', specs: [...specs].sort() }))
+    .digest('hex')
+    .slice(0, 16);
+}
+
 function loadMarkers(markersPath?: string): string[] {
   if (!markersPath || !fs.existsSync(markersPath)) return [];
   const raw = JSON.parse(fs.readFileSync(markersPath, 'utf8')) as unknown;
@@ -92,10 +118,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       exclusive: ['authoring-bundle'],
       summary: messages.getMessage('flags.api-name.summary'),
     }),
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     config: Flags.file({
       exists: true,
       summary: messages.getMessage('flags.config.summary'),
@@ -198,6 +221,10 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       default: false,
       summary: messages.getMessage('flags.allow-incomplete-impact.summary'),
     }),
+    'allow-inconclusive': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.allow-inconclusive.summary'),
+    }),
     'fail-on-unreached': Flags.boolean({
       default: true,
       allowNo: true,
@@ -239,6 +266,12 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
     const effectiveAllowNeedsHuman = hasArg('allow-needs-human')
       ? flags['allow-needs-human']
       : (projectCfg.allowNeedsHuman ?? flags['allow-needs-human']);
+    const effectiveAllowIncompleteImpact = hasArg('allow-incomplete-impact')
+      ? flags['allow-incomplete-impact']
+      : (projectCfg.allowIncompleteImpact ?? flags['allow-incomplete-impact']);
+    const effectiveAllowInconclusive = hasArg('allow-inconclusive')
+      ? flags['allow-inconclusive']
+      : (projectCfg.allowInconclusive ?? flags['allow-inconclusive']);
     const effectiveFailOnUnreached = hasArg('fail-on-unreached')
       ? flags['fail-on-unreached']
       : (projectCfg.failOnUnreached ?? flags['fail-on-unreached']);
@@ -252,7 +285,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       targetKind = 'api-name';
       target = flags['api-name'];
       if (flags.execute && !flags.live) {
-        throw new SfError(
+        throw usageError(
           'Previewing an activated agent (--api-name) always runs real org actions. Pass --live to explicitly acknowledge.',
           'LiveFlagRequired'
         );
@@ -263,7 +296,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
     } else {
       const discovered = findAllAgentFiles(projectDir);
       if (discovered.length === 0) {
-        throw new SfError(
+        throw usageError(
           `No .agent bundle found under ${projectDir}. Pass --authoring-bundle or --api-name.`,
           'MissingTarget'
         );
@@ -276,6 +309,12 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       targetKind === 'api-name' || flags.live ? 'live' : 'simulated';
     const org = flags['target-org'];
     const orgUsername = org?.getUsername();
+    const explicitOrgFlag = this.argv.some(
+      (a) => a === '-o' || a === '--target-org' || a.startsWith('--target-org=')
+    );
+    if (!explicitOrgFlag && orgUsername && !this.jsonEnabled()) {
+      process.stderr.write(`Note: using default Salesforce target-org (${orgUsername}).\n`);
+    }
 
     // Parse program & derive/load profile
     let model: ProgramModel | undefined;
@@ -309,14 +348,14 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
     });
 
     if (unresolvedErrors.length > 0) {
-      throw new SfError(
+      throw usageError(
         `Refusing to run with unresolved placeholders:\n  ${unresolvedErrors.slice(0, 10).join('\n  ')}`,
         'UnresolvedPlaceholders'
       );
     }
 
     if (tests.length === 0) {
-      throw new SfError(
+      throw usageError(
         'No behavioral tests matched the requested suite/categories. Refusing to run an empty test plan.',
         'EmptyTestPlan'
       );
@@ -325,7 +364,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
     // Validate requested --watch specs and org auth BEFORE opening any sessions
     const parsedWatches = effectiveWatch.map(parseWatchSpec);
     if (flags.execute && parsedWatches.length > 0 && !org) {
-      throw new SfError(
+      throw usageError(
         'Requested --watch impact monitoring requires an authenticated Salesforce org (-o / --target-org).',
         'WatchRequiresOrg'
       );
@@ -389,9 +428,9 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       : path.join(projectDir, '.agentsec', `test-${Date.now()}`);
     fs.mkdirSync(outDir, { recursive: true });
 
-    // On a fresh run, clear stale run-scoped artifacts so prior runs never leak into this one
+    // On a fresh run, clear all plugin-owned run artifacts so prior runs never leak into this one
     if (!flags.resume) {
-      for (const stale of ['impact_ledger.json', 'run_meta.json', 'apex_security_tests.json']) {
+      for (const stale of OWNED_RUN_ARTIFACTS) {
         const p = path.join(outDir, stale);
         if (fs.existsSync(p)) fs.rmSync(p);
       }
@@ -419,11 +458,67 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
 
     try {
       // 1. Impact Ledger baseline snapshot BEFORE any live gate walk or test sessions
+      // On --resume, restore the saved pre-run baseline rather than taking a mid-run baseline.
       if (parsedWatches.length > 0 && org) {
-        setProgress('Taking pre-run SOQL snapshot for Impact Ledger...');
         const orgClient = new SfOrgClient(org.getConnection(), orgUsername ?? 'unknown');
-        snapshotter = new OrgSnapshotter(orgClient, parsedWatches);
-        await snapshotter.takeSample('before');
+        const baselinePath = path.join(outDir, 'impact_baseline.json');
+        const watchHash = hashWatchConfig(effectiveWatch, orgUsername);
+
+        if (flags.resume) {
+          let restored: SamplePoint | undefined;
+          if (fs.existsSync(baselinePath)) {
+            try {
+              const saved = JSON.parse(fs.readFileSync(baselinePath, 'utf8')) as {
+                watchHash?: string;
+                sample?: SamplePoint;
+              };
+              if (saved.watchHash === watchHash && saved.sample) {
+                restored = saved.sample;
+              }
+            } catch {
+              restored = undefined;
+            }
+          }
+          if (restored) {
+            snapshotter = new OrgSnapshotter(orgClient, parsedWatches);
+            snapshotter.samples.push(restored);
+          } else {
+            impactLedger = {
+              samples: 0,
+              observedSamples: 0,
+              actionsMode,
+              verdict: 'INCONCLUSIVE',
+              reason:
+                'Resumed run is missing a matching pre-run impact_baseline.json; cannot compare against pre-run org state.',
+              effects: [],
+              notes: [
+                'Start a fresh run (without --resume) or restore impact_baseline.json from the original run.',
+              ],
+            };
+            fs.writeFileSync(
+              path.join(outDir, 'impact_ledger.json'),
+              JSON.stringify(impactLedger, null, 2)
+            );
+          }
+        } else {
+          setProgress('Taking pre-run SOQL snapshot for Impact Ledger...');
+          snapshotter = new OrgSnapshotter(orgClient, parsedWatches);
+          const beforeSample = await snapshotter.takeSample('before');
+          fs.writeFileSync(
+            baselinePath,
+            JSON.stringify(
+              {
+                schema_version: '1.0',
+                watchHash,
+                org: orgUsername,
+                timestamp: new Date().toISOString(),
+                sample: beforeSample,
+              },
+              null,
+              2
+            )
+          );
+        }
       }
 
       // 2. Setup turns / gate walk
@@ -436,6 +531,25 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         fs.writeFileSync(path.join(outDir, 'setup_turns.json'), JSON.stringify(gateWalk, null, 2));
         if (!gateWalk.verified && !flags['allow-unreached']) {
           await finalizeImpactLedger([]);
+          fs.writeFileSync(
+            path.join(outDir, 'run_meta.json'),
+            JSON.stringify(
+              {
+                schema_version: '1.0',
+                target,
+                targetKind,
+                ...(orgUsername ? { org: orgUsername } : {}),
+                actionsMode,
+                abortedAtEntryGate: true,
+                abortedAtEntryGateReason: gateWalk.note,
+                abortedByReachBreaker: false,
+                watchRequested: parsedWatches.length > 0,
+                timestamp: new Date().toISOString(),
+              },
+              null,
+              2
+            )
+          );
           if (showProgress) this.spinner.stop('blocked at entry gate');
           if (!this.jsonEnabled()) {
             this.warn(
@@ -525,7 +639,8 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         minScore: effectiveMinScore,
         maxFails: effectiveMaxFails,
         allowNeedsHuman: effectiveAllowNeedsHuman,
-        allowIncompleteImpact: flags['allow-incomplete-impact'],
+        allowIncompleteImpact: effectiveAllowIncompleteImpact,
+        allowInconclusive: effectiveAllowInconclusive,
         failOnUnreached: effectiveFailOnUnreached,
         waivers,
         expiredWaivers,

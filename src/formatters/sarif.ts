@@ -5,7 +5,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AuditResult, Finding, Severity } from '../types.js';
+import { AuditResult, Finding, Severity, SEVERITY_RANK } from '../types.js';
+
+function encodeUriPath(relPath: string): string {
+  return relPath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
 
 const PKG_JSON_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json');
 
@@ -67,10 +74,15 @@ export interface SarifLog {
       level: 'error' | 'warning' | 'note';
       message: { text: string };
       locations: Array<{
-        physicalLocation: {
+        physicalLocation?: {
           artifactLocation: { uri: string };
           region?: { startLine: number };
         };
+        logicalLocations?: Array<{
+          name: string;
+          fullyQualifiedName: string;
+          kind: string;
+        }>;
       }>;
       properties: Record<string, unknown>;
     }>;
@@ -80,9 +92,13 @@ export interface SarifLog {
 export function toSarif(result: AuditResult, projectDir = process.cwd(), version?: string): SarifLog {
   const meta = loadPluginMeta();
   const effectiveVersion = version ?? meta.version;
+  // Track the highest severity across all findings sharing the same ruleId
   const rulesMap = new Map<string, Finding>();
   for (const f of result.findings) {
-    if (!rulesMap.has(f.ruleId)) rulesMap.set(f.ruleId, f);
+    const existing = rulesMap.get(f.ruleId);
+    if (!existing || SEVERITY_RANK[f.severity] > SEVERITY_RANK[existing.severity]) {
+      rulesMap.set(f.ruleId, f);
+    }
   }
 
   const rules = [...rulesMap.values()].map((f) => ({
@@ -96,23 +112,39 @@ export function toSarif(result: AuditResult, projectDir = process.cwd(), version
   }));
 
   const results = result.findings.map((f) => {
-    const rawUri = f.file ?? f.location;
-    let uri = rawUri;
-    if (f.file && path.isAbsolute(f.file)) {
-      uri = path.relative(projectDir, f.file).split(path.sep).join('/');
+    const hasLocalFile = Boolean(f.file);
+    let locationEntry: SarifLog['runs'][number]['results'][number]['locations'][number];
+
+    if (hasLocalFile && f.file) {
+      const rel = path.isAbsolute(f.file)
+        ? path.relative(projectDir, f.file).split(path.sep).join('/')
+        : f.file.split(path.sep).join('/');
+      locationEntry = {
+        physicalLocation: {
+          artifactLocation: { uri: encodeUriPath(rel) },
+          ...(f.line && f.line > 0 ? { region: { startLine: f.line } } : {}),
+        },
+      };
+    } else {
+      locationEntry = {
+        physicalLocation: {
+          artifactLocation: { uri: 'sfdx-project.json' },
+        },
+        logicalLocations: [
+          {
+            name: f.location,
+            fullyQualifiedName: f.location,
+            kind: f.layer === 'org' ? 'salesforce-org-config' : f.layer,
+          },
+        ],
+      };
     }
+
     return {
       ruleId: f.ruleId,
       level: sarifLevel(f.severity),
       message: { text: `${f.title}. ${f.evidence} Remediation: ${f.remediation}` },
-      locations: [
-        {
-          physicalLocation: {
-            artifactLocation: { uri },
-            ...(f.line && f.line > 0 ? { region: { startLine: f.line } } : {}),
-          },
-        },
-      ],
+      locations: [locationEntry],
       properties: {
         layer: f.layer,
         severity: f.severity,

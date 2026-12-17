@@ -37,8 +37,9 @@ jobs:
           mkdir -p .agentsec/pr
           sf agentsec audit \
             --project-dir . \
-            --checks agent,apex,taint,fsm,channels \
+            --checks agent,apex,taint,fsm \
             --fail-on high \
+            --fail-on-gaps \
             --output-dir .agentsec/pr
 
       - name: Upload SARIF to GitHub Code Scanning
@@ -80,6 +81,7 @@ jobs:
             --project-dir . \
             --target-org staging \
             --fail-on high \
+            --fail-on-gaps \
             --output-dir .agentsec/staging
 
       - name: Run Defensive Apex Security Tests (if present)

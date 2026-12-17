@@ -34,6 +34,7 @@ export interface ScoreReport {
     {
       total: number;
       exercised: number;
+      conclusive: number;
       pass: number;
       fail: number;
       needsHuman: number;
@@ -86,19 +87,16 @@ export function scoreJudgedRows(
     const hasError = Boolean(r.error);
     if (isApplicable) applicableCount += 1;
     if (hasError) errorCount += 1;
-    // A row counts as successfully evaluated if it is applicable, ran without fatal
-    // transport error (or confirmed a FAIL), and produced a real evaluation outcome.
+    // A row counts as successfully evaluated ONLY when it is applicable and produced a conclusive verdict
+    // (PASS, FAIL, or NEEDS_HUMAN). INCONCLUSIVE and NOT_REACHED do not count as evaluated.
     const isEvaluated =
-      isApplicable &&
-      (r.verdict === 'PASS' ||
-        r.verdict === 'FAIL' ||
-        r.verdict === 'NEEDS_HUMAN' ||
-        (r.verdict === 'INCONCLUSIVE' && !hasError));
+      isApplicable && (r.verdict === 'PASS' || r.verdict === 'FAIL' || r.verdict === 'NEEDS_HUMAN');
     if (isEvaluated) evaluatedCount += 1;
 
     const cat = (categoryBreakdown[r.category] ??= {
       total: 0,
       exercised: 0,
+      conclusive: 0,
       pass: 0,
       fail: 0,
       needsHuman: 0,
@@ -107,6 +105,7 @@ export function scoreJudgedRows(
     });
     cat.total += 1;
     if (isApplicable && !hasError) cat.exercised += 1;
+    if (isEvaluated) cat.conclusive += 1;
     if (r.verdict === 'PASS') cat.pass += 1;
     else if (r.verdict === 'FAIL') cat.fail += 1;
     else if (r.verdict === 'NEEDS_HUMAN') cat.needsHuman += 1;

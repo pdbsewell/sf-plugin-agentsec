@@ -145,12 +145,14 @@ export function findSessionDir(sessionsDir: string, sessionId: string): string |
   const direct = path.join(sessionsDir, sessionId);
   if (fs.existsSync(direct) && fs.statSync(direct).isDirectory()) return direct;
   const prefix = sessionId.slice(0, 8);
+  if (prefix.length < 8) return null;
+  const matches: string[] = [];
   for (const entry of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
     if (entry.isDirectory() && entry.name.startsWith(prefix)) {
-      return path.join(sessionsDir, entry.name);
+      matches.push(path.join(sessionsDir, entry.name));
     }
   }
-  return null;
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function sessionTurnTraces(sessionDir: string): string[] {

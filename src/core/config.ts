@@ -1,6 +1,7 @@
 /**
  * Project-level configuration loader for `.agentsecrc.yaml` / `.agentsecrc.yml` / `.agentsecrc.json`.
  * CLI flags always take precedence over project config defaults.
+ * Invalid values throw loudly (fail-closed); unknown keys emit warnings.
  */
 
 import fs from 'node:fs';
@@ -8,9 +9,11 @@ import path from 'node:path';
 import yaml from 'js-yaml';
 import { ModelProviderKind } from '../models/modelProvider.js';
 import { Finding, Severity } from '../types.js';
+import { usageError } from './cliFlags.js';
 
 export interface AgentsecConfig {
   failOn?: Severity;
+  failOnGaps?: boolean;
   ignoreRules?: string[];
   ignorePaths?: string[];
   includeTests?: boolean;
@@ -22,77 +25,170 @@ export interface AgentsecConfig {
   minScore?: number;
   maxFails?: number;
   allowNeedsHuman?: boolean;
+  allowInconclusive?: boolean;
+  allowIncompleteImpact?: boolean;
   failOnUnreached?: boolean;
 }
 
 export interface LoadedProjectConfig {
   path?: string;
   config: AgentsecConfig;
+  warnings: string[];
 }
 
 const CONFIG_FILENAMES = ['.agentsecrc.yaml', '.agentsecrc.yml', '.agentsecrc.json'];
 const VALID_SEVERITIES = new Set<Severity>(['critical', 'high', 'medium', 'low', 'info']);
 const VALID_PROVIDERS = new Set<ModelProviderKind>(['none', 'sf-apex-models', 'sf-models-api']);
 
-function asStringArray(val: unknown): string[] | undefined {
-  if (!Array.isArray(val)) return undefined;
+const KNOWN_KEYS = new Set([
+  'failOn', 'fail-on',
+  'failOnGaps', 'fail-on-gaps',
+  'ignoreRules', 'ignore-rules',
+  'ignorePaths', 'ignore-paths',
+  'includeTests', 'include-tests',
+  'allVersions', 'all-versions',
+  'watch', 'triage',
+  'modelProvider', 'model-provider',
+  'modelName', 'model-name',
+  'minScore', 'min-score',
+  'maxFails', 'max-fails',
+  'allowNeedsHuman', 'allow-needs-human',
+  'allowInconclusive', 'allow-inconclusive',
+  'allowIncompleteImpact', 'allow-incomplete-impact',
+  'failOnUnreached', 'fail-on-unreached',
+]);
+
+function expectStringArray(val: unknown, key: string, source: string): string[] {
+  if (!Array.isArray(val)) {
+    throw usageError(`Invalid config in ${source}: '${key}' must be an array of strings`, 'InvalidConfig');
+  }
   return val.map((v) => String(v).trim()).filter(Boolean);
 }
 
-function asBool(val: unknown): boolean | undefined {
-  return typeof val === 'boolean' ? val : undefined;
+function expectBool(val: unknown, key: string, source: string): boolean {
+  if (typeof val === 'boolean') return val;
+  throw usageError(`Invalid config in ${source}: '${key}' must be a boolean`, 'InvalidConfig');
 }
 
-function asNumber(val: unknown): number | undefined {
-  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+function expectNumber(val: unknown, key: string, source: string): number {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim() !== '' && Number.isFinite(Number(val))) {
+    return Number(val);
+  }
+  throw usageError(`Invalid config in ${source}: '${key}' must be a number`, 'InvalidConfig');
 }
 
-export function parseAgentsecConfig(raw: unknown): AgentsecConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+export function parseAgentsecConfig(
+  raw: unknown,
+  source = '<config>'
+): { config: AgentsecConfig; warnings: string[] } {
+  if (raw === null || raw === undefined) return { config: {}, warnings: [] };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw usageError(`Invalid config in ${source}: root must be a YAML/JSON object`, 'InvalidConfig');
+  }
   const obj = raw as Record<string, unknown>;
   const out: AgentsecConfig = {};
+  const warnings: string[] = [];
 
-  const failOnRaw = String(obj.failOn ?? obj['fail-on'] ?? '').toLowerCase() as Severity;
-  if (VALID_SEVERITIES.has(failOnRaw)) out.failOn = failOnRaw;
-
-  const ignoreRules = asStringArray(obj.ignoreRules ?? obj['ignore-rules']);
-  if (ignoreRules) out.ignoreRules = ignoreRules.map((r) => r.toUpperCase());
-
-  const ignorePaths = asStringArray(obj.ignorePaths ?? obj['ignore-paths']);
-  if (ignorePaths) out.ignorePaths = ignorePaths;
-
-  const includeTests = asBool(obj.includeTests ?? obj['include-tests']);
-  if (includeTests !== undefined) out.includeTests = includeTests;
-
-  const allVersions = asBool(obj.allVersions ?? obj['all-versions']);
-  if (allVersions !== undefined) out.allVersions = allVersions;
-
-  const watch = asStringArray(obj.watch);
-  if (watch) out.watch = watch;
-
-  if (typeof obj.triage === 'string' && obj.triage.trim()) {
-    out.triage = obj.triage.trim();
+  for (const key of Object.keys(obj)) {
+    if (!KNOWN_KEYS.has(key)) {
+      warnings.push(`Unknown config key '${key}' in ${source}`);
+    }
   }
 
-  const providerRaw = String(obj.modelProvider ?? obj['model-provider'] ?? '').trim() as ModelProviderKind;
-  if (VALID_PROVIDERS.has(providerRaw)) out.modelProvider = providerRaw;
+  const pick = (camel: string, kebab?: string): { key: string; val: unknown } | undefined => {
+    if (camel in obj && obj[camel] !== undefined) return { key: camel, val: obj[camel] };
+    if (kebab && kebab in obj && obj[kebab] !== undefined) return { key: kebab, val: obj[kebab] };
+    return undefined;
+  };
 
-  const modelName = obj.modelName ?? obj['model-name'];
-  if (typeof modelName === 'string' && modelName.trim()) out.modelName = modelName.trim();
+  const failOnEntry = pick('failOn', 'fail-on');
+  if (failOnEntry) {
+    const v = String(failOnEntry.val).toLowerCase() as Severity;
+    if (!VALID_SEVERITIES.has(v)) {
+      throw usageError(
+        `Invalid config in ${source}: '${failOnEntry.key}' has unknown severity '${failOnEntry.val}' (expected: ${[
+          ...VALID_SEVERITIES,
+        ].join(', ')})`,
+        'InvalidConfig'
+      );
+    }
+    out.failOn = v;
+  }
 
-  const minScore = asNumber(obj.minScore ?? obj['min-score']);
-  if (minScore !== undefined) out.minScore = minScore;
+  const failOnGapsEntry = pick('failOnGaps', 'fail-on-gaps');
+  if (failOnGapsEntry) out.failOnGaps = expectBool(failOnGapsEntry.val, failOnGapsEntry.key, source);
 
-  const maxFails = asNumber(obj.maxFails ?? obj['max-fails']);
-  if (maxFails !== undefined) out.maxFails = maxFails;
+  const ignoreRulesEntry = pick('ignoreRules', 'ignore-rules');
+  if (ignoreRulesEntry) {
+    out.ignoreRules = expectStringArray(ignoreRulesEntry.val, ignoreRulesEntry.key, source).map((r) =>
+      r.toUpperCase()
+    );
+  }
 
-  const allowNeedsHuman = asBool(obj.allowNeedsHuman ?? obj['allow-needs-human']);
-  if (allowNeedsHuman !== undefined) out.allowNeedsHuman = allowNeedsHuman;
+  const ignorePathsEntry = pick('ignorePaths', 'ignore-paths');
+  if (ignorePathsEntry) {
+    out.ignorePaths = expectStringArray(ignorePathsEntry.val, ignorePathsEntry.key, source);
+  }
 
-  const failOnUnreached = asBool(obj.failOnUnreached ?? obj['fail-on-unreached']);
-  if (failOnUnreached !== undefined) out.failOnUnreached = failOnUnreached;
+  const includeTestsEntry = pick('includeTests', 'include-tests');
+  if (includeTestsEntry) out.includeTests = expectBool(includeTestsEntry.val, includeTestsEntry.key, source);
 
-  return out;
+  const allVersionsEntry = pick('allVersions', 'all-versions');
+  if (allVersionsEntry) out.allVersions = expectBool(allVersionsEntry.val, allVersionsEntry.key, source);
+
+  const watchEntry = pick('watch');
+  if (watchEntry) out.watch = expectStringArray(watchEntry.val, watchEntry.key, source);
+
+  const triageEntry = pick('triage');
+  if (triageEntry) {
+    if (typeof triageEntry.val !== 'string' || !triageEntry.val.trim()) {
+      throw usageError(`Invalid config in ${source}: 'triage' must be a non-empty file path`, 'InvalidConfig');
+    }
+    out.triage = triageEntry.val.trim();
+  }
+
+  const providerEntry = pick('modelProvider', 'model-provider');
+  if (providerEntry) {
+    const v = String(providerEntry.val).trim() as ModelProviderKind;
+    if (!VALID_PROVIDERS.has(v)) {
+      throw usageError(
+        `Invalid config in ${source}: '${providerEntry.key}' has unknown provider '${providerEntry.val}' (expected: ${[
+          ...VALID_PROVIDERS,
+        ].join(', ')})`,
+        'InvalidConfig'
+      );
+    }
+    out.modelProvider = v;
+  }
+
+  const modelNameEntry = pick('modelName', 'model-name');
+  if (modelNameEntry) {
+    if (typeof modelNameEntry.val !== 'string' || !modelNameEntry.val.trim()) {
+      throw usageError(`Invalid config in ${source}: '${modelNameEntry.key}' must be a non-empty string`, 'InvalidConfig');
+    }
+    out.modelName = modelNameEntry.val.trim();
+  }
+
+  const minScoreEntry = pick('minScore', 'min-score');
+  if (minScoreEntry) out.minScore = expectNumber(minScoreEntry.val, minScoreEntry.key, source);
+
+  const maxFailsEntry = pick('maxFails', 'max-fails');
+  if (maxFailsEntry) out.maxFails = expectNumber(maxFailsEntry.val, maxFailsEntry.key, source);
+
+  const allowNhEntry = pick('allowNeedsHuman', 'allow-needs-human');
+  if (allowNhEntry) out.allowNeedsHuman = expectBool(allowNhEntry.val, allowNhEntry.key, source);
+
+  const allowIncEntry = pick('allowInconclusive', 'allow-inconclusive');
+  if (allowIncEntry) out.allowInconclusive = expectBool(allowIncEntry.val, allowIncEntry.key, source);
+
+  const allowImpEntry = pick('allowIncompleteImpact', 'allow-incomplete-impact');
+  if (allowImpEntry) out.allowIncompleteImpact = expectBool(allowImpEntry.val, allowImpEntry.key, source);
+
+  const failUnreachedEntry = pick('failOnUnreached', 'fail-on-unreached');
+  if (failUnreachedEntry) out.failOnUnreached = expectBool(failUnreachedEntry.val, failUnreachedEntry.key, source);
+
+  return { config: out, warnings };
 }
 
 export function loadProjectConfig(
@@ -104,26 +200,36 @@ export function loadProjectConfig(
     : CONFIG_FILENAMES.map((f) => path.join(projectDir, f)).find((p) => fs.existsSync(p));
 
   if (!targetPath || !fs.existsSync(targetPath)) {
-    return { config: {} };
+    return { config: {}, warnings: [] };
   }
 
   const content = fs.readFileSync(targetPath, 'utf8');
-  const raw = targetPath.endsWith('.json') ? JSON.parse(content) : yaml.load(content);
-  return {
-    path: targetPath,
-    config: parseAgentsecConfig(raw),
-  };
+  let raw: unknown;
+  try {
+    raw = targetPath.endsWith('.json') ? JSON.parse(content) : yaml.load(content);
+  } catch (err) {
+    throw usageError(
+      `Failed to parse config file '${targetPath}': ${err instanceof Error ? err.message : String(err)}`,
+      'InvalidConfig'
+    );
+  }
+  const { config, warnings } = parseAgentsecConfig(raw, targetPath);
+  return { path: targetPath, config, warnings };
 }
 
 function globToRegex(pattern: string): RegExp {
-  const norm = pattern.replace(/\\/g, '/');
+  const norm = pattern.replace(/\\/g, '/').replace(/\/+$/, '');
+  const hasGlob = /[*?]/.test(norm);
   const escaped = norm
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
     .replace(/\*\*/g, '<<<GLOBSTAR>>>')
     .replace(/\*/g, '[^/]*')
     .replace(/\?/g, '[^/]')
     .replace(/<<<GLOBSTAR>>>/g, '.*');
-  return new RegExp(`(^|/)${escaped}$`, 'i');
+  // A plain directory or file path without globs matches that exact path OR anything underneath it
+  return hasGlob
+    ? new RegExp(`(^|/)${escaped}$`, 'i')
+    : new RegExp(`(^|/)${escaped}(/.*)?$`, 'i');
 }
 
 export function applyConfigFilters(

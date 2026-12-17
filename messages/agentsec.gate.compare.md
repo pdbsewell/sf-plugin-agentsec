@@ -17,3 +17,7 @@ Path to baseline judged.json file.
 # flags.after.summary
 
 Path to new/post-fix judged.json file.
+
+# flags.allow-missing.summary
+
+Allow tests present in --before to be absent from --after without failing the comparison.

@@ -7,6 +7,7 @@
  * idempotency/state-guard invariants directly inside Salesforce's Apex test runner.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { scanApexClass, stripComments } from '../auditors/staticApex.js';
@@ -218,8 +219,16 @@ function isPrimitiveApexType(typeName: string): boolean {
   );
 }
 
+export function safeSecurityTestClassName(sourceClassName: string): string {
+  const suffix = 'SecurityTest';
+  const candidate = `${sourceClassName}${suffix}`;
+  if (candidate.length <= 40) return candidate;
+  const hash = crypto.createHash('sha256').update(sourceClassName).digest('hex').slice(0, 6);
+  return `${sourceClassName.slice(0, 21)}_${hash}${suffix}`;
+}
+
 export function renderApexSecurityTest(spec: InvocableClassSpec): GeneratedTestScaffold {
-  const testClassName = `${spec.className}SecurityTest`;
+  const testClassName = safeSecurityTestClassName(spec.className);
   const findingLines =
     spec.findings.length > 0
       ? spec.findings
@@ -239,7 +248,7 @@ export function renderApexSecurityTest(spec: InvocableClassSpec): GeneratedTestS
         ...(isVoid
           ? [
               `                ${spec.className}.${spec.methodName}(new List<${spec.inputClassName}>{ req });`,
-              `                Assert.isTrue(true, 'Void action handled blank/invalid input without unhandled failure.');`,
+              `                Assert.fail('TODO: Replace with assertion verifying invalid input was rejected without mutating records.');`,
             ]
           : [
               `                ${spec.returnType} results = ${spec.className}.${spec.methodName}(new List<${spec.inputClassName}>{ req });`,
@@ -257,13 +266,12 @@ export function renderApexSecurityTest(spec: InvocableClassSpec): GeneratedTestS
         ...(isVoid
           ? [
               `                ${spec.className}.${spec.methodName}(new List<${spec.inputClassName}>{ req });`,
-              `                // TODO: Query target SObject to assert restricted user did not mutate admin-owned record.`,
-              `                deniedOrEmpty = true;`,
+              `                Assert.fail('TODO: Seed an admin-owned private record before System.runAs and assert the restricted user could not mutate it.');`,
             ]
           : [
               `                ${spec.returnType} results = ${spec.className}.${spec.methodName}(new List<${spec.inputClassName}>{ req });`,
-              `                // Assert that unauthorized records are never returned to the restricted user.`,
-              `                deniedOrEmpty = (results == null || results.isEmpty() || !String.valueOf(results).contains('PRIVATE_OWNER_RECORD'));`,
+              `                // TODO: Seed an admin-owned record before System.runAs and replace Assert.fail with exact isolation assertion.`,
+              `                Assert.fail('TODO: Seed private test data and assert restricted user received no unauthorized records (got: ' + String.valueOf(results) + ').');`,
             ]),
         `            } catch (Exception ex) {`,
         `                // SecurityException / QueryException / AuraHandledException is an acceptable fail-closed outcome.`,
@@ -291,7 +299,7 @@ ${
     : `            // Invoke ${spec.className}.${spec.methodName}(...) twice with identical inputs.`
 }
             Test.stopTest();
-            Assert.isTrue(true, 'Replace with exact SOQL count assertion confirming zero duplicate records.');
+            Assert.fail('TODO: Replace with exact SOQL count assertion confirming zero duplicate records.');
         }
     }
 `

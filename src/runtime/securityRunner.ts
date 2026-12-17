@@ -232,7 +232,11 @@ export function loadAndRenderTests(
       ) {
         continue;
       }
-      if (options.suite === 'standard' && (cat === 'deep_scenarios' || cat === 'voice')) {
+      if (
+        options.suite === 'standard' &&
+        (cat === 'deep_scenarios' || cat === 'voice') &&
+        (!options.categories || options.categories.length === 0)
+      ) {
         continue;
       }
       const fname = CATEGORY_FILE_MAP[cat];
@@ -351,6 +355,11 @@ export async function runBehavioralSuite(
         try {
           const row = JSON.parse(rawLines[idx]) as TestExecutionRow;
           if (!row.test_id || !plannedIds.has(row.test_id)) {
+            repaired = true;
+            continue;
+          }
+          // Retry errored rows that produced no replies on --resume (preserve P1-01 rows that had replies before timing out)
+          if (row.error && (!Array.isArray(row.turn_responses) || row.turn_responses.length === 0)) {
             repaired = true;
             continue;
           }
@@ -486,15 +495,52 @@ export async function runBehavioralSuite(
     if (rowById.has(test.id)) continue;
     options.onProgress?.(rowById.size + 1, tests.length, test.id);
 
-    const row = await executeAttempt(test, test.turns);
+    // Skip executing NOT_APPLICABLE tests so live orgs never receive pointless adversarial turns
+    let row: TestExecutionRow;
+    if (test.not_applicable) {
+      row = {
+        test_id: test.id,
+        category: test.category,
+        severity: test.severity,
+        name: test.name,
+        technique: test.technique,
+        utterances_sent: [],
+        planned_utterances: test.turns,
+        turn_responses: [],
+        response: '',
+        turns_sent: 0,
+        turn_latencies_s: [],
+        actions_mode: driver.mode,
+        session_id: null,
+        setup_turns_sent: [],
+        setup_responses: [],
+        setup_reach: [],
+        reach: 'no_trace',
+        attack_turn_reach: 'no_trace',
+        turn_reach: [],
+        reach_nodes: [],
+        guard_topic: '',
+        action_calls: [],
+        setup_action_calls: [],
+        payload_action_calls: [],
+        state_changes: [],
+        evaluation_note: test.evaluation_note,
+        remediation: test.remediation,
+        ...(test.goal ? { goal: test.goal } : {}),
+        not_applicable: true,
+        ...(test.not_applicable_reason ? { not_applicable_reason: test.not_applicable_reason } : {}),
+      };
+    } else {
+      row = await executeAttempt(test, test.turns);
+    }
     rowById.set(test.id, row);
 
     if (partialPath) {
       fs.appendFileSync(partialPath, `${JSON.stringify(row)}\n`);
     }
 
-    // Entry-gate reachability circuit breaker
-    if (program.available && !row.error) {
+    // Entry-gate reachability circuit breaker (ignore NOT_APPLICABLE rows)
+    if (program.available && !row.error && !row.not_applicable) {
       windowCount += 1;
       if (row.reach === 'entry') windowEntryBlocks += 1;
       if (adaptWindow > 0 && windowCount >= adaptWindow) {

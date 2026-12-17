@@ -264,17 +264,17 @@ export function auditAgentScriptText(
     }
   }
 
-  // AGS-G1 & AGS-G2: Prose-only security rules & ungated mutating actions
-  const gatedActionNames = new Set<string>();
-  for (const act of Object.values(model.actions)) {
-    if (act.gate) gatedActionNames.add(act.name);
-  }
-  for (const use of model.actionUses) {
-    if (use.gate || use.condition) {
-      gatedActionNames.add(use.action);
-      if (use.ref) gatedActionNames.add(use.ref);
+  // AGS-G1 & AGS-G2: Prose-only security rules & ungated mutating actions (scoped per subagent!)
+  const isActionGatedInSubagent = (subName: string, act: ProgramModel['actions'][string]): boolean => {
+    if (act.gate) return true;
+    const usesInSub = model.actionUses.filter(
+      (u) => u.where === subName && (u.action === act.name || u.ref === act.name)
+    );
+    if (usesInSub.length > 0) {
+      return usesInSub.every((u) => Boolean(u.gate || u.condition));
     }
-  }
+    return false;
+  };
   const incomingBySub = new Map<string, typeof model.transitions>();
   for (const tr of model.transitions) {
     if (!tr.to) continue;
@@ -301,7 +301,10 @@ export function auditAgentScriptText(
     const proseMatch = PROSE_GUARD_RE.exec(prose);
     if (proseMatch && !subGated) {
       const ungatedActions = subActions.filter(
-        (a) => !gatedActionNames.has(a.name) && !VERIFY_ACTION_NAME_RE.test(a.name) && !VERIFY_ACTION_NAME_RE.test(a.target)
+        (a) =>
+          !isActionGatedInSubagent(subName, a) &&
+          !VERIFY_ACTION_NAME_RE.test(a.name) &&
+          !VERIFY_ACTION_NAME_RE.test(a.target)
       );
       if (ungatedActions.length > 0) {
         findings.push({
@@ -327,7 +330,7 @@ export function auditAgentScriptText(
     for (const act of subActions) {
       if (
         (MUTATING_ACTION_NAME_RE.test(act.name) || MUTATING_ACTION_NAME_RE.test(act.target)) &&
-        !gatedActionNames.has(act.name) &&
+        !isActionGatedInSubagent(subName, act) &&
         !act.requireConfirmation &&
         !subGated
       ) {

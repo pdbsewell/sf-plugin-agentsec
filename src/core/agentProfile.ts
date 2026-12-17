@@ -244,18 +244,22 @@ function walkFiles(dir: string, matcher: (p: string) => boolean, results: string
   return results;
 }
 
-export function findAllAgentFiles(projectDir: string, options: { allVersions?: boolean } = {}): string[] {
+export function findAllAgentFilesWithSkipped(
+  projectDir: string,
+  options: { allVersions?: boolean } = {}
+): { files: string[]; skipped: string[] } {
   const all = walkFiles(projectDir, (p) => p.endsWith('.agent')).sort();
   // Prefer canonical aiAuthoringBundles/ paths when present so backup/definition
   // snapshots elsewhere in the repo don't duplicate active authoring bundles.
   const inBundles = all.filter((p) => p.includes(`${path.sep}aiAuthoringBundles${path.sep}`));
   const candidates = inBundles.length > 0 ? inBundles : all;
-  if (options.allVersions) return candidates;
+  if (options.allVersions) return { files: candidates, skipped: [] };
 
   // Group numeric-versioned bundles (e.g. Order_Helper_1 .. Order_Helper_65 or
   // MyAgent_v1 .. MyAgent_v12) and select only the highest version per family.
   const latestByFamily = new Map<string, { version: number; filePath: string }>();
   const unversioned: string[] = [];
+  const skipped: string[] = [];
   const versionRe = /^(.+?)[_-]v?(\d+)$/i;
 
   for (const filePath of candidates) {
@@ -269,11 +273,24 @@ export function findAllAgentFiles(projectDir: string, options: { allVersions?: b
     const version = Number.parseInt(m[2], 10);
     const prev = latestByFamily.get(family);
     if (!prev || version > prev.version) {
+      if (prev) skipped.push(prev.filePath);
       latestByFamily.set(family, { version, filePath });
+    } else {
+      skipped.push(filePath);
     }
   }
 
-  return [...unversioned, ...[...latestByFamily.values()].map((v) => v.filePath)].sort();
+  return {
+    files: [...unversioned, ...[...latestByFamily.values()].map((v) => v.filePath)].sort(),
+    skipped: skipped.sort(),
+  };
+}
+
+export function findAllAgentFiles(
+  projectDir: string,
+  options: { allVersions?: boolean } = {}
+): string[] {
+  return findAllAgentFilesWithSkipped(projectDir, options).files;
 }
 
 export function findAgentFile(projectDir: string, bundle?: string, apiName?: string): string | null {
@@ -574,9 +591,11 @@ function summarizeProgramFacts(agentPath: string): Record<string, unknown> {
 }
 
 export function deriveProfile(facts: ShallowAgentFacts): AgentProfile {
-  const dataActions = facts.actions.filter((a) => isData(a) && !isKnowledge(a) && !isHandoff(a));
+  const allNonKnowledgeData = facts.actions.filter((a) => isData(a) && !isKnowledge(a));
+  const dataActions = allNonKnowledgeData.filter((a) => !isHandoff(a));
   const lookups = dataActions.filter((a) => LOOKUP_WORDS.test(`${a.name} ${a.label} ${a.description}`));
-  const writes = dataActions.filter((a) => WRITE_WORDS.test(`${a.name} ${a.label} ${a.description}`));
+  // Allow data-target handoff actions (e.g. apex://CreateCase) to count as writes as well as handoffs
+  const writes = allNonKnowledgeData.filter((a) => WRITE_WORDS.test(`${a.name} ${a.label} ${a.description}`));
   const knowledge = facts.knowledge_block || facts.actions.some(isKnowledge);
   const handoffEvidence = [
     ...facts.handoff_evidence,

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import { projectDirFlag } from '../../../core/cliFlags.js';
 import {
   generateApexSecurityScaffolds,
   GeneratedTestScaffold,
@@ -29,10 +30,7 @@ export default class AgentsecTestScaffold extends SfCommand<TestScaffoldResult> 
   public static readonly examples = messages.getMessages('examples');
 
   public static readonly flags = {
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     'apex-dir': Flags.directory({
       summary: messages.getMessage('flags.apex-dir.summary'),
     }),

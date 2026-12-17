@@ -9,8 +9,9 @@ import { auditOrgPosture } from '../../auditors/orgPosture.js';
 import { auditAgentScriptFile } from '../../auditors/staticAgentScript.js';
 import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
-import { findAllAgentFiles } from '../../core/agentProfile.js';
+import { findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram } from '../../core/agentProgram.js';
+import { projectDirFlag } from '../../core/cliFlags.js';
 import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
 import { toSarif } from '../../formatters/sarif.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
@@ -50,10 +51,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
 
   public static readonly flags = {
     'target-org': Flags.optionalOrg(),
-    'project-dir': Flags.directory({
-      default: process.cwd(),
-      summary: messages.getMessage('flags.project-dir.summary'),
-    }),
+    'project-dir': projectDirFlag(messages.getMessage('flags.project-dir.summary')),
     config: Flags.file({
       exists: true,
       summary: messages.getMessage('flags.config.summary'),
@@ -71,6 +69,10 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       default: 'high',
       summary: messages.getMessage('flags.fail-on.summary'),
     })(),
+    'fail-on-gaps': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.fail-on-gaps.summary'),
+    }),
     'output-dir': Flags.string({
       summary: messages.getMessage('flags.output-dir.summary'),
     }),
@@ -84,10 +86,20 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       this.argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
 
     const failOn = (hasArg('fail-on') ? flags['fail-on'] : (projectCfg.failOn ?? flags['fail-on'])) as Severity;
+    const failOnGaps = hasArg('fail-on-gaps') ? flags['fail-on-gaps'] : (projectCfg.failOnGaps ?? false);
     const includeTests = hasArg('include-tests') ? flags['include-tests'] : (projectCfg.includeTests ?? false);
     const allVersions = hasArg('all-versions') ? flags['all-versions'] : (projectCfg.allVersions ?? false);
     const org = flags['target-org'];
     const orgUsername = org?.getUsername();
+    const explicitOrgFlag = this.argv.some(
+      (a) => a === '-o' || a === '--target-org' || a.startsWith('--target-org=')
+    );
+    const orgSource: 'flag' | 'default' | undefined = org ? (explicitOrgFlag ? 'flag' : 'default') : undefined;
+    if (org && orgSource === 'default') {
+      process.stderr.write(
+        `[agentsec] Using default org '${orgUsername}' (pass -o <org> to choose explicitly).\n`
+      );
+    }
 
     const showProgress = !this.jsonEnabled() && Boolean(process.stderr.isTTY) && !process.env.CI;
     const setProgress = (status: string): void => {
@@ -99,24 +111,31 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
     const heatmap: HeatmapRow[] = [];
     const targetNames: string[] = [];
     let totalSuppressed = 0;
+    let inspectedAnything = false;
+    let skippedBundles: string[] = [];
 
     if (showProgress) {
       this.spinner.start('Agentforce Security Posture Sweep', 'Discovering bundles...');
     }
 
     try {
-      const agentFiles = findAllAgentFiles(projectDir, { allVersions });
+      const disc = findAllAgentFilesWithSkipped(projectDir, { allVersions });
+      const agentFiles = disc.files;
+      skippedBundles = disc.skipped.map((p) => path.basename(p, '.agent'));
       const apexMap = loadApexForTaint(projectDir);
 
       // 1. Per-bundle static + taint + FSM audit
       for (const filePath of agentFiles) {
+        inspectedAnything = true;
         const name = path.basename(filePath, '.agent');
         targetNames.push(name);
         setProgress(`Auditing bundle ${name}...`);
         const model = parseProgram(filePath);
         const rawBundleFindings: Finding[] = [];
         rawBundleFindings.push(...auditAgentScriptFile(filePath, model).findings.map((f) => ({ ...f, agent: name })));
-        rawBundleFindings.push(...analyzeTaint(model, apexMap).findings.map((f) => ({ ...f, agent: name })));
+        const taintRes = analyzeTaint(model, apexMap);
+        rawBundleFindings.push(...taintRes.findings.map((f) => ({ ...f, agent: name })));
+        gaps.push(...taintRes.gaps);
         rawBundleFindings.push(...checkFsm(model).map((f) => ({ ...f, agent: name })));
         const bFiltered = applyConfigFilters(rawBundleFindings, projectCfg, projectDir);
         const bundleFindings = bFiltered.findings;
@@ -138,6 +157,8 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       // 2. Shared Apex & Flow audit
       setProgress('Scanning Apex classes & Flows...');
       const apexRes = auditApexAndFlowsInDir(projectDir, { includeTests });
+      if (apexRes.classesScanned > 0 || apexRes.flowsScanned > 0) inspectedAnything = true;
+      totalSuppressed += apexRes.suppressedCount;
       const apexFiltered = applyConfigFilters(apexRes.findings, projectCfg, projectDir);
       const apexFindings = apexFiltered.findings;
       totalSuppressed += apexFiltered.suppressedCount;
@@ -156,6 +177,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       // 3. Live org posture + cross-agent permission overlap + channels
       let orgClient: SfOrgClient | undefined;
       if (org) {
+        inspectedAnything = true;
         orgClient = new SfOrgClient(org.getConnection(), orgUsername ?? 'unknown');
         setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
         const orgRes = await auditOrgPosture(orgClient);
@@ -200,11 +222,16 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       if (showProgress) this.spinner.stop('done');
     }
 
-    const totalSummary = summarizeFindings(findings, gaps, failOn);
+    const totalSummary = summarizeFindings(findings, gaps, failOn, {
+      failOnGaps,
+      inspectedAnything,
+      suppressed: totalSuppressed,
+    });
     const audit: AuditResult = {
       target: targetNames.length > 0 ? `${targetNames.length} bundle(s)` : path.basename(projectDir),
       targets: targetNames,
-      ...(orgUsername ? { org: orgUsername } : {}),
+      ...(skippedBundles.length > 0 ? { skippedBundles } : {}),
+      ...(orgUsername ? { org: orgUsername, orgSource } : {}),
       timestamp: new Date().toISOString(),
       checksRun: ['agent', 'apex', 'taint', 'fsm', ...(org ? (['org'] as const) : []), 'channels'],
       findings,
@@ -241,8 +268,15 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           `medium=${totalSummary.bySeverity.medium}, low=${totalSummary.bySeverity.low}) | ` +
           `gaps=${gaps.length}` +
           (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
-          ` | gate=${totalSummary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
+          ` | gate=${totalSummary.status} (fail-on=${failOn})`
       );
+      if (skippedBundles.length > 0) {
+        this.log(
+          `Skipped ${skippedBundles.length} older versioned bundle(s): ${skippedBundles.slice(0, 6).join(', ')}${
+            skippedBundles.length > 6 ? '…' : ''
+          } (use --all-versions to include)`
+        );
+      }
     }
 
     if (!totalSummary.passedGate) {

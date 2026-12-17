@@ -53,6 +53,10 @@ Comma-separated audit layers to run: all, or any subset of agent,apex,taint,fsm,
 
 Minimum severity threshold that causes the release gate to exit with code 1.
 
+# flags.fail-on-gaps.summary
+
+Fail the release gate if any audit coverage gaps were recorded.
+
 # flags.format.summary
 
 Output format for console display: table, json, or sarif.

@@ -69,8 +69,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -111,6 +111,12 @@
             "info"
           ],
           "type": "option"
+        },
+        "fail-on-gaps": {
+          "name": "fail-on-gaps",
+          "summary": "Fail the release gate if any audit coverage gaps were recorded.",
+          "allowNo": false,
+          "type": "boolean"
         },
         "format": {
           "name": "format",
@@ -259,8 +265,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -298,6 +304,12 @@
             "info"
           ],
           "type": "option"
+        },
+        "fail-on-gaps": {
+          "name": "fail-on-gaps",
+          "summary": "Fail the sweep gate if any audit coverage gaps were recorded.",
+          "allowNo": false,
+          "type": "boolean"
         },
         "output-dir": {
           "name": "output-dir",
@@ -362,6 +374,12 @@
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
+        },
+        "allow-missing": {
+          "name": "allow-missing",
+          "summary": "Allow tests present in --before to be absent from --after without failing the comparison.",
+          "allowNo": false,
+          "type": "boolean"
         }
       },
       "hasDynamicHelp": false,
@@ -417,8 +435,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (used to auto-discover .agentsecrc.yaml).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -491,6 +509,12 @@
         "allow-incomplete-impact": {
           "name": "allow-incomplete-impact",
           "summary": "Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "allow-inconclusive": {
+          "name": "allow-inconclusive",
+          "summary": "Do not block release when an exercised attack category has zero conclusive verdicts.",
           "allowNo": false,
           "type": "boolean"
         },
@@ -585,8 +609,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -711,8 +735,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -826,8 +850,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -1009,6 +1033,12 @@
           "allowNo": false,
           "type": "boolean"
         },
+        "allow-inconclusive": {
+          "name": "allow-inconclusive",
+          "summary": "Do not block release when an exercised attack category has zero conclusive verdicts.",
+          "allowNo": false,
+          "type": "boolean"
+        },
         "fail-on-unreached": {
           "name": "fail-on-unreached",
           "summary": "Block the release gate when the grade is withheld due to low flow reachability.",
@@ -1086,8 +1116,8 @@
         },
         "project-dir": {
           "name": "project-dir",
+          "noCacheDefault": true,
           "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "default": "/Users/peter/code/breaking-agentforce-sf",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"

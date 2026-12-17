@@ -31,6 +31,10 @@ Include @isTest Apex classes in static Apex scanning (skipped by default).
 
 Minimum severity threshold that causes the sweep gate to exit with code 1.
 
+# flags.fail-on-gaps.summary
+
+Fail the sweep gate if any audit coverage gaps were recorded.
+
 # flags.output-dir.summary
 
 Optional output directory to write sweep_results.json and sweep.sarif.

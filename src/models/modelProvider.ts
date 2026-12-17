@@ -70,6 +70,7 @@ function runSfApexWithStdin(
       resolve({ stdout, stderr, code });
     });
 
+    child.stdin.on('error', () => undefined);
     child.stdin.write(apexCode);
     child.stdin.end();
   });
@@ -180,9 +181,14 @@ export class SfModelsApiProvider implements ModelProvider {
       clientSecret?: string;
       baseUrl?: string;
       modelName?: string;
+      timeoutMs?: number;
     } = {}
   ) {
     this.modelName = config.modelName || process.env.ATTACKER_MODEL || DEFAULT_SF_MODEL;
+  }
+
+  private get timeoutMs(): number {
+    return this.config.timeoutMs ?? 60_000;
   }
 
   private async getToken(): Promise<string> {
@@ -207,6 +213,7 @@ export class SfModelsApiProvider implements ModelProvider {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) {
       throw new Error(`OAuth token request failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
@@ -233,6 +240,7 @@ export class SfModelsApiProvider implements ModelProvider {
           'x-sfdc-app-context': 'EinsteinGPT',
         },
         body: JSON.stringify({ prompt }),
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
       if (!res.ok) {
         return {

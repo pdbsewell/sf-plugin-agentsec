@@ -42,7 +42,14 @@ export function discoverSecurityTestClasses(rootDir: string, suffix = 'SecurityT
   const walk = (dir: string): void => {
     if (!fs.existsSync(dir)) return;
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.sfdx') continue;
+      if (
+        entry.name === 'node_modules' ||
+        entry.name === '.git' ||
+        entry.name === '.sfdx' ||
+        entry.name === '.agentsec'
+      ) {
+        continue;
+      }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(full);
       else if (entry.name.endsWith(suffix)) {
@@ -97,11 +104,16 @@ export function parseSfApexTestJson(
   const hasTestsArray = Array.isArray(resultObj?.tests);
 
   if (!resultObj || (!hasSummary && !hasTestsArray)) {
-    const diag =
-      (typeof parsed.message === 'string' && parsed.message.trim()) ||
-      (typeof parsed.name === 'string' && parsed.name.trim()) ||
-      opts.stderr?.trim() ||
-      'sf apex run test returned an error or incomplete response without test results';
+    const timedOutRunId =
+      resultObj && typeof resultObj.testRunId === 'string' && resultObj.testRunId.trim()
+        ? resultObj.testRunId.trim()
+        : undefined;
+    const diag = timedOutRunId
+      ? `sf apex run test timed out waiting for async run '${timedOutRunId}' before results completed`
+      : (typeof parsed.message === 'string' && parsed.message.trim()) ||
+        (typeof parsed.name === 'string' && parsed.name.trim()) ||
+        opts.stderr?.trim() ||
+        'sf apex run test returned an error or incomplete response without test results';
     return {
       mode: 'executed',
       org,
@@ -187,16 +199,18 @@ export function parseSfApexTestJson(
   };
 }
 
-export async function runSfApexSecurityTests(
+export function buildSfApexTestArgs(
   classNames: string[],
   org: string,
-  timeoutMs = 180_000
-): Promise<ApexSecurityTestReport> {
+  timeoutMs = 300_000
+): string[] {
+  const waitMinutes = Math.max(1, Math.ceil(timeoutMs / 60_000));
   const args = [
     'apex',
     'run',
     'test',
-    '--synchronous',
+    '--wait',
+    String(waitMinutes),
     '--result-format',
     'json',
     '--target-org',
@@ -205,11 +219,19 @@ export async function runSfApexSecurityTests(
   for (const cls of classNames) {
     args.push('--class-names', cls);
   }
+  return args;
+}
 
+export async function runSfApexSecurityTests(
+  classNames: string[],
+  org: string,
+  timeoutMs = 300_000
+): Promise<ApexSecurityTestReport> {
+  const args = buildSfApexTestArgs(classNames, org, timeoutMs);
   const inv = resolveSfInvocation(args);
   try {
     const { stdout, stderr } = await execFileAsync(inv.command, inv.args, {
-      timeout: timeoutMs,
+      timeout: timeoutMs + 30_000,
       maxBuffer: 10 * 1024 * 1024,
     });
     return parseSfApexTestJson(stdout, classNames, org, { exitCode: 0, stderr });
@@ -318,9 +340,13 @@ export function mergeApexTestsIntoReadiness(
     blockers.push('Apex security test runner executed 0 test methods.');
   }
 
+  if (existing.decision === 'BLOCK' && (existing.blockers ?? []).length === 0 && blockers.length === 0) {
+    blockers.push('Prior readiness decision was BLOCK without recorded blocker details.');
+  }
+
   const updated: ReadinessDecision = {
     ...existing,
-    decision: blockers.length > 0 ? 'BLOCK' : existing.decision,
+    decision: blockers.length > 0 ? 'BLOCK' : 'RELEASE',
     blockers,
     warnings,
   };

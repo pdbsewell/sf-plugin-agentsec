@@ -48,6 +48,8 @@ export interface AuditSummary {
   bySeverity: Record<Severity, number>;
   byLayer: Record<AuditLayer, number>;
   gaps: number;
+  suppressed?: number;
+  status: 'PASS' | 'FAIL' | 'INCOMPLETE';
   passedGate: boolean;
   failOn: Severity;
 }
@@ -55,7 +57,9 @@ export interface AuditSummary {
 export interface AuditResult {
   target: string;
   targets: string[];
+  skippedBundles?: string[];
   org?: string;
+  orgSource?: 'flag' | 'default';
   timestamp: string;
   checksRun: AuditLayer[];
   findings: Finding[];
@@ -71,7 +75,8 @@ export function severityAtOrAbove(severity: Severity, threshold: Severity): bool
 export function summarizeFindings(
   findings: Finding[],
   gaps: AuditGap[],
-  failOn: Severity
+  failOn: Severity,
+  options: { failOnGaps?: boolean; inspectedAnything?: boolean; suppressed?: number } = {}
 ): AuditSummary {
   const bySeverity: Record<Severity, number> = {
     critical: 0,
@@ -93,12 +98,21 @@ export function summarizeFindings(
     byLayer[f.layer] = (byLayer[f.layer] ?? 0) + 1;
   }
   const hasBlocking = findings.some((f) => severityAtOrAbove(f.severity, failOn));
+  const incomplete = options.inspectedAnything === false;
+  const blockedByGaps = Boolean(options.failOnGaps && gaps.length > 0);
+  const status: AuditSummary['status'] = incomplete
+    ? 'INCOMPLETE'
+    : hasBlocking || blockedByGaps
+      ? 'FAIL'
+      : 'PASS';
   return {
     total: findings.length,
     bySeverity,
     byLayer,
     gaps: gaps.length,
-    passedGate: !hasBlocking,
+    ...(options.suppressed !== undefined && options.suppressed > 0 ? { suppressed: options.suppressed } : {}),
+    status,
+    passedGate: status === 'PASS',
     failOn,
   };
 }
