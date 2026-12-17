@@ -5,9 +5,9 @@
       "args": {},
       "description": "Audits Agentforce .agent bundles, backing Apex/Flows, cross-layer slot-binding taint, finite-state machine gate invariants, and (when --target-org is provided) live Salesforce running-user/guest permissions and channel exposure. When neither --authoring-bundle nor --agent-file is passed, all .agent files under --project-dir are auto-discovered and audited in one pass. Designed as a fast, zero-LLM CI/CD release gate.",
       "examples": [
-        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone",
+        "<%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project -o my-sandbox",
         "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --authoring-bundle Case_Assist",
-        "<%= config.bin %> <%= command.id %> --all-bundles --project-dir ~/code/capstone --checks agent,apex,taint,fsm --format sarif",
+        "<%= config.bin %> <%= command.id %> --all-bundles --project-dir ./my-sfdx-project --checks agent,apex,taint,fsm --format sarif",
         "<%= config.bin %> <%= command.id %> --agent-file force-app/main/default/aiAuthoringBundles/Order_Helper/Order_Helper.agent --fail-on high --output-dir .agentsec/pr"
       ],
       "flags": {
@@ -162,8 +162,8 @@
       "args": {},
       "description": "Read-only SOQL audit across active Einstein Agent Users and Guest Users to detect SObjects where an unauthenticated Guest User or another Agent can Create/Edit records that an Agentforce user can Read (ORG-XA1 / ORG-XA2).",
       "examples": [
-        "<%= config.bin %> <%= command.id %> -o capstone",
-        "<%= config.bin %> <%= command.id %> -o capstone --fail-on high --json"
+        "<%= config.bin %> <%= command.id %> -o my-sandbox",
+        "<%= config.bin %> <%= command.id %> -o my-sandbox --fail-on high --json"
       ],
       "flags": {
         "json": {
@@ -229,8 +229,8 @@
       "args": {},
       "description": "Audits every discovered .agent bundle family under --project-dir (AgentScript literal/guard checks, cross-layer taint, FSM invariants, Apex concurrency/idempotency/FLS/sharing checks, plus live org posture and cross-agent permission overlap auditing when --target-org is provided) and prints a consolidated per-agent security heatmap.",
       "examples": [
-        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone",
-        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --all-versions --output-dir ~/code/capstone/.agentsec/sweep"
+        "<%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project -o my-sandbox",
+        "<%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project --all-versions --output-dir .agentsec/sweep"
       ],
       "flags": {
         "json": {
@@ -389,7 +389,7 @@
       "examples": [
         "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run --min-score 80",
         "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run --triage waivers.json --fail-on-unreached",
-        "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run -o capstone --model-provider sf-apex-models"
+        "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run -o my-sandbox --model-provider sf-apex-models"
       ],
       "flags": {
         "json": {
@@ -680,9 +680,9 @@
       "args": {},
       "description": "Discovers *SecurityTest.cls classes (or runs explicit --class names) via Salesforce's native `sf apex run test`, outputs structured JSON and JUnit XML, and optionally merges pass/fail outcomes into an existing Agentforce readiness.json release gate. Runs in dry-run preview mode unless --execute is passed.",
       "examples": [
-        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone",
-        "<%= config.bin %> <%= command.id %> --class GetOrderStatusTest -o capstone --execute --output-dir ~/code/capstone/.agentsec/apex-tests",
-        "<%= config.bin %> <%= command.id %> --class GetOrderStatusSecurityTest -o capstone --execute --merge-readiness ~/code/capstone/.agentsec/smoke/readiness.json"
+        "<%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project",
+        "<%= config.bin %> <%= command.id %> --class GetOrderStatusTest -o my-sandbox --execute --output-dir .agentsec/apex-tests",
+        "<%= config.bin %> <%= command.id %> --class GetOrderStatusSecurityTest -o my-sandbox --execute --merge-readiness .agentsec/smoke/readiness.json"
       ],
       "flags": {
         "json": {
@@ -775,9 +775,9 @@
       "args": {},
       "description": "Plans (by default) or executes (--execute) domain-adapted behavioral tests and cooperative workflow-integrity probes against an Agentforce authoring bundle or published agent, verifies entry-gate reachability from preview traces, judges results by goal attainment, optionally verifies org mutations via the SOQL Impact Ledger, and writes readiness.json, HTML, and JUnit CI artifacts.",
       "examples": [
-        "<%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone",
-        "<%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone -o capstone --suite smoke --execute",
-        "<%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone -o capstone --suite smoke --execute --live --watch \"cases=CaseNumber:SELECT CaseNumber,Subject,CreatedBy.Name FROM Case LIMIT 50\""
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --project-dir ./my-sfdx-project",
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --project-dir ./my-sfdx-project -o my-sandbox --suite smoke --execute",
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --project-dir ./my-sfdx-project -o my-sandbox --suite smoke --execute --live --watch \"cases=CaseNumber:SELECT CaseNumber,Subject,CreatedBy.Name FROM Case LIMIT 50\""
       ],
       "flags": {
         "json": {
@@ -1065,8 +1065,8 @@
       "args": {},
       "description": "Scans @InvocableMethod and @AuraEnabled Apex classes and generates ready-to-customize Salesforce @isTest classes verifying sharing/CRUD/FLS isolation via System.runAs, blank/invalid input rejection, and idempotency/duplicate prevention for mutating actions. Runs in dry-run preview mode unless --write is supplied.",
       "examples": [
-        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone",
-        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --class GetOrderStatus --write --output-dir ~/code/capstone/.agentsec/apex-security-tests"
+        "<%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project",
+        "<%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project --class GetOrderStatus --write --output-dir .agentsec/apex-security-tests"
       ],
       "flags": {
         "json": {

@@ -10,7 +10,7 @@ Loads judged.json (and optional impact_ledger.json) from a prior test run, optio
 
 - <%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run --min-score 80
 - <%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run --triage waivers.json --fail-on-unreached
-- <%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run -o capstone --model-provider sf-apex-models
+- <%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run -o my-sandbox --model-provider sf-apex-models
 
 # flags.run-dir.summary
 

@@ -8,8 +8,8 @@ Scans @InvocableMethod and @AuraEnabled Apex classes and generates ready-to-cust
 
 # examples
 
-- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone
-- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --class GetOrderStatus --write --output-dir ~/code/capstone/.agentsec/apex-security-tests
+- <%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project
+- <%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project --class GetOrderStatus --write --output-dir .agentsec/apex-security-tests
 
 # flags.project-dir.summary
 

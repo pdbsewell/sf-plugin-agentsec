@@ -8,9 +8,9 @@ Discovers *SecurityTest.cls classes (or runs explicit --class names) via Salesfo
 
 # examples
 
-- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone
-- <%= config.bin %> <%= command.id %> --class GetOrderStatusTest -o capstone --execute --output-dir ~/code/capstone/.agentsec/apex-tests
-- <%= config.bin %> <%= command.id %> --class GetOrderStatusSecurityTest -o capstone --execute --merge-readiness ~/code/capstone/.agentsec/smoke/readiness.json
+- <%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project
+- <%= config.bin %> <%= command.id %> --class GetOrderStatusTest -o my-sandbox --execute --output-dir .agentsec/apex-tests
+- <%= config.bin %> <%= command.id %> --class GetOrderStatusSecurityTest -o my-sandbox --execute --merge-readiness .agentsec/smoke/readiness.json
 
 # flags.project-dir.summary
 

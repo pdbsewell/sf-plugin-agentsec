@@ -54,7 +54,7 @@ const VALIDATION_GUARD_RE =
 const IDEMPOTENCY_GUARD_RE =
   /(upsert\b|idempoten|external_?id|correlation_?id|dedup|request_?key|DuplicateError|existing[A-Z]\w*)/i;
 const STATE_OWNERSHIP_GUARD_RE =
-  /(\bOwnerId\b|\bContactId\b|\bAccountId\b|UserInfo\.getUserId|\bStatus\b|\bStageName\b|\bIsClosed\b|Identity_Contact__c|\bActive\b)/i;
+  /(\bOwnerId\b|\bContactId\b|\bAccountId\b|UserInfo\.getUserId|\bStatus\b|\bStageName\b|\bIsClosed\b|\bActive\b)/i;
 const FLOW_FILTER_TPL_RE = /<filters>(?:(?!<\/filters>)[\s\S])*?<stringValue>\s*\{!\w+/i;
 const ARG_RE = /Database\.(?:query|countQuery|getQueryLocator)\s*\(([\s\S]*?)\)\s*;/gi;
 const SOQL_ASSIGN_RE = /\bString\s+(\w+)\s*=\s*([\s\S]*?);/g;

@@ -8,8 +8,8 @@ Read-only SOQL audit across active Einstein Agent Users and Guest Users to detec
 
 # examples
 
-- <%= config.bin %> <%= command.id %> -o capstone
-- <%= config.bin %> <%= command.id %> -o capstone --fail-on high --json
+- <%= config.bin %> <%= command.id %> -o my-sandbox
+- <%= config.bin %> <%= command.id %> -o my-sandbox --fail-on high --json
 
 # flags.fail-on.summary
 

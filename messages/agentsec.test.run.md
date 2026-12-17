@@ -8,9 +8,9 @@ Plans (by default) or executes (--execute) domain-adapted behavioral tests and c
 
 # examples
 
-- <%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone
-- <%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone -o capstone --suite smoke --execute
-- <%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone -o capstone --suite smoke --execute --live --watch "cases=CaseNumber:SELECT CaseNumber,Subject,CreatedBy.Name FROM Case LIMIT 50"
+- <%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --project-dir ./my-sfdx-project
+- <%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --project-dir ./my-sfdx-project -o my-sandbox --suite smoke --execute
+- <%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --project-dir ./my-sfdx-project -o my-sandbox --suite smoke --execute --live --watch "cases=CaseNumber:SELECT CaseNumber,Subject,CreatedBy.Name FROM Case LIMIT 50"
 
 # flags.authoring-bundle.summary
 

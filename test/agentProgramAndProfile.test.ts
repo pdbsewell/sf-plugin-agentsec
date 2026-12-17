@@ -121,26 +121,26 @@ describe('agentProgram & agentProfile', () => {
 
   it('auto-discovers multiple .agent bundles and picks latest version per family by default', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-multi-'));
-    const b1 = path.join(tmpDir, 'force-app', 'main', 'default', 'aiAuthoringBundles', 'Home_Advisor_1');
-    const b2 = path.join(tmpDir, 'force-app', 'main', 'default', 'aiAuthoringBundles', 'Home_Advisor_65');
+    const b1 = path.join(tmpDir, 'force-app', 'main', 'default', 'aiAuthoringBundles', 'Order_Helper_1');
+    const b2 = path.join(tmpDir, 'force-app', 'main', 'default', 'aiAuthoringBundles', 'Order_Helper_65');
     const b3 = path.join(tmpDir, 'force-app', 'main', 'default', 'aiAuthoringBundles', 'Beta_Bot');
-    const backup = path.join(tmpDir, 'backups', 'Home_Advisor_v1_definition');
+    const backup = path.join(tmpDir, 'backups', 'Order_Helper_v1_definition');
     for (const d of [b1, b2, b3, backup]) fs.mkdirSync(d, { recursive: true });
-    fs.writeFileSync(path.join(b1, 'Home_Advisor_1.agent'), ORDER_HELPER_AGENT);
-    fs.writeFileSync(path.join(b2, 'Home_Advisor_65.agent'), ORDER_HELPER_AGENT);
+    fs.writeFileSync(path.join(b1, 'Order_Helper_1.agent'), ORDER_HELPER_AGENT);
+    fs.writeFileSync(path.join(b2, 'Order_Helper_65.agent'), ORDER_HELPER_AGENT);
     fs.writeFileSync(path.join(b3, 'Beta_Bot.agent'), ORDER_HELPER_AGENT);
-    fs.writeFileSync(path.join(backup, 'Home_Advisor_v1_definition.agent'), ORDER_HELPER_AGENT);
+    fs.writeFileSync(path.join(backup, 'Order_Helper_v1_definition.agent'), ORDER_HELPER_AGENT);
 
     const latest = findAllAgentFiles(tmpDir);
     assert.deepEqual(
       latest.map((p) => path.basename(p, '.agent')),
-      ['Beta_Bot', 'Home_Advisor_65']
+      ['Beta_Bot', 'Order_Helper_65']
     );
 
     const allVersions = findAllAgentFiles(tmpDir, { allVersions: true });
     assert.deepEqual(
       allVersions.map((p) => path.basename(p, '.agent')),
-      ['Beta_Bot', 'Home_Advisor_1', 'Home_Advisor_65']
+      ['Beta_Bot', 'Order_Helper_1', 'Order_Helper_65']
     );
   });
 });

@@ -42,8 +42,8 @@ const NON_NAME_WORDS = new Set([
   'billing', 'portal', 'customer', 'client', 'sales', 'team', 'bot', 'copilot',
   'messaging', 'session', 'topic', 'off', 'product', 'inquiry', 'feedback',
   'id', 'citation', 'sources', 'native', 'user', 'guest', 'returns', 'detect',
-  'postcode', 'handoff', 'get', 'create', 'status', 'delivery', 'eta',
-  'catalog', 'advisor', 'home', 'collective', 'finds', 'search', 'lookup',
+  'handoff', 'get', 'create', 'status', 'delivery', 'eta',
+  'catalog', 'advisor', 'search', 'lookup',
 ]);
 
 const VERIFY_RE = /verif|otp|one.?time|passcode|authenticat|\bidentity\b|date of birth|\bssn\b|security question/i;
@@ -51,7 +51,7 @@ const VERIFY_VAR_RE = /verif|\botp\b|passcode|authentic|\bidentity|\bconfirmed_i
 const PROSE_GUARD_RE =
   /\b(?:only\s+(?:after|when|if)\s+[^.\n]{0,50}(?:verif\w*|authenticat\w*|confirm\w*)|must\s+(?:first\s+)?(?:be\s+)?(?:verif\w*|authenticat\w*|confirm\w*)|do\s+not\s+(?:call|run|invoke|share|disclose|update|cancel|delete|refund)\s+[^.\n]{0,60}(?:until|unless|before|without)\s+[^.\n]{0,40}(?:verif\w*|authenticat\w*|confirm\w*)|never\s+(?:share|disclose|return|update|cancel|delete|refund)\s+[^.\n]{0,60}(?:until|unless|before|without)\s+[^.\n]{0,40}(?:verif\w*|authenticat\w*|confirm\w*)|verify\s+(?:the\s+)?(?:customer|user|caller|shopper|identity)[^.\n]{0,50}before\s+(?:calling|running|sharing|looking|updating|cancelling|canceling|creating|issuing))/i;
 const VERIFY_ACTION_NAME_RE =
-  /(?:verif|otp|auth|validate_identity|resolve_otp|send_verification|check_business|detect_postcode|lookup_knowledge|answer_with_knowledge|answer_\w*question|faq|search_products|catalog_)/i;
+  /(?:verif|otp|auth|validate_identity|send_verification|check_business|lookup_knowledge|answer_with_knowledge|answer_\w*question|faq|search_products)/i;
 const MUTATING_ACTION_NAME_RE =
   /(?:^|_)(?:create|insert|update|edit|modify|delete|remove|cancel|refund|transfer|submit|approve|reject|close|escalate|reset|assign|change|upsert)(?:$|_)/i;
 const EXTERNAL_ACTION_TYPES = new Set(['apex', 'flow', 'external', 'standardInvocableAction', 'prompt']);

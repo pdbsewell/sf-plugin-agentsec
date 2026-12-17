@@ -30,16 +30,16 @@ npm test
 sf plugins link .
 
 # 1. Static + org posture audit (PR gate)
-sf agentsec audit --project-dir ~/code/capstone -o capstone --format sarif --output-dir .agentsec/audit
+sf agentsec audit --project-dir ./my-sfdx-project -o my-sandbox --format sarif --output-dir .agentsec/audit
 
 # 2. Org-wide defensive posture heatmap sweep
-sf agentsec sweep --project-dir ~/code/capstone -o capstone --output-dir .agentsec/sweep
+sf agentsec sweep --project-dir ./my-sfdx-project -o my-sandbox --output-dir .agentsec/sweep
 
 # 3. Cross-agent & Guest permission overlap audit
-sf agentsec permissions -o capstone
+sf agentsec permissions -o my-sandbox
 
 # 4. Preview defensive Apex System.runAs security test scaffolds (add --write to save)
-sf agentsec test scaffold --project-dir ~/code/capstone
+sf agentsec test scaffold --project-dir ./my-sfdx-project
 
 # 5. Evaluate release gate with waivers, or verify fixes across runs
 sf agentsec gate evaluate --run-dir .agentsec/smoke --triage waivers.json --min-score 80

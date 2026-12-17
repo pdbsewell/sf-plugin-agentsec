@@ -252,7 +252,7 @@ export function findAllAgentFiles(projectDir: string, options: { allVersions?: b
   const candidates = inBundles.length > 0 ? inBundles : all;
   if (options.allVersions) return candidates;
 
-  // Group numeric-versioned bundles (e.g. Home_Advisor_1 .. Home_Advisor_65 or
+  // Group numeric-versioned bundles (e.g. Order_Helper_1 .. Order_Helper_65 or
   // MyAgent_v1 .. MyAgent_v12) and select only the highest version per family.
   const latestByFamily = new Map<string, { version: number; filePath: string }>();
   const unversioned: string[] = [];

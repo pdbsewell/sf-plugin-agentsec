@@ -8,9 +8,9 @@ Audits Agentforce .agent bundles, backing Apex/Flows, cross-layer slot-binding t
 
 # examples
 
-- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone
+- <%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project -o my-sandbox
 - <%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --authoring-bundle Case_Assist
-- <%= config.bin %> <%= command.id %> --all-bundles --project-dir ~/code/capstone --checks agent,apex,taint,fsm --format sarif
+- <%= config.bin %> <%= command.id %> --all-bundles --project-dir ./my-sfdx-project --checks agent,apex,taint,fsm --format sarif
 - <%= config.bin %> <%= command.id %> --agent-file force-app/main/default/aiAuthoringBundles/Order_Helper/Order_Helper.agent --fail-on high --output-dir .agentsec/pr
 
 # flags.authoring-bundle.summary

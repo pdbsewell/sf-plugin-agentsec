@@ -8,8 +8,8 @@ Audits every discovered .agent bundle family under --project-dir (AgentScript li
 
 # examples
 
-- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone
-- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --all-versions --output-dir ~/code/capstone/.agentsec/sweep
+- <%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project -o my-sandbox
+- <%= config.bin %> <%= command.id %> --project-dir ./my-sfdx-project --all-versions --output-dir .agentsec/sweep
 
 # flags.project-dir.summary
 
