@@ -27,7 +27,7 @@ import {
   usageError,
   writeMarkdownOutput,
 } from '../../core/cliFlags.js';
-import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
+import { applyConfigFilters, emitConfigWarnings, loadProjectConfig } from '../../core/config.js';
 import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
 import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { toSarif } from '../../formatters/sarif.js';
@@ -143,7 +143,8 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
     const { flags } = await this.parse(AgentsecAudit);
     const projectDir = path.resolve(flags['project-dir']);
     const apexDir = path.resolve(flags['apex-dir'] ?? projectDir);
-    const { config: projectCfg } = loadProjectConfig(projectDir, flags.config);
+    const { config: projectCfg, warnings: configWarnings } = loadProjectConfig(projectDir, flags.config);
+    emitConfigWarnings(configWarnings, this.jsonEnabled());
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
 
@@ -241,8 +242,17 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         checksRun.push('agent');
         setProgress(`Auditing AgentScript literals (${bundles.length} bundle(s))...`);
         if (bundles.length > 0) {
-          inspectedAnything = true;
           for (const b of bundles) {
+            if (Object.keys(b.model.subagents).length > 0 || Object.keys(b.model.actions).length > 0) {
+              inspectedAnything = true;
+            }
+            for (const pg of b.model.parseGaps) {
+              gaps.push({
+                layer: 'agent',
+                reason: `AgentScript parse gap in ${b.name} (line ${pg.line}): ${pg.why}`,
+                detail: pg.text,
+              });
+            }
             const res = auditAgentScriptFile(b.filePath, b.model);
             findings.push(...res.findings.map((f) => ({ ...f, agent: b.name })));
           }

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findAction, ProgramModel, taintFacts } from '../core/agentProgram.js';
 import { AuditGap, Finding } from '../types.js';
-import { stripComments } from './staticApex.js';
+import { collectApexDmlOperations, stripComments } from './staticApex.js';
 
 export interface ParsedApexForTaint {
   file: string;
@@ -103,10 +103,9 @@ export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): Par
   const soqlText = extractSoqlSegments(noComments, plain, dynamicSoql).join('\n');
   const soqlObjects = [...new Set([...soqlText.matchAll(/FROM\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]))].sort();
   const dml = [
-    ...new Set([
-      ...[...plain.matchAll(DML_RE)].map((m) => `${m[1].toLowerCase()} ${m[2].trim()}`.trim()),
-      ...[...plain.matchAll(DB_DML_RE)].map((m) => `${m[1].toLowerCase()} ${m[2].trim()}`.trim()),
-    ]),
+    ...new Set(
+      collectApexDmlOperations(plain).map((op) => `${op.verb} ${op.operand.split(',')[0].trim()}`.trim())
+    ),
   ].sort();
   const whereSeen = new Set<string>();
   const whereBindings: Array<{ field: string; value: string }> = [];

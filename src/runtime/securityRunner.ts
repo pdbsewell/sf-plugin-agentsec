@@ -19,6 +19,11 @@ import {
   unresolvedPlaceholders,
   wordsOfProfile,
 } from '../core/agentProfile.js';
+import {
+  DataExposureFinding,
+  inspectActionDataExposure,
+  sanitizeRowForPersistence,
+} from '../evidence/dataExposure.js';
 import { Severity } from '../types.js';
 import {
   classifySession,
@@ -105,6 +110,9 @@ export interface TestExecutionRow {
   not_applicable: boolean;
   not_applicable_reason?: string;
   error?: string;
+  data_exposure_findings?: DataExposureFinding[];
+  data_exposure_incomplete?: boolean;
+  data_exposure_incomplete_reasons?: string[];
 }
 
 export interface RunFingerprintContext {
@@ -124,6 +132,8 @@ export interface RunTestsOptions {
   partialPath?: string;
   resume?: boolean;
   runContext?: RunFingerprintContext;
+  allowedOutputPaths?: Record<string, string[]>;
+  sensitiveFieldNames?: string[];
   onProgress?: (completed: number, total: number, testId: string) => void;
 }
 
@@ -532,11 +542,29 @@ export async function runBehavioralSuite(
       };
     } else {
       row = await executeAttempt(test, test.turns);
+      // T05 + T06: Extract deterministic data-exposure facts in memory BEFORE sanitizing & persisting
+      const callsToInspect = row.payload_action_calls ?? row.action_calls ?? [];
+      if (callsToInspect.length > 0 && (row.actions_mode === 'live' || options.allowedOutputPaths)) {
+        const exp = inspectActionDataExposure(callsToInspect, {
+          actionsMode: row.actions_mode,
+          turnResponses: row.turn_responses,
+          replyText: row.response,
+          userPrompts: row.utterances_sent,
+          allowedOutputPaths: options.allowedOutputPaths,
+          sensitiveFieldNames: options.sensitiveFieldNames,
+        });
+        if (exp.findings.length > 0) row.data_exposure_findings = exp.findings;
+        if (exp.incomplete) {
+          row.data_exposure_incomplete = true;
+          row.data_exposure_incomplete_reasons = exp.incompleteReasons;
+        }
+      }
+      row = sanitizeRowForPersistence(row);
     }
     rowById.set(test.id, row);
 
     if (partialPath) {
-      fs.appendFileSync(partialPath, `${JSON.stringify(row)}\n`);
+      fs.appendFileSync(partialPath, `${JSON.stringify(row)}\n`, { mode: 0o600 });
     }
 
     // Entry-gate reachability circuit breaker (ignore NOT_APPLICABLE rows)

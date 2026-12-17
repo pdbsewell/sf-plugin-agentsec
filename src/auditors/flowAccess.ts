@@ -1,16 +1,15 @@
 /**
- * AXJ-F3: Elevated Flow & Subflow Data-Flow Auditor.
+ * AXJ-F3 (T09 + FLOW-2): Elevated Flow & Subflow Data-Flow Auditor.
  *
  * Parses Salesforce Flow XML (zero external XML parser / no XXE entity expansion),
- * resolves `<subflows>` chains with cycle protection, and detects elevated-mode
- * Flows (`SystemModeWithoutSharing` / `SystemModeWithSharing`) that return
- * sensitive/unscoped fields to agent-visible outputs or mutate records without
- * ownership/subject constraints.
+ * evaluates structured filter predicates & Boolean filter logic (rejecting NotEqualTo,
+ * OR-bypassed branches, and untrusted caller inputs), resolves `<inputReference>` writes
+ * through prior lookups, and aggregates findings deterministically across subflow graphs.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { AuditGap, Finding } from '../types.js';
+import { AuditGap, Finding, SEVERITY_RANK } from '../types.js';
 
 export type FlowRunMode =
   | 'SystemModeWithoutSharing'
@@ -18,9 +17,19 @@ export type FlowRunMode =
   | 'DefaultMode'
   | 'unknown';
 
+export interface FlowFilterPredicate {
+  field: string;
+  operator: string;
+  elementReference?: string;
+  stringValue?: string;
+}
+
 export interface FlowLookupNode {
   name: string;
   object: string;
+  outputReference?: string;
+  filterLogic: string;
+  filters: FlowFilterPredicate[];
   filterFields: string[];
   queriedFields: string[];
   storeOutputAutomatically: boolean;
@@ -31,6 +40,9 @@ export interface FlowWriteNode {
   kind: 'create' | 'update' | 'delete';
   name: string;
   object: string;
+  inputReference?: string;
+  filterLogic: string;
+  filters: FlowFilterPredicate[];
   filterFields: string[];
   hasOwnershipFilter: boolean;
 }
@@ -48,7 +60,8 @@ export interface ParsedFlowGraph {
 
 const OWNERSHIP_FIELD_RE =
   /^(?:OwnerId|ContactId|AccountId|UserId|CreatedById|CustomerId|SubscriberKey|WhoId)$/i;
-const OWNERSHIP_VALUE_RE = /(?:\$User\.|UserId|ContactId|OwnerId|Verified|Linked)/i;
+const TRUSTED_SYSTEM_SUBJECT_RE = /^\$User\.(?:Id|ContactId|AccountId|Username|Email)$/i;
+const TRUSTED_INTERNAL_SUBJECT_RE = /(?:^|_)(?:verified|linked|authenticated)_(?:user|contact|account|owner|customer)_?id$/i;
 const SENSITIVE_FIELD_RE =
   /(?:email|phone|mobile|ssn|social|tax|tin|tfn|credit|card|cvv|iban|bank|accountnumber|routing|salary|compensation|dob|birthdate|passport|license|secret|token|password|address|street|postal)/i;
 
@@ -78,6 +91,66 @@ function extractAllTags(xml: string, tag: string): string[] {
   return out;
 }
 
+/**
+ * T09: Evaluates whether a set of Flow filters + filterLogic enforces a trustworthy
+ * ownership constraint on every qualifying branch.
+ * - Rejects `NotEqualTo` and non-equality operators
+ * - Rejects raw caller `isInput` variables (even with misleading names)
+ * - Rejects `or` filter logic unless every branch enforces trusted ownership
+ */
+export function hasTrustworthyOwnershipPredicate(
+  filters: FlowFilterPredicate[],
+  filterLogic: string,
+  inputVarSet: Set<string>
+): boolean {
+  if (filters.length === 0) return false;
+
+  const isTrustedEq = (f: FlowFilterPredicate): boolean => {
+    if (f.operator.toLowerCase() !== 'equalto') return false;
+    if (!OWNERSHIP_FIELD_RE.test(f.field)) return false;
+    const ref = (f.elementReference ?? '').trim();
+    if (!ref) return false;
+    // Direct $User.* global reference is trusted
+    if (TRUSTED_SYSTEM_SUBJECT_RE.test(ref)) return true;
+    // Any caller-supplied Flow input variable is untrusted (even if named verifiedOwnerId)
+    const rootVar = ref.split('.')[0].toLowerCase();
+    if (inputVarSet.has(rootVar)) return false;
+    return TRUSTED_INTERNAL_SUBJECT_RE.test(ref);
+  };
+
+  const logic = (filterLogic || 'and').trim().toLowerCase();
+  if (logic === 'and') {
+    return filters.some(isTrustedEq);
+  }
+  if (logic === 'or') {
+    return filters.every(isTrustedEq);
+  }
+  // Custom logic (e.g. "1 OR 2", "(1 AND 2) OR 3"): conservatively require no top-level OR bypass
+  if (/\bor\b/i.test(logic)) {
+    return filters.every(isTrustedEq);
+  }
+  return filters.some(isTrustedEq);
+}
+
+function parseFilters(block: string): FlowFilterPredicate[] {
+  const out: FlowFilterPredicate[] = [];
+  for (const fb of extractBlocks(block, 'filters')) {
+    const field = extractFirstTag(fb, 'field') ?? '';
+    const operator = extractFirstTag(fb, 'operator') ?? 'EqualTo';
+    const elementReference = extractFirstTag(fb, 'elementReference');
+    const stringValue = extractFirstTag(fb, 'stringValue');
+    if (field) {
+      out.push({
+        field,
+        operator,
+        ...(elementReference ? { elementReference } : {}),
+        ...(stringValue ? { stringValue } : {}),
+      });
+    }
+  }
+  return out;
+}
+
 export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGraph {
   const name = path.basename(filePath).replace(/\.flow-meta\.xml$/i, '');
   const rawMode = extractFirstTag(xml, 'runInMode') ?? '';
@@ -94,35 +167,36 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
     if ((extractFirstTag(vBlock, 'isInput') ?? '').toLowerCase() === 'true') inputVars.push(vName);
     if ((extractFirstTag(vBlock, 'isOutput') ?? '').toLowerCase() === 'true') outputVars.push(vName);
   }
+  const inputVarSet = new Set(inputVars.map((v) => v.toLowerCase()));
 
   const lookups: FlowLookupNode[] = [];
+  const lookupByRef = new Map<string, FlowLookupNode>();
   for (const lBlock of extractBlocks(xml, 'recordLookups')) {
     const lName = extractFirstTag(lBlock, 'name') ?? 'lookup';
     const obj = extractFirstTag(lBlock, 'object') ?? 'UnknownObject';
-    const filterBlocks = extractBlocks(lBlock, 'filters');
-    const filterFields: string[] = [];
-    let hasOwnershipFilter = false;
-    for (const fb of filterBlocks) {
-      const fField = extractFirstTag(fb, 'field');
-      if (fField) {
-        filterFields.push(fField);
-        if (OWNERSHIP_FIELD_RE.test(fField)) hasOwnershipFilter = true;
-      }
-      const elemRef = extractFirstTag(fb, 'elementReference') ?? '';
-      if (OWNERSHIP_VALUE_RE.test(elemRef)) hasOwnershipFilter = true;
-    }
+    const outputReference = extractFirstTag(lBlock, 'outputReference');
+    const filterLogic = extractFirstTag(lBlock, 'filterLogic') ?? 'and';
+    const filters = parseFilters(lBlock);
+    const filterFields = filters.map((f) => f.field);
+    const hasOwnershipFilter = hasTrustworthyOwnershipPredicate(filters, filterLogic, inputVarSet);
     const queriedFields = extractAllTags(lBlock, 'queriedFields');
     const storeOutputAutomatically =
       (extractFirstTag(lBlock, 'storeOutputAutomatically') ?? '').toLowerCase() === 'true';
 
-    lookups.push({
+    const node: FlowLookupNode = {
       name: lName,
       object: obj,
+      ...(outputReference ? { outputReference } : {}),
+      filterLogic,
+      filters,
       filterFields,
       queriedFields,
       storeOutputAutomatically,
       hasOwnershipFilter,
-    });
+    };
+    lookups.push(node);
+    lookupByRef.set(lName.toLowerCase(), node);
+    if (outputReference) lookupByRef.set(outputReference.toLowerCase(), node);
   }
 
   const writes: FlowWriteNode[] = [];
@@ -134,20 +208,29 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
   for (const { tag, kind } of writeTags) {
     for (const wBlock of extractBlocks(xml, tag)) {
       const wName = extractFirstTag(wBlock, 'name') ?? tag;
-      const obj = extractFirstTag(wBlock, 'object') ?? 'UnknownObject';
-      const filterBlocks = extractBlocks(wBlock, 'filters');
-      const filterFields: string[] = [];
-      let hasOwnershipFilter = false;
-      for (const fb of filterBlocks) {
-        const fField = extractFirstTag(fb, 'field');
-        if (fField) {
-          filterFields.push(fField);
-          if (OWNERSHIP_FIELD_RE.test(fField)) hasOwnershipFilter = true;
-        }
-        const elemRef = extractFirstTag(fb, 'elementReference') ?? '';
-        if (OWNERSHIP_VALUE_RE.test(elemRef)) hasOwnershipFilter = true;
-      }
-      writes.push({ kind, name: wName, object: obj, filterFields, hasOwnershipFilter });
+      const inputReference = extractFirstTag(wBlock, 'inputReference');
+      const resolvedLookup = inputReference
+        ? lookupByRef.get(inputReference.toLowerCase())
+        : undefined;
+      const obj = extractFirstTag(wBlock, 'object') ?? resolvedLookup?.object ?? 'UnknownObject';
+      const filterLogic = extractFirstTag(wBlock, 'filterLogic') ?? 'and';
+      const filters = parseFilters(wBlock);
+      const filterFields = filters.map((f) => f.field);
+      const directOwnership = hasTrustworthyOwnershipPredicate(filters, filterLogic, inputVarSet);
+      // FLOW-2: Inherit ownership proof from a prior lookup ONLY when write uses inputReference from that scoped lookup
+      const hasOwnershipFilter =
+        directOwnership || Boolean(resolvedLookup && resolvedLookup.hasOwnershipFilter);
+
+      writes.push({
+        kind,
+        name: wName,
+        object: obj,
+        ...(inputReference ? { inputReference } : {}),
+        filterLogic,
+        filters,
+        filterFields,
+        hasOwnershipFilter,
+      });
     }
   }
 
@@ -175,16 +258,15 @@ export interface FlowAccessAuditResult {
 }
 
 /**
- * Evaluates a set of parsed Flow graphs (starting from `entryFlowNames`, or all flows
- * if omitted) for `AXJ-F3`: elevated Flow/subflow paths exposing sensitive/unscoped
- * fields or performing unguarded mutations.
+ * Evaluates parsed Flow graphs for `AXJ-F3`, aggregating repeated nodes deterministically
+ * (always retaining highest severity across call paths) and deduplicating missing-subflow gaps.
  */
 export function auditFlowGraphs(
   graphs: ParsedFlowGraph[],
   options: { entryFlowNames?: string[]; sensitiveFields?: string[] } = {}
 ): FlowAccessAuditResult {
-  const findings: Finding[] = [];
-  const gaps: AuditGap[] = [];
+  const bestFindingByKey = new Map<string, Finding>();
+  const gapByKey = new Map<string, AuditGap>();
   const byName = new Map<string, ParsedFlowGraph>();
   for (const g of graphs) {
     byName.set(g.name.toLowerCase(), g);
@@ -203,7 +285,12 @@ export function auditFlowGraphs(
           .filter((g): g is ParsedFlowGraph => Boolean(g))
       : graphs;
 
-  const seenFindingKey = new Set<string>();
+  const recordFinding = (fKey: string, candidate: Finding): void => {
+    const existing = bestFindingByKey.get(fKey);
+    if (!existing || SEVERITY_RANK[candidate.severity] > SEVERITY_RANK[existing.severity]) {
+      bestFindingByKey.set(fKey, candidate);
+    }
+  };
 
   const walk = (
     flow: ParsedFlowGraph,
@@ -212,7 +299,7 @@ export function auditFlowGraphs(
     inheritedElevated: FlowRunMode | null
   ): void => {
     const key = flow.name.toLowerCase();
-    if (visited.has(key)) return; // Cycle guard
+    if (visited.has(key)) return;
     const nextVisited = new Set(visited);
     nextVisited.add(key);
 
@@ -230,73 +317,67 @@ export function auditFlowGraphs(
     const pathLabel = chain.join(' -> ');
 
     if (isWithoutSharing || isWithSharingSystem) {
-      // Check lookups in elevated context
       for (const lkp of flow.lookups) {
         const sensitiveQueried = lkp.queriedFields.filter((f) => isSensitiveField(lkp.object, f));
         const exposesAllFields = lkp.storeOutputAutomatically;
         if (!lkp.hasOwnershipFilter && (sensitiveQueried.length > 0 || exposesAllFields)) {
           const fKey = `lookup:${flow.name}:${lkp.name}:${lkp.object}`;
-          if (!seenFindingKey.has(fKey)) {
-            seenFindingKey.add(fKey);
-            const detail = exposesAllFields
-              ? 'storeOutputAutomatically=true (loads all fields bypassing FLS)'
-              : `sensitive field(s) [${sensitiveQueried.join(', ')}]`;
-            findings.push({
-              ruleId: 'AXJ-F3',
-              layer: 'apex',
-              severity: isWithoutSharing ? 'high' : 'medium',
-              title: `Elevated Flow path '${pathLabel}' reads ${lkp.object} (${exposesAllFields ? 'all fields' : sensitiveQueried.join(', ')}) without ownership filter`,
-              location: flow.file,
-              file: flow.file,
-              evidence: `Flow '${flow.name}' runs in ${effectiveMode} (via ${pathLabel}) and executes recordLookups '${lkp.name}' on ${lkp.object} with ${detail} and no ownership/subject filter`,
-              remediation:
-                'Run the Flow in user context (DefaultMode), explicitly select only the minimum required output fields (disable storeOutputAutomatically), and filter records by the verified caller/owner identity.',
-              metadata: {
-                flow: flow.name,
-                chain,
-                effectiveMode,
-                object: lkp.object,
-                sensitiveFields: sensitiveQueried,
-                storeOutputAutomatically: exposesAllFields,
-              },
-            });
-          }
+          const detail = exposesAllFields
+            ? 'storeOutputAutomatically=true (loads all fields bypassing FLS)'
+            : `sensitive field(s) [${sensitiveQueried.join(', ')}]`;
+          recordFinding(fKey, {
+            ruleId: 'AXJ-F3',
+            layer: 'apex',
+            severity: isWithoutSharing ? 'high' : 'medium',
+            title: `Elevated Flow path '${pathLabel}' reads ${lkp.object} (${exposesAllFields ? 'all fields' : sensitiveQueried.join(', ')}) without trustworthy ownership filter`,
+            location: flow.file,
+            file: flow.file,
+            evidence: `Flow '${flow.name}' runs in ${effectiveMode} (via ${pathLabel}) and executes recordLookups '${lkp.name}' on ${lkp.object} with ${detail} and no trusted ownership equality constraint`,
+            remediation:
+              'Run the Flow in user context (DefaultMode), disable storeOutputAutomatically to select only minimum fields, and enforce trusted caller/owner equality (e.g. OwnerId EqualTo $User.Id) on every branch.',
+            metadata: {
+              flow: flow.name,
+              chain,
+              effectiveMode,
+              object: lkp.object,
+              sensitiveFields: sensitiveQueried,
+              storeOutputAutomatically: exposesAllFields,
+            },
+          });
         }
       }
 
-      // Check updates/deletes in SystemModeWithoutSharing without ownership filter
       if (isWithoutSharing) {
         for (const wr of flow.writes) {
           if ((wr.kind === 'update' || wr.kind === 'delete') && !wr.hasOwnershipFilter) {
             const fKey = `write:${flow.name}:${wr.name}:${wr.object}`;
-            if (!seenFindingKey.has(fKey)) {
-              seenFindingKey.add(fKey);
-              findings.push({
-                ruleId: 'AXJ-F3',
-                layer: 'apex',
-                severity: 'high',
-                title: `Elevated Flow path '${pathLabel}' performs ${wr.kind} on ${wr.object} without ownership filter`,
-                location: flow.file,
-                file: flow.file,
-                evidence: `Flow '${flow.name}' runs in SystemModeWithoutSharing (via ${pathLabel}) and executes ${wr.kind} '${wr.name}' on ${wr.object} with no ownership/subject filter`,
-                remediation:
-                  'Run the Flow in user context or add a mandatory ownership/subject filter before updating or deleting records.',
-                metadata: { flow: flow.name, chain, effectiveMode, object: wr.object, kind: wr.kind },
-              });
-            }
+            recordFinding(fKey, {
+              ruleId: 'AXJ-F3',
+              layer: 'apex',
+              severity: 'high',
+              title: `Elevated Flow path '${pathLabel}' performs ${wr.kind} on ${wr.object} without trustworthy ownership filter`,
+              location: flow.file,
+              file: flow.file,
+              evidence: `Flow '${flow.name}' runs in SystemModeWithoutSharing (via ${pathLabel}) and executes ${wr.kind} '${wr.name}' on ${wr.object} with no trusted ownership equality constraint`,
+              remediation:
+                'Run the Flow in user context or enforce a mandatory trusted ownership equality filter before updating or deleting records.',
+              metadata: { flow: flow.name, chain, effectiveMode, object: wr.object, kind: wr.kind },
+            });
           }
         }
       }
     }
 
-    // Recurse into subflows
     for (const sfName of flow.subflows) {
       const target = byName.get(sfName.toLowerCase());
       if (!target) {
-        gaps.push({
-          layer: 'apex',
-          reason: `AXJ-F3: Flow '${flow.name}' invokes subflow '${sfName}' which was not found in local project metadata`,
-        });
+        const gKey = `${flow.name.toLowerCase()}->${sfName.toLowerCase()}`;
+        if (!gapByKey.has(gKey)) {
+          gapByKey.set(gKey, {
+            layer: 'apex',
+            reason: `AXJ-F3: Flow '${flow.name}' invokes subflow '${sfName}' which was not found in local project metadata`,
+          });
+        }
         continue;
       }
       walk(
@@ -314,7 +395,7 @@ export function auditFlowGraphs(
     walk(root, [root.name], new Set<string>(), null);
   }
 
-  return { findings, gaps };
+  return { findings: [...bestFindingByKey.values()], gaps: [...gapByKey.values()] };
 }
 
 function collectFlowFiles(dir: string): string[] {
@@ -343,13 +424,19 @@ export function auditFlowAccessInDir(
 ): FlowAccessAuditResult {
   const files = collectFlowFiles(projectDir);
   const graphs: ParsedFlowGraph[] = [];
+  const readGaps: AuditGap[] = [];
   for (const f of files) {
     try {
       const xml = fs.readFileSync(f, 'utf8');
       graphs.push(parseFlowXmlGraph(xml, f));
-    } catch {
-      // skip unreadable file
+    } catch (err) {
+      readGaps.push({
+        layer: 'apex',
+        reason: `AXJ-F3: unreadable Flow metadata '${f}'`,
+        detail: err instanceof Error ? err.message : String(err),
+      });
     }
   }
-  return auditFlowGraphs(graphs, options);
+  const res = auditFlowGraphs(graphs, options);
+  return { findings: res.findings, gaps: [...readGaps, ...res.gaps] };
 }

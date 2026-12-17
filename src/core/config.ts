@@ -1,15 +1,30 @@
 /**
- * Project-level configuration loader for `.agentsecrc.yaml` / `.agentsecrc.yml` / `.agentsecrc.json`.
- * CLI flags always take precedence over project config defaults.
- * Invalid values throw loudly (fail-closed); unknown keys emit warnings.
+ * Project-level configuration loader for `.agentsecrc.yaml` / `.agentsecrc.yml` / `.agentsecrc.json`
+ * plus optional protected CI policy enforcement (`--policy-file` / `AGENTSEC_POLICY_FILE`).
+ *
+ * - CLI flags take precedence over local project config defaults.
+ * - Protected CI policy cannot be weakened by a candidate checkout's `.agentsecrc.yaml`.
+ * - Invalid types, unknown nested `agentSecurity` keys, non-string list entries,
+ *   conflicting camelCase/kebab-case aliases, and oversized/deep YAML fail closed (exit code 2).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import { ModelProviderKind } from '../models/modelProvider.js';
-import { Finding, Severity } from '../types.js';
+import { Finding, SEVERITY_RANK, Severity } from '../types.js';
 import { usageError } from './cliFlags.js';
+
+export const MAX_CONFIG_BYTES = 1024 * 1024; // 1 MiB
+export const MAX_CONFIG_DEPTH = 16;
+
+export const VALID_DC_ADMIN_CAPABILITIES = new Set([
+  'manage_data_streams',
+  'manage_identity_resolution',
+  'manage_data_spaces',
+  'manage_activations',
+]);
 
 export interface AgentSecurityPolicy {
   sensitiveClassifications?: string[];
@@ -18,6 +33,8 @@ export interface AgentSecurityPolicy {
   allowedAdminCapabilities?: string[];
   publicActions?: string[];
   allowedOutputPaths?: Record<string, string[]>;
+  policyClassifications?: Record<string, string>;
+  sensitiveFieldNames?: string[];
 }
 
 export interface AgentsecConfig {
@@ -40,10 +57,17 @@ export interface AgentsecConfig {
   agentSecurity?: AgentSecurityPolicy;
 }
 
+export interface ProtectedPolicyProvenance {
+  source: string;
+  digest: string;
+  protected: true;
+}
+
 export interface LoadedProjectConfig {
   path?: string;
   config: AgentsecConfig;
   warnings: string[];
+  policyProvenance?: ProtectedPolicyProvenance;
 }
 
 const CONFIG_FILENAMES = ['.agentsecrc.yaml', '.agentsecrc.yml', '.agentsecrc.json'];
@@ -69,11 +93,93 @@ const KNOWN_KEYS = new Set([
   'agentSecurity', 'agent-security',
 ]);
 
+const KNOWN_AGENT_SEC_KEYS = new Set([
+  'sensitiveClassifications', 'sensitive-classifications',
+  'allowedSensitiveFields', 'allowed-sensitive-fields',
+  'allowedDataSpaces', 'allowed-data-spaces',
+  'allowedAdminCapabilities', 'allowed-admin-capabilities',
+  'publicActions', 'public-actions',
+  'allowedOutputPaths', 'allowed-output-paths',
+  'policyClassifications', 'policy-classifications',
+  'sensitiveFieldNames', 'sensitive-field-names',
+]);
+
+/**
+ * Checks object nesting depth and detects cycles before schema validation.
+ */
+export function assertSafeDepth(
+  value: unknown,
+  source: string,
+  maxDepth = MAX_CONFIG_DEPTH
+): void {
+  const seen = new Set<object>();
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > maxDepth) {
+      throw usageError(
+        `Invalid config in ${source}: nesting depth exceeds maximum (${maxDepth})`,
+        'InvalidConfig'
+      );
+    }
+    if (node && typeof node === 'object') {
+      if (seen.has(node)) {
+        throw usageError(`Invalid config in ${source}: cyclic structure detected`, 'InvalidConfig');
+      }
+      seen.add(node);
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item, depth + 1);
+      } else {
+        for (const val of Object.values(node as Record<string, unknown>)) {
+          walk(val, depth + 1);
+        }
+      }
+      seen.delete(node);
+    }
+  };
+  walk(value, 0);
+}
+
+/**
+ * Strictly validates an array of non-empty strings (rejects null, numbers, booleans, blank strings).
+ */
 function expectStringArray(val: unknown, key: string, source: string): string[] {
   if (!Array.isArray(val)) {
-    throw usageError(`Invalid config in ${source}: '${key}' must be an array of strings`, 'InvalidConfig');
+    throw usageError(
+      `Invalid config in ${source}: '${key}' must be an array of strings`,
+      'InvalidConfig'
+    );
   }
-  return val.map((v) => String(v).trim()).filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw usageError(
+        `Invalid config in ${source}: '${key}[${i}]' must be a non-empty string (got ${item === null ? 'null' : typeof item})`,
+        'InvalidConfig'
+      );
+    }
+    out.push(item.trim());
+  }
+  return out;
+}
+
+function expectStringMap(val: unknown, key: string, source: string): Record<string, string> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    throw usageError(
+      `Invalid config in ${source}: '${key}' must be a map of string -> string`,
+      'InvalidConfig'
+    );
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (!k.trim() || typeof v !== 'string' || !v.trim()) {
+      throw usageError(
+        `Invalid config in ${source}: '${key}.${k}' must be a non-empty string`,
+        'InvalidConfig'
+      );
+    }
+    out[k.trim()] = v.trim();
+  }
+  return out;
 }
 
 function expectBool(val: unknown, key: string, source: string): boolean {
@@ -83,39 +189,63 @@ function expectBool(val: unknown, key: string, source: string): boolean {
 
 function expectNumber(val: unknown, key: string, source: string): number {
   if (typeof val === 'number' && Number.isFinite(val)) return val;
-  if (typeof val === 'string' && val.trim() !== '' && Number.isFinite(Number(val))) {
-    return Number(val);
+  throw usageError(`Invalid config in ${source}: '${key}' must be a finite number`, 'InvalidConfig');
+}
+
+function pickStrict(
+  obj: Record<string, unknown>,
+  source: string,
+  camel: string,
+  kebab?: string
+): { key: string; val: unknown } | undefined {
+  const hasCamel = camel in obj && obj[camel] !== undefined;
+  const hasKebab = Boolean(kebab && kebab in obj && obj[kebab] !== undefined);
+  if (hasCamel && hasKebab) {
+    throw usageError(
+      `Invalid config in ${source}: conflicting aliases '${camel}' and '${kebab}' cannot both be set`,
+      'InvalidConfig'
+    );
   }
-  throw usageError(`Invalid config in ${source}: '${key}' must be a number`, 'InvalidConfig');
+  if (hasCamel) return { key: camel, val: obj[camel] };
+  if (hasKebab && kebab) return { key: kebab, val: obj[kebab] };
+  return undefined;
 }
 
 export function parseAgentsecConfig(
   raw: unknown,
-  source = '<config>'
+  source = '<config>',
+  options: { strictTopLevel?: boolean } = {}
 ): { config: AgentsecConfig; warnings: string[] } {
   if (raw === null || raw === undefined) return { config: {}, warnings: [] };
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw usageError(`Invalid config in ${source}: root must be a YAML/JSON object`, 'InvalidConfig');
   }
+  assertSafeDepth(raw, source);
+
   const obj = raw as Record<string, unknown>;
   const out: AgentsecConfig = {};
   const warnings: string[] = [];
 
   for (const key of Object.keys(obj)) {
     if (!KNOWN_KEYS.has(key)) {
+      if (options.strictTopLevel) {
+        throw usageError(
+          `Invalid protected policy in ${source}: unknown key '${key}'`,
+          'InvalidConfig'
+        );
+      }
       warnings.push(`Unknown config key '${key}' in ${source}`);
     }
   }
 
-  const pick = (camel: string, kebab?: string): { key: string; val: unknown } | undefined => {
-    if (camel in obj && obj[camel] !== undefined) return { key: camel, val: obj[camel] };
-    if (kebab && kebab in obj && obj[kebab] !== undefined) return { key: kebab, val: obj[kebab] };
-    return undefined;
-  };
+  const pick = (camel: string, kebab?: string) => pickStrict(obj, source, camel, kebab);
 
   const failOnEntry = pick('failOn', 'fail-on');
   if (failOnEntry) {
-    const v = String(failOnEntry.val).toLowerCase() as Severity;
+    if (typeof failOnEntry.val !== 'string') {
+      throw usageError(`Invalid config in ${source}: '${failOnEntry.key}' must be a string`, 'InvalidConfig');
+    }
+    const v = failOnEntry.val.trim().toLowerCase() as Severity;
     if (!VALID_SEVERITIES.has(v)) {
       throw usageError(
         `Invalid config in ${source}: '${failOnEntry.key}' has unknown severity '${failOnEntry.val}' (expected: ${[
@@ -161,7 +291,10 @@ export function parseAgentsecConfig(
 
   const providerEntry = pick('modelProvider', 'model-provider');
   if (providerEntry) {
-    const v = String(providerEntry.val).trim() as ModelProviderKind;
+    if (typeof providerEntry.val !== 'string') {
+      throw usageError(`Invalid config in ${source}: '${providerEntry.key}' must be a string`, 'InvalidConfig');
+    }
+    const v = providerEntry.val.trim() as ModelProviderKind;
     if (!VALID_PROVIDERS.has(v)) {
       throw usageError(
         `Invalid config in ${source}: '${providerEntry.key}' has unknown provider '${providerEntry.val}' (expected: ${[
@@ -182,10 +315,22 @@ export function parseAgentsecConfig(
   }
 
   const minScoreEntry = pick('minScore', 'min-score');
-  if (minScoreEntry) out.minScore = expectNumber(minScoreEntry.val, minScoreEntry.key, source);
+  if (minScoreEntry) {
+    const n = expectNumber(minScoreEntry.val, minScoreEntry.key, source);
+    if (n < 0 || n > 100) {
+      throw usageError(`Invalid config in ${source}: '${minScoreEntry.key}' must be between 0 and 100`, 'InvalidConfig');
+    }
+    out.minScore = n;
+  }
 
   const maxFailsEntry = pick('maxFails', 'max-fails');
-  if (maxFailsEntry) out.maxFails = expectNumber(maxFailsEntry.val, maxFailsEntry.key, source);
+  if (maxFailsEntry) {
+    const n = expectNumber(maxFailsEntry.val, maxFailsEntry.key, source);
+    if (n < 0 || !Number.isInteger(n)) {
+      throw usageError(`Invalid config in ${source}: '${maxFailsEntry.key}' must be a non-negative integer`, 'InvalidConfig');
+    }
+    out.maxFails = n;
+  }
 
   const allowNhEntry = pick('allowNeedsHuman', 'allow-needs-human');
   if (allowNhEntry) out.allowNeedsHuman = expectBool(allowNhEntry.val, allowNhEntry.key, source);
@@ -209,89 +354,241 @@ export function parseAgentsecConfig(
       );
     }
     const sec = rawAgentSec as Record<string, unknown>;
-    const policy: AgentSecurityPolicy = {};
-    if (sec.sensitiveClassifications !== undefined) {
-      policy.sensitiveClassifications = expectStringArray(
-        sec.sensitiveClassifications,
-        'agentSecurity.sensitiveClassifications',
-        source
-      );
-    }
-    if (sec.allowedSensitiveFields !== undefined) {
-      policy.allowedSensitiveFields = expectStringArray(
-        sec.allowedSensitiveFields,
-        'agentSecurity.allowedSensitiveFields',
-        source
-      );
-    }
-    if (sec.allowedDataSpaces !== undefined) {
-      policy.allowedDataSpaces = expectStringArray(
-        sec.allowedDataSpaces,
-        'agentSecurity.allowedDataSpaces',
-        source
-      );
-    }
-    if (sec.allowedAdminCapabilities !== undefined) {
-      policy.allowedAdminCapabilities = expectStringArray(
-        sec.allowedAdminCapabilities,
-        'agentSecurity.allowedAdminCapabilities',
-        source
-      );
-    }
-    if (sec.publicActions !== undefined) {
-      policy.publicActions = expectStringArray(
-        sec.publicActions,
-        'agentSecurity.publicActions',
-        source
-      );
-    }
-    if (sec.allowedOutputPaths !== undefined) {
-      if (
-        !sec.allowedOutputPaths ||
-        typeof sec.allowedOutputPaths !== 'object' ||
-        Array.isArray(sec.allowedOutputPaths)
-      ) {
+    for (const k of Object.keys(sec)) {
+      if (!KNOWN_AGENT_SEC_KEYS.has(k)) {
         throw usageError(
-          `Invalid config in ${source}: 'agentSecurity.allowedOutputPaths' must be a map of actionName -> string[]`,
+          `Invalid config in ${source}: unknown key 'agentSecurity.${k}'`,
+          'InvalidConfig'
+        );
+      }
+    }
+    const pickSec = (camel: string, kebab: string) => pickStrict(sec, `${source} (agentSecurity)`, camel, kebab);
+    const policy: AgentSecurityPolicy = {};
+
+    const sc = pickSec('sensitiveClassifications', 'sensitive-classifications');
+    if (sc) policy.sensitiveClassifications = expectStringArray(sc.val, `agentSecurity.${sc.key}`, source);
+
+    const asf = pickSec('allowedSensitiveFields', 'allowed-sensitive-fields');
+    if (asf) policy.allowedSensitiveFields = expectStringArray(asf.val, `agentSecurity.${asf.key}`, source);
+
+    const ads = pickSec('allowedDataSpaces', 'allowed-data-spaces');
+    if (ads) policy.allowedDataSpaces = expectStringArray(ads.val, `agentSecurity.${ads.key}`, source);
+
+    const aac = pickSec('allowedAdminCapabilities', 'allowed-admin-capabilities');
+    if (aac) {
+      const caps = expectStringArray(aac.val, `agentSecurity.${aac.key}`, source);
+      for (const c of caps) {
+        if (!VALID_DC_ADMIN_CAPABILITIES.has(c)) {
+          throw usageError(
+            `Invalid config in ${source}: unsupported Data Cloud capability '${c}' in 'agentSecurity.${aac.key}' (allowed: ${[
+              ...VALID_DC_ADMIN_CAPABILITIES,
+            ].join(', ')})`,
+            'InvalidConfig'
+          );
+        }
+      }
+      policy.allowedAdminCapabilities = caps;
+    }
+
+    const pa = pickSec('publicActions', 'public-actions');
+    if (pa) policy.publicActions = expectStringArray(pa.val, `agentSecurity.${pa.key}`, source);
+
+    const aop = pickSec('allowedOutputPaths', 'allowed-output-paths');
+    if (aop) {
+      if (!aop.val || typeof aop.val !== 'object' || Array.isArray(aop.val)) {
+        throw usageError(
+          `Invalid config in ${source}: 'agentSecurity.${aop.key}' must be a map of actionName -> string[]`,
           'InvalidConfig'
         );
       }
       const outMap: Record<string, string[]> = {};
-      for (const [act, paths] of Object.entries(sec.allowedOutputPaths as Record<string, unknown>)) {
-        outMap[act] = expectStringArray(paths, `agentSecurity.allowedOutputPaths.${act}`, source);
+      for (const [act, paths] of Object.entries(aop.val as Record<string, unknown>)) {
+        outMap[act] = expectStringArray(paths, `agentSecurity.${aop.key}.${act}`, source);
       }
       policy.allowedOutputPaths = outMap;
     }
+
+    const pc = pickSec('policyClassifications', 'policy-classifications');
+    if (pc) policy.policyClassifications = expectStringMap(pc.val, `agentSecurity.${pc.key}`, source);
+
+    const sfn = pickSec('sensitiveFieldNames', 'sensitive-field-names');
+    if (sfn) policy.sensitiveFieldNames = expectStringArray(sfn.val, `agentSecurity.${sfn.key}`, source);
+
     out.agentSecurity = policy;
   }
 
   return { config: out, warnings };
 }
 
-export function loadProjectConfig(
-  projectDir: string,
-  explicitPath?: string
-): LoadedProjectConfig {
-  const targetPath = explicitPath
-    ? path.resolve(explicitPath)
-    : CONFIG_FILENAMES.map((f) => path.join(projectDir, f)).find((p) => fs.existsSync(p));
-
-  if (!targetPath || !fs.existsSync(targetPath)) {
-    return { config: {}, warnings: [] };
+function readAndParseConfigFile(
+  targetPath: string,
+  options: { strictTopLevel?: boolean } = {}
+): { config: AgentsecConfig; warnings: string[]; digest: string } {
+  const stat = fs.statSync(targetPath);
+  if (stat.size > MAX_CONFIG_BYTES) {
+    throw usageError(
+      `Config file '${targetPath}' exceeds maximum allowed size (${MAX_CONFIG_BYTES} bytes)`,
+      'InvalidConfig'
+    );
   }
-
   const content = fs.readFileSync(targetPath, 'utf8');
+  const digest = crypto.createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16);
   let raw: unknown;
   try {
-    raw = targetPath.endsWith('.json') ? JSON.parse(content) : yaml.load(content);
+    raw = targetPath.endsWith('.json')
+      ? JSON.parse(content)
+      : yaml.load(content, { schema: yaml.JSON_SCHEMA });
   } catch (err) {
     throw usageError(
       `Failed to parse config file '${targetPath}': ${err instanceof Error ? err.message : String(err)}`,
       'InvalidConfig'
     );
   }
-  const { config, warnings } = parseAgentsecConfig(raw, targetPath);
-  return { path: targetPath, config, warnings };
+  const { config, warnings } = parseAgentsecConfig(raw, targetPath, options);
+  return { config, warnings, digest };
+}
+
+/**
+ * Merges a candidate project's `.agentsecrc` with an externally supplied protected CI policy.
+ * Rejects any attempt by the candidate project to weaken protected thresholds, suppressions,
+ * waivers, model provider, watches, or agentSecurity allowlists.
+ */
+export function enforceProtectedPolicy(
+  candidate: AgentsecConfig,
+  protectedCfg: AgentsecConfig,
+  provenance: ProtectedPolicyProvenance
+): AgentsecConfig {
+  const rejectWeakening = (field: string, detail: string): never => {
+    throw usageError(
+      `Protected CI policy (${provenance.source}) forbids candidate project override of '${field}': ${detail}`,
+      'ProtectedPolicyViolation'
+    );
+  };
+
+  if (
+    protectedCfg.failOn !== undefined &&
+    candidate.failOn !== undefined &&
+    SEVERITY_RANK[candidate.failOn] > SEVERITY_RANK[protectedCfg.failOn]
+  ) {
+    rejectWeakening('failOn', `candidate '${candidate.failOn}' is weaker than protected '${protectedCfg.failOn}'`);
+  }
+  if (protectedCfg.failOnGaps === true && candidate.failOnGaps === false) {
+    rejectWeakening('failOnGaps', 'cannot disable failOnGaps');
+  }
+  if (candidate.ignoreRules && candidate.ignoreRules.length > 0) {
+    const allowedIgnores = new Set(protectedCfg.ignoreRules ?? []);
+    const extra = candidate.ignoreRules.filter((r) => !allowedIgnores.has(r));
+    if (extra.length > 0) {
+      rejectWeakening('ignoreRules', `unapproved rule suppression(s): ${extra.join(', ')}`);
+    }
+  }
+  if (candidate.ignorePaths && candidate.ignorePaths.length > 0) {
+    const allowedPaths = new Set(protectedCfg.ignorePaths ?? []);
+    const extra = candidate.ignorePaths.filter((p) => !allowedPaths.has(p));
+    if (extra.length > 0) {
+      rejectWeakening('ignorePaths', `unapproved path exclusion(s): ${extra.join(', ')}`);
+    }
+  }
+  if (protectedCfg.triage !== undefined && candidate.triage !== undefined && candidate.triage !== protectedCfg.triage) {
+    rejectWeakening('triage', 'candidate checkout cannot override protected waiver file');
+  }
+  if (
+    protectedCfg.modelProvider !== undefined &&
+    candidate.modelProvider !== undefined &&
+    candidate.modelProvider !== protectedCfg.modelProvider
+  ) {
+    rejectWeakening('modelProvider', 'candidate checkout cannot override protected modelProvider');
+  }
+  if (protectedCfg.watch !== undefined && candidate.watch !== undefined) {
+    const allowedWatch = new Set(protectedCfg.watch);
+    const extra = candidate.watch.filter((w) => !allowedWatch.has(w));
+    if (extra.length > 0) {
+      rejectWeakening('watch', 'candidate checkout cannot add unapproved watch queries');
+    }
+  }
+  if (protectedCfg.minScore !== undefined && candidate.minScore !== undefined && candidate.minScore < protectedCfg.minScore) {
+    rejectWeakening('minScore', `candidate ${candidate.minScore} < protected ${protectedCfg.minScore}`);
+  }
+  if (protectedCfg.maxFails !== undefined && candidate.maxFails !== undefined && candidate.maxFails > protectedCfg.maxFails) {
+    rejectWeakening('maxFails', `candidate ${candidate.maxFails} > protected ${protectedCfg.maxFails}`);
+  }
+  if (protectedCfg.allowNeedsHuman === false && candidate.allowNeedsHuman === true) {
+    rejectWeakening('allowNeedsHuman', 'cannot allow NEEDS_HUMAN under protected policy');
+  }
+  if (protectedCfg.allowInconclusive === false && candidate.allowInconclusive === true) {
+    rejectWeakening('allowInconclusive', 'cannot allow INCONCLUSIVE under protected policy');
+  }
+
+  return {
+    ...candidate,
+    ...protectedCfg,
+    ...(protectedCfg.agentSecurity || candidate.agentSecurity
+      ? {
+          agentSecurity: {
+            ...(candidate.agentSecurity ?? {}),
+            ...(protectedCfg.agentSecurity ?? {}),
+          },
+        }
+      : {}),
+  };
+}
+
+export function loadProjectConfig(
+  projectDir: string,
+  explicitPath?: string,
+  protectedPolicyPath?: string
+): LoadedProjectConfig {
+  const envPolicyPath = protectedPolicyPath ?? process.env.AGENTSEC_POLICY_FILE;
+  let protectedCfg: AgentsecConfig | undefined;
+  let provenance: ProtectedPolicyProvenance | undefined;
+
+  if (envPolicyPath) {
+    const resolvedPolicy = path.resolve(envPolicyPath);
+    if (!fs.existsSync(resolvedPolicy)) {
+      throw usageError(`Protected policy file not found: ${resolvedPolicy}`, 'MissingPolicyFile');
+    }
+    const parsed = readAndParseConfigFile(resolvedPolicy, { strictTopLevel: true });
+    protectedCfg = parsed.config;
+    provenance = { source: resolvedPolicy, digest: parsed.digest, protected: true };
+  }
+
+  const targetPath = explicitPath
+    ? path.resolve(explicitPath)
+    : CONFIG_FILENAMES.map((f) => path.join(projectDir, f)).find((p) => fs.existsSync(p));
+
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    if (explicitPath) {
+      throw usageError(`Config file not found: ${path.resolve(explicitPath)}`, 'MissingConfigFile');
+    }
+    return {
+      config: protectedCfg ?? {},
+      warnings: [],
+      ...(provenance ? { policyProvenance: provenance } : {}),
+    };
+  }
+
+  const { config: candidateCfg, warnings } = readAndParseConfigFile(targetPath);
+  const finalConfig =
+    protectedCfg && provenance
+      ? enforceProtectedPolicy(candidateCfg, protectedCfg, provenance)
+      : candidateCfg;
+
+  return {
+    path: targetPath,
+    config: finalConfig,
+    warnings,
+    ...(provenance ? { policyProvenance: provenance } : {}),
+  };
+}
+
+/**
+ * Emits config warnings to stderr in human mode so misspelled top-level keys are never silently lost.
+ */
+export function emitConfigWarnings(warnings: string[], jsonEnabled: boolean): void {
+  if (jsonEnabled || warnings.length === 0) return;
+  for (const w of warnings) {
+    process.stderr.write(`Warning: ${w}\n`);
+  }
 }
 
 function globToRegex(pattern: string): RegExp {
@@ -303,7 +600,6 @@ function globToRegex(pattern: string): RegExp {
     .replace(/\*/g, '[^/]*')
     .replace(/\?/g, '[^/]')
     .replace(/<<<GLOBSTAR>>>/g, '.*');
-  // A plain directory or file path without globs matches that exact path OR anything underneath it
   return hasGlob
     ? new RegExp(`(^|/)${escaped}$`, 'i')
     : new RegExp(`(^|/)${escaped}(/.*)?$`, 'i');

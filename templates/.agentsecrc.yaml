@@ -45,3 +45,22 @@ allowIncompleteImpact: false
 allowInconclusive: false
 failOnUnreached: true
 # minScore: 80
+
+# Optional Agentforce-specific security policy (all checks work out-of-the-box without this block)
+# For protected CI enforcement, pass an external baseline via AGENTSEC_POLICY_FILE=<path>
+# so candidate PRs cannot weaken thresholds, suppressions, or allowlists.
+# agentSecurity:
+#   sensitiveClassifications: [Restricted, Confidential, MissionCritical]
+#   allowedSensitiveFields:
+#     - Contact.Email
+#   allowedDataSpaces:
+#     - Australia
+#   allowedAdminCapabilities: []
+#   publicActions:
+#     - Public_FAQ
+#   allowedOutputPaths:
+#     LookupOrder: [order.status, order.estimatedDelivery]
+#   policyClassifications:
+#     Contact.CustomSSN__c: Restricted
+#   sensitiveFieldNames:
+#     - taxFileNumber

@@ -32,7 +32,7 @@
     "ci-cd"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "rm -rf lib && tsc",
     "clean": "rm -rf lib oclif.manifest.json",
     "prepare": "npm run build && oclif manifest",
     "prepack": "npm run build && oclif manifest",

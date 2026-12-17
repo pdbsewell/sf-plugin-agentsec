@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { buildMinimalChildEnv } from '../models/modelProvider.js';
 import { resolveSfInvocation } from '../salesforce/sfCli.js';
 
 const execFileAsync = promisify(execFile);
@@ -86,7 +87,7 @@ async function runSfJson(
   cwd: string,
   timeoutMs: number
 ): Promise<{ ok: boolean; data: Record<string, unknown> | null; error: string }> {
-  const env = { ...process.env, SF_DISABLE_LOG_FILE: 'true' };
+  const env = buildMinimalChildEnv();
   const inv = resolveSfInvocation(args);
   try {
     const { stdout, stderr } = await execFileAsync(inv.command, inv.args, {

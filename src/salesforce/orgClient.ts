@@ -34,7 +34,8 @@ export interface OrgClient {
 export async function fetchAllQueryPages(
   firstPage: () => PromiseLike<QueryPage>,
   nextPage: (nextRecordsUrl: string) => PromiseLike<QueryPage>,
-  maxPages = 200
+  maxPages = 200,
+  maxRecords = 50_000
 ): Promise<SoqlRecord[]> {
   const all: SoqlRecord[] = [];
   const seenUrls = new Set<string>();
@@ -44,6 +45,9 @@ export async function fetchAllQueryPages(
   while (true) {
     pageCount += 1;
     if (Array.isArray(page.records)) {
+      if (all.length + page.records.length > maxRecords) {
+        throw new Error(`Query result exceeded maximum record budget (${maxRecords})`);
+      }
       all.push(...page.records);
     }
     if (page.done !== false) {

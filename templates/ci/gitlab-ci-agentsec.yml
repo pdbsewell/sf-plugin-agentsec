@@ -1,38 +1,46 @@
-# Copy or include in your Salesforce DX project's `.gitlab-ci.yml`
-# Required CI/CD variable (masked & protected):
+# Copy or include into your GitLab CI `.gitlab-ci.yml`
+# Required protected CI/CD variable (masked & protected on default branch only):
 #   - SFDX_AUTH_URL_STAGING : output of `sf org display --verbose --json` (sfdxAuthUrl)
 
 stages:
-  - security-audit
-  - security-staging
+  - security_static
+  - security_staging
 
-agentsec_pr_audit:
-  stage: security-audit
-  image: node:22
+variables:
+  SF_CLI_VERSION: "2.82.6"
+  AGENTSEC_PLUGIN_VERSION: "0.1.0"
+
+.agentsec_setup:
+  image: node:22.18.0-slim
+  before_script:
+    - npm install --global "@salesforce/cli@${SF_CLI_VERSION}"
+    - sf plugins install "sf-plugin-agentsec@${AGENTSEC_PLUGIN_VERSION}"
+
+agentsec_pr_static:
+  extends: .agentsec_setup
+  stage: security_static
   script:
-    - npm install --global @salesforce/cli
-    - mkdir -p ~/.config/sf && echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
-    - sf plugins install sf-plugin-agentsec
     - mkdir -p .agentsec/pr
     - sf agentsec audit --project-dir . --checks agent,apex,taint,fsm --fail-on high --fail-on-gaps --output-dir .agentsec/pr
   artifacts:
     when: always
+    expire_in: 14 days
     paths:
-      - .agentsec/pr/audit_results.json
       - .agentsec/pr/audit.sarif
+      - .agentsec/pr/audit_results.json
 
-agentsec_staging_gate:
-  stage: security-staging
-  image: node:22
+agentsec_staging_sweep:
+  extends: .agentsec_setup
+  stage: security_staging
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $SFDX_AUTH_URL_STAGING'
   script:
-    - npm install --global @salesforce/cli
-    - mkdir -p ~/.config/sf && echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
-    - sf plugins install sf-plugin-agentsec
-    - printf '%s' "$SFDX_AUTH_URL_STAGING" > /tmp/auth.url
-    - sf org login sfdx-url --sfdx-url-file /tmp/auth.url --alias staging
-    - rm -f /tmp/auth.url
+    - |
+      AUTH_FILE="$(mktemp)"
+      trap 'rm -f "${AUTH_FILE}"' EXIT
+      chmod 600 "${AUTH_FILE}"
+      printf '%s' "${SFDX_AUTH_URL_STAGING}" > "${AUTH_FILE}"
+      sf org login sfdx-url --sfdx-url-file "${AUTH_FILE}" --alias staging
     - mkdir -p .agentsec/staging
     - sf agentsec sweep --project-dir . --target-org staging --fail-on high --fail-on-gaps --output-dir .agentsec/staging
     - |
@@ -41,7 +49,11 @@ agentsec_staging_gate:
       fi
   artifacts:
     when: always
+    expire_in: 14 days
     paths:
-      - .agentsec/staging/
+      - .agentsec/staging/sweep.sarif
+      - .agentsec/staging/sweep_results.json
+      - .agentsec/staging/apex_junit.xml
+      - .agentsec/staging/apex_security_tests.json
     reports:
-      junit: .agentsec/staging/*junit.xml
+      junit: .agentsec/staging/apex_junit.xml

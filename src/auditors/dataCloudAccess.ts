@@ -21,45 +21,42 @@ export type DataCloudAdminCapability =
   | 'manage_activations';
 
 /**
- * Maps Data Cloud administrative SObject types (when granted Create/Edit/Delete/ModifyAll)
- * to concrete administrative capabilities.
+ * T13: Exact API identity mapping for verified Data Cloud administrative SObjects
+ * (never prefix-matches ordinary custom objects like `DataStreamNotes__c`).
  */
-const DC_ADMIN_OBJECT_CAPABILITIES: Array<{
-  prefix: string;
-  capability: DataCloudAdminCapability;
-  description: string;
-}> = [
-  {
-    prefix: 'DataStream',
+const DC_ADMIN_EXACT_OBJECT_CAPABILITIES: Record<
+  string,
+  { capability: DataCloudAdminCapability; description: string }
+> = {
+  datastream: {
     capability: 'manage_data_streams',
     description: 'create, modify, or delete Data Cloud Data Streams',
   },
-  {
-    prefix: 'IdentityResolution',
+  datastreamdefinition: {
+    capability: 'manage_data_streams',
+    description: 'create, modify, or delete Data Cloud Data Streams',
+  },
+  identityresolution: {
     capability: 'manage_identity_resolution',
     description: 'modify Data Cloud Identity Resolution rulesets',
   },
-  {
-    prefix: 'IdRsol',
+  idrsolruleset: {
     capability: 'manage_identity_resolution',
     description: 'modify Data Cloud Identity Resolution rulesets',
   },
-  {
-    prefix: 'DataSpace',
+  dataspace: {
     capability: 'manage_data_spaces',
     description: 'administer Data Cloud Data Spaces and partition boundaries',
   },
-  {
-    prefix: 'ActivationTarget',
+  activationtarget: {
     capability: 'manage_activations',
     description: 'manage Data Cloud activation destinations and exports',
   },
-  {
-    prefix: 'MarketSegmentActivation',
+  marketsegmentactivation: {
     capability: 'manage_activations',
     description: 'manage Data Cloud segment activations',
   },
-];
+};
 
 const DC_ADMIN_LABEL_RE = /\b(?:data\s*cloud|cdp)\b.*\badmin\b/i;
 
@@ -146,8 +143,8 @@ export async function auditDataCloudAdminPermissions(
       const rows = permsByPsId.get(psId) ?? [];
       for (const r of rows) {
         const sobject = objectLabel(r);
-        if (!sobject) continue;
-        const match = DC_ADMIN_OBJECT_CAPABILITIES.find((c) => sobject.startsWith(c.prefix));
+        if (!sobject || sobject.endsWith('__c')) continue;
+        const match = DC_ADMIN_EXACT_OBJECT_CAPABILITIES[sobject.toLowerCase()];
         if (!match) continue;
         observedAnyAdminCapability = true;
         if (allowed.has(match.capability)) continue;
@@ -252,11 +249,18 @@ export async function auditDataSpaceBoundaries(
     dataSpaces = await client.query('SELECT Id, Name, DataSpaceApiName, Status FROM DataSpace');
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    // Only record a gap if policy explicitly requested Data Space verification
-    if (options.allowedDataSpaces !== undefined || (options.retrieverDataSpaces?.length ?? 0) > 0) {
+    const isUnsupportedObject = /sObject type 'DataSpace' is not supported|INVALID_TYPE/i.test(msg);
+    // DC-1: Report gap on explicit request OR access-denied/transient error (skip only when DataSpace is positively unsupported and unrequested)
+    if (
+      !isUnsupportedObject ||
+      options.allowedDataSpaces !== undefined ||
+      (options.retrieverDataSpaces?.length ?? 0) > 0
+    ) {
       gaps.push({
         layer: 'org',
-        reason: 'DC-002: could not query DataSpace metadata in target org',
+        reason: isUnsupportedObject
+          ? 'DC-002: DataSpace metadata is not supported in target org'
+          : 'DC-002: could not query DataSpace metadata (access denied or transient error)',
         detail: msg,
       });
     }
@@ -274,6 +278,7 @@ export async function auditDataSpaceBoundaries(
   // Attempt to resolve PermissionSet -> DataSpace grants if DataSpacePermissionSet exists
   let grantedSpacesByPs = new Map<string, Set<string>>();
   let resolvedPerPsSpaces = false;
+  let psSpacesErr: string | undefined;
   try {
     const psSpaces = await client.query(
       'SELECT DataSpace.DataSpaceApiName, DataSpace.Name, PermissionSetId FROM DataSpacePermissionSet'
@@ -288,9 +293,18 @@ export async function auditDataSpaceBoundaries(
       set.add(dsName);
       grantedSpacesByPs.set(pid, set);
     }
-  } catch {
-    // DataSpacePermissionSet is not exposed on all orgs/API versions; fall back gracefully
+  } catch (err) {
     resolvedPerPsSpaces = false;
+    psSpacesErr = err instanceof Error ? err.message : String(err);
+  }
+
+  // DC-1: When Data Spaces exist in the org but per-PermissionSet assignments cannot be read, emit ONE scoped gap
+  if (!resolvedPerPsSpaces) {
+    gaps.push({
+      layer: 'org',
+      reason: `DC-002: org has ${allSpaceNames.length} Data Space(s) (${allSpaceNames.join(', ')}), but per-PermissionSet Data Space assignments could not be queried`,
+      ...(psSpacesErr ? { detail: psSpacesErr } : {}),
+    });
   }
 
   const allowedSet =

@@ -62,11 +62,25 @@ export function buildLiveTestMutationPlan(input: LiveTestMutationPlanInput): Org
   ];
 
   if (input.model) {
-    const rawActions = Object.values(input.model.actions).filter(
-      (a) => a.type !== 'transition' && a.type !== 'delegate' && !a.name.startsWith('go_')
-    );
+    const rawActions = Object.values(input.model.actions).filter((a) => {
+      const t = (a.type ?? '').toLowerCase();
+      const tgt = (a.target ?? '').toLowerCase();
+      return (
+        t !== 'transition' &&
+        t !== 'delegate' &&
+        !t.startsWith('utils.') &&
+        !tgt.startsWith('@utils.') &&
+        !a.name.startsWith('go_')
+      );
+    });
     const concreteActions = rawActions.filter((a) => a.type !== 'action_ref' && a.type !== 'use');
-    const allActions = concreteActions.length > 0 ? concreteActions : rawActions;
+    // Deduplicate by concrete backend target so aliases don't double-count
+    const uniqueByTarget = new Map<string, (typeof rawActions)[number]>();
+    for (const a of concreteActions.length > 0 ? concreteActions : rawActions) {
+      const key = (a.target || a.name).toLowerCase();
+      if (!uniqueByTarget.has(key)) uniqueByTarget.set(key, a);
+    }
+    const allActions = [...uniqueByTarget.values()];
     const mutatingActions = allActions.filter((a) => writeLikeName(a.name) || writeLikeName(a.target));
 
     const formatAction = (a: { name: string; type: string; target: string }): string => {

@@ -9,6 +9,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { escapeXmlSafe } from '../formatters/junit.js';
 import { ReadinessDecision } from '../report/readiness.js';
 import { resolveSfInvocation } from '../salesforce/sfCli.js';
 
@@ -261,12 +262,7 @@ export async function runSfApexSecurityTests(
 }
 
 function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
+  return escapeXmlSafe(value);
 }
 
 export function apexReportToJunitXml(report: ApexSecurityTestReport): string {

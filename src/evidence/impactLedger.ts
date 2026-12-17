@@ -75,18 +75,31 @@ export function parseWatchSpec(spec: string): WatchSpec {
     label = l.trim();
     key = k.trim() || 'Id';
   }
+  // T12: Reject nested subqueries / parenthesized expressions in SELECT projection
+  const parenInSoql = /\(\s*SELECT\b/i.test(soql.slice(6));
+  if (parenInSoql) {
+    throw new Error(
+      `Watch '${label}': nested subqueries in SELECT are not supported by Impact Ledger. Query a single top-level SObject with row-level fields.`
+    );
+  }
   const fromMatch = /\bFROM\s+([A-Za-z_][\w]*)/i.exec(soql);
   if (!fromMatch) throw new Error(`Watch '${label}': missing FROM <SObject> clause`);
   const selectPart = soql.slice(6, fromMatch.index);
-  if (/\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(selectPart)) {
+  if (/[()]/.test(selectPart) || /\b(?:COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(selectPart)) {
     throw new Error(
-      `Watch '${label}': aggregate SOQL queries are not supported by Impact Ledger. Select row-level fields including Id (e.g. "${label}=CaseNumber:SELECT Id, CaseNumber, Subject FROM Case LIMIT 50").`
+      `Watch '${label}': aggregate SOQL queries and parenthesized expressions in SELECT are not supported by Impact Ledger. Select row-level fields including Id (e.g. "${label}=CaseNumber:SELECT Id, CaseNumber, Subject FROM Case LIMIT 50").`
     );
   }
   const rawFields = selectPart
     .split(',')
     .map((f) => f.trim())
     .filter(Boolean);
+  const VALID_FIELD_RE = /^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)*$/;
+  for (const rf of rawFields) {
+    if (!VALID_FIELD_RE.test(rf)) {
+      throw new Error(`Watch '${label}': unsupported SELECT projection token '${rf.slice(0, 40)}'`);
+    }
+  }
   const hasId = rawFields.some((f) => f.toLowerCase() === 'id');
   const hasKey = rawFields.some((f) => f.toLowerCase() === key.toLowerCase());
   if (!hasId && !hasKey) {
@@ -154,12 +167,11 @@ export class OrgSnapshotter {
           const effectiveId = idVal !== undefined && idVal !== null ? String(idVal) : String(keyVal);
           fields.Id = effectiveId;
           const displayKey = String(keyVal);
-          // Disambiguate rows sharing the same non-unique key (e.g. Subject) using their Salesforce Id
+          // LEDGER-3: Use immutable Salesforce Id as internal comparison key when available
+          // so changing a mutable display label (e.g. Subject) produces a single 'updated' effect
           const uniqueRecordKey =
-            idVal !== undefined && idVal !== null && String(idVal) !== displayKey
-              ? `${displayKey}#${String(idVal)}`
-              : displayKey;
-          const fullKey = `${w.label}:${uniqueRecordKey}`;
+            idVal !== undefined && idVal !== null ? String(idVal) : displayKey;
+          const fullKey = `${w.label}:${w.sobject}:${uniqueRecordKey}`;
           if (fullKey in records) {
             // Multiple rows with identical key and no distinct Id -> append disambiguating suffix
             let idx = 2;

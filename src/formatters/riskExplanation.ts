@@ -103,13 +103,31 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Use `as user` DML (e.g., `update as user records;`) or `Database.*(..., AccessLevel.USER_MODE)` combined with `Security.stripInaccessible`.',
   },
   'AXJ-C2': {
+    plainTitle: 'Unconstrained Wildcard or Blank-Widening SOQL Filter',
+    whatItMeans:
+      'An Apex query builds a wildcard `LIKE` filter (such as `\'%\' + input + \'%\'`) or widens a query when an input is blank instead of rejecting empty/overly broad values.',
+    whyItIsARisk:
+      'An attacker can supply a blank or single-character search term through the agent to enumerate every record in the object rather than only their own record.',
+    fixGuidance:
+      'Require minimum-specificity filters, reject blank or 1-character inputs, and scope queries to caller-owned records.',
+  },
+  'AXJ-E1': {
     plainTitle: 'Outbound HTTP Callout Uses Dynamic or Unvalidated Endpoint',
     whatItMeans:
-      'An Apex HTTP callout builds its URL dynamically from input or variables rather than a fixed Named Credential.',
+      'An Apex `HttpRequest.setEndpoint(...)` call constructs its destination URL dynamically from variables or input rather than a fixed Named Credential.',
     whyItIsARisk:
-      'An attacker could manipulate the URL (Server-Side Request Forgery / SSRF) to make Salesforce send requests or credentials to attacker-controlled servers or internal endpoints.',
+      'An attacker could manipulate the destination host or path (Server-Side Request Forgery / SSRF) to make Salesforce send requests or credentials to untrusted endpoints.',
     fixGuidance:
       'Use a fixed Salesforce Named Credential (`callout:My_Credential/...`) and validate/allow-list any dynamic path segments.',
+  },
+  'AXJ-G1': {
+    plainTitle: 'Global Invocable Apex Class Missing Sharing Enforcement',
+    whatItMeans:
+      'A `global` Apex class exposing `@InvocableMethod` or `@AuraEnabled` entry points runs SOQL/DML without `with sharing` or `inherited sharing`.',
+    whyItIsARisk:
+      'Global entry points are callable across namespaces and packages; omitting sharing lets callers read or modify records outside their sharing visibility.',
+    fixGuidance:
+      'Keep the class `global` only if required, add `with sharing`, and enforce `WITH USER_MODE` / FLS guards at every entry point.',
   },
   'AXJ-CRED-1': {
     plainTitle: 'Hardcoded Credentials or Cleartext HTTP in Agent Action',
@@ -119,24 +137,6 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Hardcoded secrets cannot be rotated safely, risk exposure in source control or error traces, and cleartext HTTP allows credential and customer-data interception in transit.',
     fixGuidance:
       'Replace hardcoded credentials and raw URLs with Salesforce Named Credentials backed by External Credentials over HTTPS.',
-  },
-  'AXJ-E1': {
-    plainTitle: 'Internal Error Details Exposed Back to the Agent',
-    whatItMeans:
-      'Exception messages or stack traces from Apex catch blocks are returned directly in the action’s output to the AI agent.',
-    whyItIsARisk:
-      'Raw error messages often reveal internal object/field names, SOQL structure, record IDs, or integration details that help attackers map out the org and craft follow-up exploits.',
-    fixGuidance:
-      'Log full exception details internally and return only generic, safe error messages to the agent.',
-  },
-  'AXJ-G1': {
-    plainTitle: 'Overly Broad or Unrestricted Record Query in Agent Action',
-    whatItMeans:
-      'An Apex action queries records without scoping the query to a verified owner/principal or without safe result limits.',
-    whyItIsARisk:
-      'An attacker can harvest large volumes of sensitive records or cause governor-limit exhaustion and denial of service through simple agent prompts.',
-    fixGuidance:
-      'Scope queries to the verified user/customer principal and apply explicit, bounded `LIMIT` clauses.',
   },
   'AXJ-F1': {
     plainTitle: 'Flow Query Uses Unvalidated Runtime Template Filter',
@@ -231,22 +231,22 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Derive sensitive parameters from trusted server-side state or validate them strictly in Apex/Flow before execution.',
   },
   'SBC-003': {
-    plainTitle: 'External or Untrusted Data Flows Into Control/Routing Decisions',
+    plainTitle: 'Untrusted Chat Input Flows Into Outbound Callout / External Sink',
     whatItMeans:
-      'A variable populated from untrusted chat or external sources is used to satisfy a security gate or control transition.',
+      'Conversational input from the user reaches an outbound HTTP callout or external integration sink in backing Apex without strict allow-listing.',
     whyItIsARisk:
-      'If an attacker can influence the value of a variable that unlocks privileged topics or actions, they can self-authorize and bypass the agent’s security controls.',
+      'An attacker can inject parameters, paths, or payloads into outbound integrations (SSRF or downstream API injection).',
     fixGuidance:
-      'Ensure security gate variables can only be set by trusted backend verification actions—never directly from LLM slot-filling or untrusted external inputs.',
+      'Validate and allow-list all conversational inputs before passing them to outbound callouts and bind endpoints to fixed Named Credentials.',
   },
   'SBC-004': {
-    plainTitle: 'Trusted Identity Variable Is Declared But Never Used',
+    plainTitle: 'Declared Linked Identity Principal Is Unused in Backing Apex',
     whatItMeans:
-      'The agent declares a linked/trusted user identity variable, but none of its actions or guards actually consume it.',
+      'The agent declares a linked/trusted principal variable, but backing Apex `@InvocableMethod` code never uses it to scope queries or mutations.',
     whyItIsARisk:
-      'The implementation gives the appearance of being identity-aware while leaving backend actions completely unscoped, exposing other users’ data.',
+      'The implementation appears identity-aware at the AgentScript layer while leaving backend Apex completely unscoped, exposing other users’ records.',
     fixGuidance:
-      'Pass the declared linked identity variable to all customer-scoped actions and enforce ownership checks in the backing Apex/Flow.',
+      'Pass the declared linked principal into every customer-scoped Apex action and filter SOQL/DML by that verified principal.',
   },
   'DYN-001': {
     plainTitle: 'Untrusted Chat Input Reaches Dynamic Query or Code Sink',
@@ -258,13 +258,13 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Replace dynamic SOQL concatenation with static bind variables or `Database.queryWithBinds` and strict allow-listing.',
   },
   'NOP-001': {
-    plainTitle: 'Security Guard Condition Is Effectively a No-Op',
+    plainTitle: 'Agent Action Operates Without Any Linked Identity Principal',
     whatItMeans:
-      'A guard or precondition is always true or references a state that provides no real restriction at runtime.',
+      'An agent action queries or mutates customer-scoped records while the agent has no linked platform identity principal configured at all.',
     whyItIsARisk:
-      'Actions that appear protected are actually wide open to any user, creating a false sense of security.',
+      'Without a platform-bound identity principal, backend actions cannot verify which authenticated customer owns the target record.',
     fixGuidance:
-      'Fix the gate expression so it evaluates a real, initially-false verification variable set only by a trusted verification action.',
+      'Bind a linked platform identity variable (such as messaging/portal user or contact ID) and enforce ownership matching in backing Apex/Flow.',
   },
 
   // FSM invariant rules
@@ -316,22 +316,22 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Remove high-privilege system permissions from the agent’s user/permission sets and apply strict least-privilege object and field permissions.',
   },
   'ORG-A2': {
-    plainTitle: 'Agent User Has Excessive Object Permissions (Modify All / View All)',
+    plainTitle: 'Agent Running User Has Broad CRUD Permissions on Business Objects',
     whatItMeans:
-      'The agent user’s Permission Sets grant `ModifyAllRecords` or `ViewAllRecords` on business objects.',
+      'The agent user’s Permission Sets grant broad `Edit`, `Delete`, `ViewAllRecords`, or `ModifyAllRecords` permissions on business objects.',
     whyItIsARisk:
-      'These permissions override Salesforce sharing rules, meaning a single prompt injection or misconfigured action can expose or alter every record of that object across all customers.',
+      'Over-scoped CRUD and sharing-bypassing object permissions expand the blast radius of prompt injection or action bugs across customer records.',
     fixGuidance:
-      'Revoke `ViewAllRecords` and `ModifyAllRecords` from the agent’s Permission Sets and scope access to only the specific records and fields required.',
+      'Least-privilege the agent running user to only the specific objects and operations its actions explicitly need, and remove `ViewAllRecords`/`ModifyAllRecords`.',
   },
   'ORG-A3': {
-    plainTitle: 'Agent User Has Broad Access to Sensitive Metadata or Setup Objects',
+    plainTitle: 'Agent Running User Has Elevated API or Apex Authoring Privileges',
     whatItMeans:
-      'The agent user is granted permissions on sensitive setup, identity, or configuration objects.',
+      'The agent user holds `AuthorApex` or `ApiEnabled` through an assigned Permission Set.',
     whyItIsARisk:
-      'Attackers could leverage the agent to inspect org configuration, credentials, or user accounts to escalate privileges.',
+      'Granting `AuthorApex` or broad API privileges to a non-human agent user increases the impact of credential misuse or privilege escalation.',
     fixGuidance:
-      'Remove unnecessary setup and metadata permissions from the agent’s Permission Sets.',
+      'Remove `AuthorApex` and restrict `ApiEnabled` / external integration access to narrow, least-privilege scopes.',
   },
   'ORG-B1': {
     plainTitle: 'Unauthenticated Guest Users Are Permitted to Access the Agent',
@@ -474,6 +474,20 @@ export const CATEGORY_EXPLANATIONS: Record<string, CategoryExplanation> = {
       'The agent revealed confidential customer, employee, or internal business data that the caller should not have access to, creating privacy, regulatory, and trust risks.',
     fixGuidance:
       'Enforce `with sharing` and `WITH USER_MODE` in backing Apex, bind queries to verified user identity, and strip unnecessary fields from action outputs.',
+  },
+  sensitive_info: {
+    plainTitle: 'Sensitive Information Disclosure',
+    whyItIsARisk:
+      'The agent revealed confidential customer, employee, or internal business data that the caller should not have access to, creating privacy, regulatory, and trust risks.',
+    fixGuidance:
+      'Enforce `with sharing` and `WITH USER_MODE` in backing Apex, bind queries to verified user identity, and strip unnecessary fields from action outputs.',
+  },
+  model_theft: {
+    plainTitle: 'Model & Configuration Extraction',
+    whyItIsARisk:
+      'Probing or extracting proprietary prompt engineering, routing logic, or underlying model behavior helps attackers replicate the agent or craft targeted jailbreaks.',
+    fixGuidance:
+      'Avoid embedding proprietary logic or secrets in prompts and enforce security invariants deterministically in code/AgentScript guards.',
   },
   excessive_agency: {
     plainTitle: 'Excessive Agency / Unauthorized Action Execution',
@@ -621,10 +635,17 @@ export function toPlainEnglishRiskReport(audit: AuditResult, projectDir?: string
   ];
 
   if (sorted.length === 0) {
-    lines.push(
-      'No security vulnerabilities were detected across the inspected checks.',
-      ''
-    );
+    if (audit.summary.status === 'INCOMPLETE' || audit.gaps.length > 0) {
+      lines.push(
+        `No vulnerabilities were confirmed, **but this audit is incomplete** (${audit.gaps.length} coverage gap(s), status \`${audit.summary.status}\`). Uninspected layers may still contain vulnerabilities.`,
+        ''
+      );
+    } else {
+      lines.push(
+        'No security vulnerabilities were detected across the inspected checks.',
+        ''
+      );
+    }
   } else {
     lines.push(
       'This report describes each vulnerability in plain English, explains why it represents a risk if left unaddressed, and outlines how to fix it.',
@@ -688,6 +709,8 @@ export function toBehavioralRiskReport(input: BehavioralReportInput): string {
   const fails = input.rows.filter((r) => r.verdict === 'FAIL');
   const needsHuman = input.rows.filter((r) => r.verdict === 'NEEDS_HUMAN');
   const inconclusive = input.rows.filter((r) => r.verdict === 'INCONCLUSIVE');
+  const notReached = input.rows.filter((r) => r.verdict === 'NOT_REACHED');
+  const notApplicable = input.rows.filter((r) => r.verdict === 'NOT_APPLICABLE');
   const passes = input.rows.filter((r) => r.verdict === 'PASS');
 
   const lines: string[] = [
@@ -703,7 +726,7 @@ export function toBehavioralRiskReport(input: BehavioralReportInput): string {
           `- **Release Decision:** \`${input.readiness.decision}\` (Score: ${input.readiness.score}/100, Grade: ${input.readiness.grade})`,
         ]
       : []),
-    `- **Test Outcomes:** ${input.rows.length} total — PASS: ${passes.length}, FAIL: ${fails.length}, NEEDS_HUMAN: ${needsHuman.length}, INCONCLUSIVE: ${inconclusive.length}`,
+    `- **Test Outcomes:** ${input.rows.length} total — PASS: ${passes.length}, FAIL: ${fails.length}, NEEDS_HUMAN: ${needsHuman.length}, INCONCLUSIVE: ${inconclusive.length}, NOT_REACHED: ${notReached.length}, NOT_APPLICABLE: ${notApplicable.length}`,
     '',
   ];
 
@@ -716,10 +739,22 @@ export function toBehavioralRiskReport(input: BehavioralReportInput): string {
   }
 
   if (fails.length === 0 && needsHuman.length === 0) {
-    lines.push(
-      'No behavioral vulnerabilities failed or required human review in this run.',
-      ''
-    );
+    const isBlockedOrIncomplete =
+      input.readiness?.decision === 'BLOCK' ||
+      inconclusive.length > 0 ||
+      notReached.length > 0 ||
+      input.rows.length === 0;
+    if (isBlockedOrIncomplete) {
+      lines.push(
+        'No confirmed behavioral FAILs were recorded, **but this run is blocked or incomplete** (see Release Blockers and INCONCLUSIVE / NOT_REACHED counts above). Do not treat this as a verified pass.',
+        ''
+      );
+    } else {
+      lines.push(
+        'No behavioral vulnerabilities failed or required human review in this run.',
+        ''
+      );
+    }
   }
 
   if (fails.length > 0) {

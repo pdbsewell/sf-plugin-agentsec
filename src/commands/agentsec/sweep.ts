@@ -25,7 +25,7 @@ import {
   riskReportFlag,
   writeMarkdownOutput,
 } from '../../core/cliFlags.js';
-import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
+import { applyConfigFilters, emitConfigWarnings, loadProjectConfig } from '../../core/config.js';
 import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
 import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { toSarif } from '../../formatters/sarif.js';
@@ -102,7 +102,8 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
   public async run(): Promise<SweepResult> {
     const { flags } = await this.parse(AgentsecSweep);
     const projectDir = path.resolve(flags['project-dir']);
-    const { config: projectCfg } = loadProjectConfig(projectDir, flags.config);
+    const { config: projectCfg, warnings: configWarnings } = loadProjectConfig(projectDir, flags.config);
+    emitConfigWarnings(configWarnings, this.jsonEnabled());
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
 
@@ -146,12 +147,23 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       const apexMap = loadApexForTaint(projectDir);
 
       // 1. Per-bundle static + taint + FSM audit
+      const parsedBundleModels: Array<{ name: string; model: ReturnType<typeof parseProgram> }> = [];
       for (const filePath of agentFiles) {
-        inspectedAnything = true;
         const name = path.basename(filePath, '.agent');
         targetNames.push(name);
         setProgress(`Auditing bundle ${name}...`);
         const model = parseProgram(filePath);
+        parsedBundleModels.push({ name, model });
+        if (Object.keys(model.subagents).length > 0 || Object.keys(model.actions).length > 0) {
+          inspectedAnything = true;
+        }
+        for (const pg of model.parseGaps) {
+          gaps.push({
+            layer: 'agent',
+            reason: `AgentScript parse gap in ${name} (line ${pg.line}): ${pg.why}`,
+            detail: pg.text,
+          });
+        }
         const rawBundleFindings: Finding[] = [];
         rawBundleFindings.push(...auditAgentScriptFile(filePath, model).findings.map((f) => ({ ...f, agent: name })));
         const taintRes = analyzeTaint(model, apexMap);
@@ -257,6 +269,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
 
       setProgress('Auditing channels...');
       const chRes = await auditChannelInventory(projectDir, targetNames, orgClient, {
+        agentModels: parsedBundleModels,
         publicActions: projectCfg.agentSecurity?.publicActions,
       });
       const chFiltered = applyConfigFilters(chRes.findings, projectCfg, projectDir);

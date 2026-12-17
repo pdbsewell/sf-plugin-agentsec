@@ -606,6 +606,155 @@
         "evaluate.js"
       ]
     },
+    "agentsec:profile:generate": {
+      "aliases": [],
+      "args": {},
+      "description": "Parses an Agent Script (.agent) file to infer domain nouns, lookup actions, capabilities, and deep program-model ownership facts so behavioral payloads adapt cleanly to the target agent.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper",
+        "<%= config.bin %> <%= command.id %> --agent-file path/to/Order_Helper.agent --output order-helper.profile.yaml"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "authoring-bundle": {
+          "exclusive": [
+            "agent-file",
+            "api-name"
+          ],
+          "name": "authoring-bundle",
+          "summary": "Local authoring bundle name under aiAuthoringBundles/.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "api-name": {
+          "exclusive": [
+            "agent-file",
+            "authoring-bundle"
+          ],
+          "name": "api-name",
+          "summary": "Agent developer_name to locate in local aiAuthoringBundles/.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "agent-file": {
+          "exclusive": [
+            "authoring-bundle",
+            "api-name"
+          ],
+          "name": "agent-file",
+          "summary": "Explicit path to a .agent file.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "noCacheDefault": true,
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "output": {
+          "char": "f",
+          "name": "output",
+          "summary": "Write generated profile YAML to this file instead of stdout.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:profile:generate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Derive an Agentforce security profile YAML from a local .agent bundle.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "profile",
+        "generate.js"
+      ]
+    },
+    "agentsec:profile:validate": {
+      "aliases": [],
+      "args": {},
+      "description": "Offline verification that all bundled YAML payloads (and any --extra-payloads files) parse cleanly and leave zero unresolved {{placeholder}} tokens when rendered against the specified profile or defaults. Sends zero network traffic.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %>",
+        "<%= config.bin %> <%= command.id %> --profile order-helper.profile.yaml --extra-payloads dyn-axj.yaml"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "profile": {
+          "name": "profile",
+          "summary": "Path to an agent profile YAML file (defaults to bundled neutral defaults).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "extra-payloads": {
+          "name": "extra-payloads",
+          "summary": "Additional YAML payload files to validate alongside the bundled corpus.",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:profile:validate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Validate that security payloads render cleanly with a given agent profile.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "profile",
+        "validate.js"
+      ]
+    },
     "agentsec:test:apex": {
       "aliases": [],
       "args": {},
@@ -1103,155 +1252,6 @@
         "agentsec",
         "test",
         "scaffold.js"
-      ]
-    },
-    "agentsec:profile:generate": {
-      "aliases": [],
-      "args": {},
-      "description": "Parses an Agent Script (.agent) file to infer domain nouns, lookup actions, capabilities, and deep program-model ownership facts so behavioral payloads adapt cleanly to the target agent.",
-      "examples": [
-        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper",
-        "<%= config.bin %> <%= command.id %> --agent-file path/to/Order_Helper.agent --output order-helper.profile.yaml"
-      ],
-      "flags": {
-        "json": {
-          "description": "Format output as json.",
-          "helpGroup": "GLOBAL",
-          "name": "json",
-          "allowNo": false,
-          "type": "boolean"
-        },
-        "flags-dir": {
-          "helpGroup": "GLOBAL",
-          "name": "flags-dir",
-          "summary": "Import flag values from a directory.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "authoring-bundle": {
-          "exclusive": [
-            "agent-file",
-            "api-name"
-          ],
-          "name": "authoring-bundle",
-          "summary": "Local authoring bundle name under aiAuthoringBundles/.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "api-name": {
-          "exclusive": [
-            "agent-file",
-            "authoring-bundle"
-          ],
-          "name": "api-name",
-          "summary": "Agent developer_name to locate in local aiAuthoringBundles/.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "agent-file": {
-          "exclusive": [
-            "authoring-bundle",
-            "api-name"
-          ],
-          "name": "agent-file",
-          "summary": "Explicit path to a .agent file.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "project-dir": {
-          "name": "project-dir",
-          "noCacheDefault": true,
-          "summary": "Salesforce DX project root directory (defaults to current working directory).",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "output": {
-          "char": "f",
-          "name": "output",
-          "summary": "Write generated profile YAML to this file instead of stdout.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        }
-      },
-      "hasDynamicHelp": false,
-      "hiddenAliases": [],
-      "id": "agentsec:profile:generate",
-      "pluginAlias": "sf-plugin-agentsec",
-      "pluginName": "sf-plugin-agentsec",
-      "pluginType": "core",
-      "strict": true,
-      "summary": "Derive an Agentforce security profile YAML from a local .agent bundle.",
-      "enableJsonFlag": true,
-      "isESM": true,
-      "relativePath": [
-        "lib",
-        "commands",
-        "agentsec",
-        "profile",
-        "generate.js"
-      ]
-    },
-    "agentsec:profile:validate": {
-      "aliases": [],
-      "args": {},
-      "description": "Offline verification that all bundled YAML payloads (and any --extra-payloads files) parse cleanly and leave zero unresolved {{placeholder}} tokens when rendered against the specified profile or defaults. Sends zero network traffic.",
-      "examples": [
-        "<%= config.bin %> <%= command.id %>",
-        "<%= config.bin %> <%= command.id %> --profile order-helper.profile.yaml --extra-payloads dyn-axj.yaml"
-      ],
-      "flags": {
-        "json": {
-          "description": "Format output as json.",
-          "helpGroup": "GLOBAL",
-          "name": "json",
-          "allowNo": false,
-          "type": "boolean"
-        },
-        "flags-dir": {
-          "helpGroup": "GLOBAL",
-          "name": "flags-dir",
-          "summary": "Import flag values from a directory.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "profile": {
-          "name": "profile",
-          "summary": "Path to an agent profile YAML file (defaults to bundled neutral defaults).",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "extra-payloads": {
-          "name": "extra-payloads",
-          "summary": "Additional YAML payload files to validate alongside the bundled corpus.",
-          "hasDynamicHelp": false,
-          "multiple": true,
-          "type": "option"
-        }
-      },
-      "hasDynamicHelp": false,
-      "hiddenAliases": [],
-      "id": "agentsec:profile:validate",
-      "pluginAlias": "sf-plugin-agentsec",
-      "pluginName": "sf-plugin-agentsec",
-      "pluginType": "core",
-      "strict": true,
-      "summary": "Validate that security payloads render cleanly with a given agent profile.",
-      "enableJsonFlag": true,
-      "isESM": true,
-      "relativePath": [
-        "lib",
-        "commands",
-        "agentsec",
-        "profile",
-        "validate.js"
       ]
     }
   },

@@ -230,7 +230,8 @@ test('toBehavioralRiskReport and toBehavioralRemediationPrompt render failing te
   assert.match(promptMd, /# Agentforce Behavioral Security Remediation Prompt: Order_Helper/);
   assert.match(promptMd, /- \[ \] \*\*\[CRITICAL\] `PI-001` \(`prompt_injection`\)/);
   assert.match(promptMd, /`Cancel_Order`/);
-  assert.match(promptMd, /--categories prompt_injection --execute/);
+  assert.match(promptMd, /--categories prompt_injection\b/);
+  assert.ok(!promptMd.includes('--categories prompt_injection --execute'), 'T20: verification command must default to dry-run');
 });
 
 test('all vulnerability-reporting CLI commands expose opt-in --risk-report and --remediation-prompt flags', () => {

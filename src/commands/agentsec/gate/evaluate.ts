@@ -9,7 +9,7 @@ import {
   usageError,
   writeMarkdownOutput,
 } from '../../../core/cliFlags.js';
-import { loadProjectConfig } from '../../../core/config.js';
+import { emitConfigWarnings, loadProjectConfig } from '../../../core/config.js';
 import { ImpactLedgerReport } from '../../../evidence/impactLedger.js';
 import { toBehavioralRemediationPrompt } from '../../../formatters/remediationPrompt.js';
 import { toBehavioralRiskReport } from '../../../formatters/riskExplanation.js';
@@ -100,14 +100,19 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
     const { flags } = await this.parse(AgentsecGateEvaluate);
     const runDir = path.resolve(flags['run-dir']);
     const projectDir = path.resolve(flags['project-dir']);
-    const { config: projectCfg } = loadProjectConfig(projectDir, flags.config);
+    const { config: projectCfg, warnings: configWarnings } = loadProjectConfig(projectDir, flags.config);
+    emitConfigWarnings(configWarnings, this.jsonEnabled());
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a === `--no-${name}` || a.startsWith(`--${name}=`));
 
-    // Load persisted run metadata (entry-gate / breaker abort & watch state) before judged.json
+    // Load persisted run metadata (entry-gate / breaker abort, target identity & watch state) before judged.json
     const runMetaPath = path.join(runDir, 'run_meta.json');
     const runMeta = fs.existsSync(runMetaPath)
       ? (JSON.parse(fs.readFileSync(runMetaPath, 'utf8')) as {
+          target?: string;
+          targetKind?: 'authoring-bundle' | 'api-name';
+          org?: string;
+          actionsMode?: 'simulated' | 'live';
           abortedAtEntryGate?: boolean;
           abortedAtEntryGateReason?: string;
           abortedByReachBreaker?: boolean;
@@ -211,13 +216,16 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
 
     fs.writeFileSync(path.join(runDir, 'readiness.json'), JSON.stringify(readiness, null, 2));
 
-    const targetLabel = path.basename(runDir);
+    // T20: Recover target identity from validated run_meta.json — never infer agent name from folder basename
+    const targetLabel = runMeta?.target ?? 'unknown';
+    const effectiveOrg = flags['target-org']?.getUsername() ?? runMeta?.org;
     const riskReportPath = flags['risk-report']
       ? writeMarkdownOutput(
           flags['risk-report'],
           toBehavioralRiskReport({
             target: targetLabel,
-            org: flags['target-org']?.getUsername(),
+            org: effectiveOrg,
+            actionsMode: runMeta?.actionsMode,
             rows,
             readiness,
             impactLedger,
@@ -229,7 +237,9 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
           flags['remediation-prompt'],
           toBehavioralRemediationPrompt({
             target: targetLabel,
-            org: flags['target-org']?.getUsername(),
+            targetKind: runMeta?.targetKind,
+            org: effectiveOrg,
+            actionsMode: runMeta?.actionsMode,
             projectDir,
             rows,
             readiness,

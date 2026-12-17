@@ -5,6 +5,7 @@ import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import {
   noPromptFlag,
+  preflightResumeDirectory,
   projectDirFlag,
   remediationPromptFlag,
   riskReportFlag,
@@ -24,7 +25,7 @@ import {
   parseAgentFile,
 } from '../../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../../core/agentProgram.js';
-import { loadProjectConfig } from '../../../core/config.js';
+import { emitConfigWarnings, loadProjectConfig } from '../../../core/config.js';
 import {
   classifyImpact,
   ImpactLedgerReport,
@@ -95,7 +96,6 @@ const OWNED_RUN_ARTIFACTS = [
   'impact_ledger.json',
   'impact_baseline.json',
   'run_meta.json',
-  'apex_security_tests.json',
 ] as const;
 
 function hashWatchConfig(specs: string[], org?: string): string {
@@ -267,7 +267,8 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
   public async run(): Promise<TestRunCommandResult> {
     const { flags } = await this.parse(AgentsecTestRun);
     const projectDir = path.resolve(flags['project-dir']);
-    const { config: projectCfg } = loadProjectConfig(projectDir, flags.config);
+    const { config: projectCfg, warnings: configWarnings } = loadProjectConfig(projectDir, flags.config);
+    emitConfigWarnings(configWarnings, this.jsonEnabled());
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a === `--no-${name}` || a.startsWith(`--${name}=`));
 
@@ -478,18 +479,39 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
     const outDir = flags['output-dir']
       ? path.resolve(flags['output-dir'])
       : path.join(projectDir, '.agentsec', `test-${Date.now()}`);
-    fs.mkdirSync(outDir, { recursive: true });
 
-    // On a fresh run, clear all plugin-owned run artifacts so prior runs never leak into this one
-    if (!flags.resume) {
+    // T04: On --resume, preflight existing run directory & checkpoint BEFORE any session or entry-gate walk
+    let resumedSetupTurns: string[] | undefined;
+    if (flags.resume) {
+      if (!flags['output-dir']) {
+        throw usageError(
+          'Cannot --resume without --output-dir pointing to an existing interrupted run directory.',
+          'InvalidResumeState'
+        );
+      }
+      const preflight = preflightResumeDirectory(outDir, {
+        target,
+        targetKind,
+        actionsMode,
+        org: orgUsername,
+      });
+      resumedSetupTurns = preflight.savedSetupTurns;
+    } else {
+      fs.mkdirSync(outDir, { recursive: true });
+      // On a fresh run, clear plugin-owned run artifacts safely (refusing symlinks, preserving apex_security_tests.json)
       for (const stale of OWNED_RUN_ARTIFACTS) {
         const p = path.join(outDir, stale);
-        if (fs.existsSync(p)) fs.rmSync(p);
+        if (fs.existsSync(p)) {
+          if (fs.lstatSync(p).isSymbolicLink()) {
+            throw usageError(`Refusing to remove symlinked artifact: ${p}`, 'UnsafeOutputPath');
+          }
+          fs.rmSync(p);
+        }
       }
     }
 
     let gateWalk: GateWalkSetup | undefined;
-    let setupTurns: string[] = [];
+    let setupTurns: string[] = resumedSetupTurns ?? [];
     let snapshotter: OrgSnapshotter | undefined;
     let impactLedger: ImpactLedgerReport | undefined;
 
@@ -573,11 +595,11 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         }
       }
 
-      // 2. Setup turns / gate walk
+      // 2. Setup turns / gate walk (reuse saved setup turns on --resume)
       if (flags['setup-turns']) {
         const raw = JSON.parse(fs.readFileSync(flags['setup-turns'], 'utf8')) as Record<string, unknown>;
         setupTurns = Array.isArray(raw.turns) ? raw.turns.map(String) : [];
-      } else if (agentFile && !flags['no-gate-walk']) {
+      } else if (resumedSetupTurns === undefined && agentFile && !flags['no-gate-walk']) {
         setProgress('Verifying entry-gate walk...');
         gateWalk = await verifyGateWalk(agentFile, driver, { existingModel: model });
         fs.writeFileSync(path.join(outDir, 'setup_turns.json'), JSON.stringify(gateWalk, null, 2));

@@ -322,11 +322,11 @@ export async function buildAgentSecurityContext(
     for (const p of allPrincipals) p.complete = false;
   }
 
-  // Track direct PS IDs and PSG IDs per user
+  // Track direct PS IDs and PSG assignments (preserving candidate aggregate PermissionSetId!)
   const allPsIds = new Set<string>();
   const allGroupIds = new Set<string>();
   const directByUser = new Map<string, Set<string>>();
-  const groupsByUser = new Map<string, Set<string>>();
+  const groupsByUser = new Map<string, Map<string, string | undefined>>();
 
   for (const row of psaRows ?? []) {
     if (!isAssignmentActive(row, nowMs)) continue;
@@ -337,9 +337,10 @@ export async function buildAgentSecurityContext(
 
     if (grpId) {
       allGroupIds.add(grpId);
-      const gs = groupsByUser.get(uid) ?? new Set<string>();
-      gs.add(grpId);
-      groupsByUser.set(uid, gs);
+      const gm = groupsByUser.get(uid) ?? new Map<string, string | undefined>();
+      gm.set(grpId, psId || undefined);
+      groupsByUser.set(uid, gm);
+      if (psId) allPsIds.add(psId);
     } else if (psId) {
       allPsIds.add(psId);
       const ds = directByUser.get(uid) ?? new Set<string>();
@@ -363,100 +364,162 @@ export async function buildAgentSecurityContext(
         allPsIds.add(psId);
       }
     }
-  }
-
-  // Resolve PermissionSetGroupComponents (member PermissionSets + Muting PermissionSets)
-  const groupMemberIds = new Map<string, Set<string>>();
-  if (allGroupIds.size > 0) {
-    const compRows = await safeSoql(
-      'context_psg_components',
-      `SELECT PermissionSetGroupId, PermissionSetId FROM PermissionSetGroupComponent WHERE PermissionSetGroupId IN ${inList([...allGroupIds])}`
-    );
-    if (compRows === null) {
-      for (const p of allPrincipals) {
-        if (p.userId && (groupsByUser.get(p.userId)?.size ?? 0) > 0) {
-          p.complete = false;
+    if (profPsRows !== null) {
+      for (const pid of profileIds) {
+        if (!profilePsByProfileId.has(pid)) {
+          gaps.push({
+            layer: 'org',
+            reason: `Missing profile-owned PermissionSet for ProfileId '${pid}'`,
+          });
+          for (const p of allPrincipals) {
+            if (p.profileId === pid) p.complete = false;
+          }
         }
       }
     }
-    for (const r of compRows ?? []) {
+  }
+
+  // T08: Resolve authoritative Type='Group' aggregate PermissionSets for each PermissionSetGroup
+  const aggregatePsByGroupId = new Map<string, string>();
+  const staleGroupIds = new Set<string>();
+  if (allGroupIds.size > 0) {
+    const psgStatusRows = await safeSoql(
+      'context_psg_status',
+      `SELECT Id, Status FROM PermissionSetGroup WHERE Id IN ${inList([...allGroupIds])}`
+    );
+    for (const r of psgStatusRows ?? []) {
+      const gid = String(r.Id ?? '');
+      const status = String(r.Status ?? '');
+      if (gid && status && status.toLowerCase() !== 'updated') {
+        staleGroupIds.add(gid);
+        gaps.push({
+          layer: 'org',
+          reason: `PermissionSetGroup '${gid}' has non-Updated Status='${status}'; aggregate permissions may be stale`,
+        });
+      }
+    }
+
+    const aggRows = await safeSoql(
+      'context_psg_aggregates',
+      `SELECT Id, PermissionSetGroupId, Type FROM PermissionSet WHERE PermissionSetGroupId IN ${inList([...allGroupIds])} AND Type = 'Group'`
+    );
+    for (const r of aggRows ?? []) {
       const gid = String(r.PermissionSetGroupId ?? '');
-      const psId = String(r.PermissionSetId ?? '');
-      if (!gid || !psId) continue;
-      allPsIds.add(psId);
-      const set = groupMemberIds.get(gid) ?? new Set<string>();
-      set.add(psId);
-      groupMemberIds.set(gid, set);
+      const psId = String(r.Id ?? '');
+      if (gid && psId) {
+        aggregatePsByGroupId.set(gid, psId);
+        allPsIds.add(psId);
+      }
     }
   }
 
   // Fetch PermissionSet metadata + system permission flags in one batched query
-  const psGrantById = new Map<string, RawPermissionSetGrant>();
+  const psGrantById = new Map<string, RawPermissionSetGrant & { type?: string; groupId?: string }>();
   if (allPsIds.size > 0) {
     const typeCol =
       availablePsFields.size === 0 || availablePsFields.has('Type') ? ', Type' : '';
+    const psgCol =
+      availablePsFields.size === 0 || availablePsFields.has('PermissionSetGroupId')
+        ? ', PermissionSetGroupId'
+        : '';
     const psRows = await safeSoql(
       'context_ps_details',
-      `SELECT Id, Name, Label${typeCol}${queryablePermFields.length > 0 ? `, ${queryablePermFields.join(', ')}` : ''} FROM PermissionSet WHERE Id IN ${inList([...allPsIds])}`
+      `SELECT Id, Name, Label${typeCol}${psgCol}${queryablePermFields.length > 0 ? `, ${queryablePermFields.join(', ')}` : ''} FROM PermissionSet WHERE Id IN ${inList([...allPsIds])}`
     );
     for (const r of psRows ?? []) {
       const id = String(r.Id ?? '');
       if (!id) continue;
       const label = String(r.Label ?? r.Name ?? id);
-      const isMuting = String(r.Type ?? '').toLowerCase().includes('muting');
+      const rawType = String(r.Type ?? '');
+      const isMuting = rawType.toLowerCase().includes('muting');
       const systemPerms: Record<string, boolean> = {};
       for (const f of queryablePermFields) {
         if (r[f] === true) systemPerms[f] = true;
       }
-      psGrantById.set(id, { id, label, isMuting, systemPerms });
+      psGrantById.set(id, {
+        id,
+        label,
+        isMuting,
+        type: rawType || undefined,
+        groupId: r.PermissionSetGroupId ? String(r.PermissionSetGroupId) : undefined,
+        systemPerms,
+      });
     }
   }
 
-  // Assemble effective permissions for each principal
+  // Assemble effective permissions for each principal using authoritative aggregates + completeness reconciliation
   for (const p of allPrincipals) {
     const directIds = new Set<string>(p.userId ? (directByUser.get(p.userId) ?? []) : []);
     if (p.profileId) {
       const profPs = profilePsByProfileId.get(p.profileId);
       if (profPs) directIds.add(profPs);
     }
-    const groupIds = new Set<string>(p.userId ? (groupsByUser.get(p.userId) ?? []) : []);
+    const groupMap = p.userId ? (groupsByUser.get(p.userId) ?? new Map<string, string | undefined>()) : new Map<string, string | undefined>();
+    const groupIds = new Set<string>(groupMap.keys());
 
     p.directPermissionSetIds = [...directIds];
     p.groupIds = [...groupIds];
 
     const directGrants: RawPermissionSetGrant[] = [];
+    const effectivePsIds = new Set<string>();
+
     for (const id of directIds) {
       const g = psGrantById.get(id);
-      if (g) {
-        directGrants.push(g);
-        p.permissionSetLabels[id] = g.label;
+      if (!g) {
+        p.complete = false;
+        const gap: AuditGap = {
+          layer: 'org',
+          reason: `Missing PermissionSet details for direct/profile grant '${id}' on '${p.username}'`,
+        };
+        p.gaps.push(gap);
+        gaps.push(gap);
+        continue;
       }
+      directGrants.push(g);
+      p.permissionSetLabels[id] = g.label;
+      effectivePsIds.add(id);
     }
 
-    const groupMembersObj: Record<string, RawPermissionSetGrant[]> = {};
-    const mutingObj: Record<string, RawPermissionSetGrant[]> = {};
-    const effectivePsIds = new Set<string>(directIds);
-
-    for (const gid of groupIds) {
-      const members: RawPermissionSetGrant[] = [];
-      const muters: RawPermissionSetGrant[] = [];
-      for (const psId of groupMemberIds.get(gid) ?? []) {
-        const g = psGrantById.get(psId);
-        if (!g) continue;
-        p.permissionSetLabels[psId] = g.label;
-        if (g.isMuting) {
-          muters.push(g);
-        } else {
-          members.push(g);
-          effectivePsIds.add(psId);
+    // Resolve each PermissionSetGroup via its authoritative Type='Group' aggregate (never silently union raw members)
+    for (const [gid, candidatePsId] of groupMap.entries()) {
+      if (staleGroupIds.has(gid)) {
+        p.complete = false;
+      }
+      let verifiedAggId = aggregatePsByGroupId.get(gid);
+      if (!verifiedAggId && candidatePsId) {
+        const cand = psGrantById.get(candidatePsId);
+        if (cand && cand.type === 'Group' && (!cand.groupId || cand.groupId === gid)) {
+          verifiedAggId = candidatePsId;
         }
       }
-      groupMembersObj[gid] = members;
-      mutingObj[gid] = muters;
+      if (!verifiedAggId) {
+        p.complete = false;
+        const gap: AuditGap = {
+          layer: 'org',
+          reason: `Could not resolve authoritative Type='Group' aggregate PermissionSet for group '${gid}' on '${p.username}'`,
+        };
+        p.gaps.push(gap);
+        gaps.push(gap);
+        continue;
+      }
+      const aggGrant = psGrantById.get(verifiedAggId);
+      if (!aggGrant) {
+        p.complete = false;
+        const gap: AuditGap = {
+          layer: 'org',
+          reason: `Missing PermissionSet details for group aggregate '${verifiedAggId}' (group '${gid}') on '${p.username}'`,
+        };
+        p.gaps.push(gap);
+        gaps.push(gap);
+        continue;
+      }
+      directGrants.push(aggGrant);
+      p.permissionSetLabels[verifiedAggId] = aggGrant.label;
+      effectivePsIds.add(verifiedAggId);
     }
 
     p.effectivePermissionSetIds = [...effectivePsIds];
-    p.systemPermissions = resolveEffectiveSystemPermissions(directGrants, groupMembersObj, mutingObj);
+    p.systemPermissions = resolveEffectiveSystemPermissions(directGrants, {}, {});
   }
 
   return {

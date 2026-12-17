@@ -116,15 +116,32 @@ export function toSarif(result: AuditResult, projectDir = process.cwd(), version
     let locationEntry: SarifLog['runs'][number]['results'][number]['locations'][number];
 
     if (hasLocalFile && f.file) {
-      const rel = path.isAbsolute(f.file)
+      const rawRel = path.isAbsolute(f.file)
         ? path.relative(projectDir, f.file).split(path.sep).join('/')
         : f.file.split(path.sep).join('/');
-      locationEntry = {
-        physicalLocation: {
-          artifactLocation: { uri: encodeUriPath(rel) },
-          ...(f.line && f.line > 0 ? { region: { startLine: f.line } } : {}),
-        },
-      };
+      const isOutsideProject = rawRel.startsWith('../') || rawRel === '..' || path.isAbsolute(rawRel);
+      if (isOutsideProject) {
+        const safeBase = path.basename(f.file);
+        locationEntry = {
+          physicalLocation: {
+            artifactLocation: { uri: 'sfdx-project.json' },
+          },
+          logicalLocations: [
+            {
+              name: safeBase,
+              fullyQualifiedName: `external:${safeBase}${f.line ? `:${f.line}` : ''}`,
+              kind: 'external-file',
+            },
+          ],
+        };
+      } else {
+        locationEntry = {
+          physicalLocation: {
+            artifactLocation: { uri: encodeUriPath(rawRel) },
+            ...(f.line && f.line > 0 ? { region: { startLine: f.line } } : {}),
+          },
+        };
+      }
     } else {
       locationEntry = {
         physicalLocation: {

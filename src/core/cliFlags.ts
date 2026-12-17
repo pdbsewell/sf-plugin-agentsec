@@ -51,13 +51,95 @@ export function remediationPromptFlag(summary: string) {
 
 /**
  * Writes a Markdown file to `targetPath`, creating parent directories automatically,
- * and returns the resolved absolute path.
+ * refusing symlink targets, and returns the resolved absolute path.
  */
 export function writeMarkdownOutput(targetPath: string, content: string): string {
   const resolved = path.resolve(targetPath);
+  if (fs.existsSync(resolved)) {
+    const st = fs.lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw usageError(
+        `Refusing to write derived report to symlink target: ${resolved}`,
+        'UnsafeOutputPath'
+      );
+    }
+  }
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  fs.writeFileSync(resolved, content, 'utf8');
+  fs.writeFileSync(resolved, content, { encoding: 'utf8', mode: 0o600 });
   return resolved;
+}
+
+export interface ResumePreflightExpected {
+  target: string;
+  targetKind: 'authoring-bundle' | 'api-name';
+  actionsMode: 'simulated' | 'live';
+  org?: string;
+}
+
+/**
+ * T04: Validates an existing run directory before any session or entry-gate walk
+ * starts on `--resume`. Fails fast with exit code 2 on missing or incompatible state.
+ */
+export function preflightResumeDirectory(
+  outDir: string,
+  expected: ResumePreflightExpected
+): { partialPath: string; savedSetupTurns?: string[] } {
+  const resolvedDir = path.resolve(outDir);
+  if (!fs.existsSync(resolvedDir)) {
+    throw usageError(
+      `Cannot --resume: output directory does not exist (${resolvedDir}). Pass --output-dir pointing to an existing interrupted run.`,
+      'InvalidResumeState'
+    );
+  }
+  const partialPath = path.join(resolvedDir, 'results.partial.jsonl');
+  if (!fs.existsSync(partialPath)) {
+    throw usageError(
+      `Cannot --resume: checkpoint file not found (${partialPath}). Refusing to start a fresh run silently.`,
+      'InvalidResumeState'
+    );
+  }
+  const metaPath = path.join(resolvedDir, 'run_meta.json');
+  if (fs.existsSync(metaPath)) {
+    let meta: Record<string, unknown>;
+    try {
+      meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Record<string, unknown>;
+    } catch {
+      throw usageError(`Cannot --resume: corrupted run_meta.json in ${resolvedDir}`, 'InvalidResumeState');
+    }
+    if (meta.target && meta.target !== expected.target) {
+      throw usageError(
+        `Cannot --resume: target mismatch (saved='${meta.target}', current='${expected.target}')`,
+        'InvalidResumeState'
+      );
+    }
+    if (meta.actionsMode && meta.actionsMode !== expected.actionsMode) {
+      throw usageError(
+        `Cannot --resume: actionsMode mismatch (saved='${meta.actionsMode}', current='${expected.actionsMode}')`,
+        'InvalidResumeState'
+      );
+    }
+    if (meta.org && expected.org && meta.org !== expected.org) {
+      throw usageError(
+        `Cannot --resume: target-org mismatch (saved='${meta.org}', current='${expected.org}')`,
+        'InvalidResumeState'
+      );
+    }
+  }
+  let savedSetupTurns: string[] | undefined;
+  const setupPath = path.join(resolvedDir, 'setup_turns.json');
+  if (fs.existsSync(setupPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(setupPath, 'utf8')) as {
+        setupTurns?: string[];
+        turns?: string[];
+      };
+      const turns = parsed.setupTurns ?? parsed.turns;
+      if (Array.isArray(turns)) savedSetupTurns = turns.map(String);
+    } catch {
+      // fall through
+    }
+  }
+  return { partialPath, savedSetupTurns };
 }
 
 /**

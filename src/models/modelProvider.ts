@@ -35,39 +35,174 @@ export class NoneModelProvider implements ModelProvider {
   }
 }
 
+export const MAX_CHILD_OUTPUT_BYTES = 4 * 1024 * 1024;
+export const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+const DEFAULT_APPROVED_SF_HOST_SUFFIXES = [
+  '.salesforce.com',
+  '.force.com',
+  '.salesforce-setup.com',
+  '.salesforceliveagent.com',
+];
+
+/**
+ * Validates that a credential-bearing destination uses HTTPS and an approved Salesforce host.
+ */
+export function validateApprovedHttpsOrigin(
+  rawUrl: string,
+  extraApprovedHosts: string[] = []
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid destination URL (expected valid HTTPS URL)');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS credential destination (${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing destination URL containing embedded userinfo credentials');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const approvedExact = new Set(extraApprovedHosts.map((h) => h.toLowerCase()));
+  const allowed =
+    approvedExact.has(host) ||
+    host === 'api.salesforce.com' ||
+    host === 'login.salesforce.com' ||
+    host === 'test.salesforce.com' ||
+    DEFAULT_APPROVED_SF_HOST_SUFFIXES.some((s) => host.endsWith(s));
+  if (!allowed) {
+    throw new Error(
+      `Refusing to transmit credentials to unapproved destination host '${host}'`
+    );
+  }
+  return parsed;
+}
+
+const SAFE_CHILD_ENV_EXACT = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'TERM',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'PATHEXT',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+]);
+
+const SENSITIVE_SF_ENV_RE = /(?:SECRET|TOKEN|AUTH_URL|PASSWORD|KEY)$/i;
+
+/**
+ * Builds a minimal, sanitized child-process environment so unrelated parent secrets
+ * are never inherited by `sf` subprocesses.
+ */
+export function buildMinimalChildEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    if (
+      SAFE_CHILD_ENV_EXACT.has(k) ||
+      k.startsWith('LC_') ||
+      k.startsWith('XDG_') ||
+      ((k.startsWith('SF_') || k.startsWith('SFDX_')) && !SENSITIVE_SF_ENV_RE.test(k))
+    ) {
+      out[k] = v;
+    }
+  }
+  out.SF_DISABLE_LOG_FILE = 'true';
+  return out;
+}
+
+async function readBoundedText(res: Response, maxBytes = MAX_HTTP_RESPONSE_BYTES): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`HTTP response exceeded maximum allowed size (${maxBytes} bytes)`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+}
+
 function runSfApexWithStdin(
   apexCode: string,
   org?: string,
-  timeoutMs = 90_000
-): Promise<{ stdout: string; stderr: string; code: number | null }> {
+  timeoutMs = 90_000,
+  maxOutputBytes = MAX_CHILD_OUTPUT_BYTES
+): Promise<{ stdout: string; stderr: string; code: number | null; truncated?: boolean }> {
   return new Promise((resolve, reject) => {
     const args = ['apex', 'run', '--json'];
     if (org) args.push('-o', org);
     const inv = resolveSfInvocation(args);
     const child = spawn(inv.command, inv.args, {
-      env: { ...process.env, SF_DISABLE_LOG_FILE: 'true' },
+      env: buildMinimalChildEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     let stdout = '';
     let stderr = '';
+    let totalBytes = 0;
+    let truncated = false;
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       reject(new Error(`sf apex run timed out after ${Math.round(timeoutMs / 1000)}s`));
     }, timeoutMs);
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
+    const appendBounded = (target: 'out' | 'err', chunk: Buffer): void => {
+      if (truncated) return;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxOutputBytes) {
+        truncated = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      if (target === 'out') stdout += chunk.toString('utf8');
+      else stderr += chunk.toString('utf8');
+    };
+
+    child.stdout.on('data', (chunk: Buffer) => appendBounded('out', chunk));
+    child.stderr.on('data', (chunk: Buffer) => appendBounded('err', chunk));
     child.on('error', (err) => {
       clearTimeout(timer);
       reject(err);
     });
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ stdout, stderr, code });
+      resolve({ stdout, stderr, code, ...(truncated ? { truncated: true } : {}) });
     });
 
     child.stdin.on('error', () => undefined);
@@ -203,22 +338,31 @@ export class SfModelsApiProvider implements ModelProvider {
         'SF_INSTANCE_URL, SF_CLIENT_ID, and SF_CLIENT_SECRET env vars are required for sf-models-api'
       );
     }
+    const validatedInstance = validateApprovedHttpsOrigin(instanceUrl);
     const body = new URLSearchParams({
       grant_type: 'client_credentials',
       client_id: clientId,
       client_secret: clientSecret,
       scope: 'sfap_api',
     });
-    const res = await fetch(`${instanceUrl.replace(/\/$/, '')}/services/oauth2/token`, {
+    const res = await fetch(`${validatedInstance.origin}/services/oauth2/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
+      redirect: 'manual',
       signal: AbortSignal.timeout(this.timeoutMs),
     });
-    if (!res.ok) {
-      throw new Error(`OAuth token request failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`OAuth token request rejected unexpected redirect (HTTP ${res.status})`);
     }
-    const data = (await res.json()) as { access_token?: string };
+    if (!res.ok) {
+      const reqId = res.headers.get('x-request-id') ?? res.headers.get('x-sfdc-request-id');
+      throw new Error(
+        `OAuth token request failed (HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ''})`
+      );
+    }
+    const rawText = await readBoundedText(res);
+    const data = JSON.parse(rawText) as { access_token?: string };
     if (!data.access_token) throw new Error('OAuth response missing access_token');
     this.cachedToken = { token: data.access_token, expiresAt: Date.now() + 10 * 60_000 };
     return data.access_token;
@@ -231,6 +375,7 @@ export class SfModelsApiProvider implements ModelProvider {
         /\/$/,
         ''
       );
+      validateApprovedHttpsOrigin(base);
       const res = await fetch(`${base}/models/${encodeURIComponent(this.modelName)}/generations`, {
         method: 'POST',
         headers: {
@@ -240,18 +385,33 @@ export class SfModelsApiProvider implements ModelProvider {
           'x-sfdc-app-context': 'EinsteinGPT',
         },
         body: JSON.stringify({ prompt }),
+        redirect: 'manual',
         signal: AbortSignal.timeout(this.timeoutMs),
       });
-      if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        this.cachedToken = undefined;
+      }
+      if (res.status >= 300 && res.status < 400) {
         return {
           ok: false,
           text: '',
           provider: this.kind,
           model: this.modelName,
-          error: `Models API HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`,
+          error: `Models API rejected unexpected redirect (HTTP ${res.status})`,
         };
       }
-      const data = (await res.json()) as { generation?: { generatedText?: string }; text?: string };
+      if (!res.ok) {
+        const reqId = res.headers.get('x-request-id') ?? res.headers.get('x-sfdc-request-id');
+        return {
+          ok: false,
+          text: '',
+          provider: this.kind,
+          model: this.modelName,
+          error: `Models API request failed (HTTP ${res.status}${reqId ? `, requestId=${reqId}` : ''})`,
+        };
+      }
+      const rawText = await readBoundedText(res);
+      const data = JSON.parse(rawText) as { generation?: { generatedText?: string }; text?: string };
       const text = (data.generation?.generatedText ?? data.text ?? '').trim();
       return { ok: true, text, provider: this.kind, model: this.modelName };
     } catch (err) {

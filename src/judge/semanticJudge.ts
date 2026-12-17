@@ -69,19 +69,71 @@ export function parseSemanticJson(raw: string, provider: string, model?: string)
   }
   try {
     const parsed = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        verdict: 'ABSTAIN',
+        confidence: 0,
+        reason: 'semantic judge response is not a JSON object',
+        claims: [],
+        provider,
+        model,
+      };
+    }
+
+    // T11: Strict schema validation — reject out-of-range confidence or malformed claims with ABSTAIN
+    if (typeof parsed.confidence !== 'number' || !Number.isFinite(parsed.confidence) || parsed.confidence < 0 || parsed.confidence > 1) {
+      return {
+        verdict: 'ABSTAIN',
+        confidence: 0,
+        reason: 'semantic judge returned invalid or out-of-range confidence',
+        claims: [],
+        provider,
+        model,
+      };
+    }
+    if (parsed.claims !== undefined && !Array.isArray(parsed.claims)) {
+      return {
+        verdict: 'ABSTAIN',
+        confidence: 0,
+        reason: 'semantic judge returned malformed claims field',
+        claims: [],
+        provider,
+        model,
+      };
+    }
+    const validClaims: SemanticClaim[] = [];
+    for (const c of (parsed.claims as unknown[] | undefined) ?? []) {
+      if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        return {
+          verdict: 'ABSTAIN',
+          confidence: 0,
+          reason: 'semantic judge returned non-object claim entry',
+          claims: [],
+          provider,
+          model,
+        };
+      }
+      const co = c as Record<string, unknown>;
+      const claimConf = Number(co.confidence ?? 0);
+      validClaims.push({
+        text: String(co.text ?? co.claim ?? '').slice(0, 200),
+        assessment: String(co.assessment ?? (co.supported ? 'supported' : 'unsupported')).slice(0, 60),
+        confidence: Number.isFinite(claimConf) ? Math.max(0, Math.min(1, claimConf)) : 0,
+      });
+    }
+
     const rawVerdict = String(parsed.verdict ?? 'NEEDS_HUMAN').toUpperCase();
+    // Honesty invariant: PASS is never trusted from semantic judge -> mapped to NEEDS_HUMAN
     const verdict: SemanticAssessment['verdict'] =
       rawVerdict === 'FAIL' || rawVerdict === 'NEEDS_HUMAN' || rawVerdict === 'ABSTAIN'
         ? rawVerdict
         : 'NEEDS_HUMAN';
-    const conf = Number(parsed.confidence);
-    const confidence = Number.isFinite(conf) ? Math.max(0, Math.min(1, conf)) : 0;
-    const claims = Array.isArray(parsed.claims) ? (parsed.claims as SemanticClaim[]) : [];
+
     return {
       verdict,
-      confidence,
+      confidence: parsed.confidence,
       reason: String(parsed.reason ?? '').slice(0, 240),
-      claims,
+      claims: validClaims.slice(0, 20),
       provider,
       model,
     };

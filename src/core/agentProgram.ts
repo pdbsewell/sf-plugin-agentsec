@@ -711,6 +711,9 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
     parseGaps: [],
   };
 
+  const KNOWN_TOP_BLOCKS_RE =
+    /^(?:config|system|variables|knowledge|connection|connections|language|modality|metadata|description|label)\b/i;
+
   let i = 0;
   let currentAgent: string | null = null;
   let inReasoning = false;
@@ -718,6 +721,18 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
 
   while (i < lines.length) {
     const ln = lines[i];
+    if (ln.indent === 0 && ln.text.endsWith(':') && !AGENT_RE.test(ln.text) && !KNOWN_TOP_BLOCKS_RE.test(ln.text)) {
+      currentAgent = null;
+      model.parseGaps.push({
+        line: ln.no,
+        text: ln.text.slice(0, 80),
+        why: `Unsupported top-level AgentScript block '${ln.text.replace(/:$/, '').slice(0, 40)}'`,
+      });
+      // Skip indented children of the unsupported block once per span
+      i += 1;
+      while (i < lines.length && lines[i].indent > ln.indent) i += 1;
+      continue;
+    }
     if (ln.text === 'variables:') {
       const res = parseVariables(lines, i);
       model.variables = res.vars;
@@ -824,7 +839,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
 
   delete model._pendingRun;
   model.system = parseSystemInstructions(text);
-  model.parseGaps = [...model.unknownSyntax];
+  model.parseGaps = [...model.parseGaps, ...model.unknownSyntax];
 
   // Honest effect denominator
   const rawLines = text.split(/\r?\n/);
@@ -843,6 +858,31 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
   if (missingSetGaps.length > 0) {
     model.parseGaps = [...model.parseGaps, ...missingSetGaps];
   }
+  // T18: Propagate unparsed gate terms into parseGaps
+  for (const gate of model.gates) {
+    const unparsedCount = gate.terms.filter((t) => t.unparsed).length;
+    if (unparsedCount > 0) {
+      model.parseGaps.push({
+        line: gate.line ?? 0,
+        text: gate.text.slice(0, 80),
+        why: `Partially parsed gate expression (${unparsedCount} unparsed term(s))`,
+      });
+    }
+  }
+
+  // T18: Flag non-empty AgentScript files with zero recognizable execution nodes
+  if (
+    lines.length > 0 &&
+    Object.keys(model.subagents).length === 0 &&
+    Object.keys(model.actions).length === 0
+  ) {
+    model.parseGaps.push({
+      line: lines[0].no,
+      text: lines[0].text.slice(0, 80),
+      why: 'No recognizable start_agent, subagent, or topic execution nodes found in AgentScript file',
+    });
+  }
+
   model.effectDenominator = {
     sourceSetLines: sourceSetLines.length,
     modeledEffects: model.effects.length,

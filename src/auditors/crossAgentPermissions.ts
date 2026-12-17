@@ -33,6 +33,7 @@ export interface CrossAgentPermissionReport {
   overlaps: PermissionOverlap[];
   findings: Finding[];
   gaps: AuditGap[];
+  inspectedAnything: boolean;
 }
 
 function inList(ids: string[]): string {
@@ -65,11 +66,14 @@ export async function auditCrossAgentPermissions(
     return { writable, readable };
   };
 
+  let inspectedAnything = false;
+
   // 1. Agent running users
   try {
     const psa = await client.query(
       "SELECT Assignee.Username, PermissionSetId FROM PermissionSetAssignment WHERE Assignee.Profile.Name = 'Einstein Agent User'"
     );
+    inspectedAnything = true;
     const byUser = new Map<string, Set<string>>();
     for (const r of psa) {
       const assignee = (r.Assignee as Record<string, unknown> | undefined) ?? {};
@@ -127,6 +131,7 @@ export async function auditCrossAgentPermissions(
     const guests = await client.query(
       "SELECT Id, Name, ProfileId FROM User WHERE UserType = 'Guest' AND IsActive = true"
     );
+    inspectedAnything = true;
     for (const g of guests) {
       const profileId = String(g.ProfileId ?? '');
       const name = String(g.Name ?? 'Guest User');
@@ -210,5 +215,5 @@ export async function auditCrossAgentPermissions(
   overlaps.sort((a, b) =>
     a.severity === b.severity ? a.sobject.localeCompare(b.sobject) : a.severity === 'critical' ? -1 : 1
   );
-  return { principals, overlaps, findings, gaps };
+  return { principals, overlaps, findings, gaps, inspectedAnything };
 }

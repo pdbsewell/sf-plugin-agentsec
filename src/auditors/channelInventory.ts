@@ -148,10 +148,12 @@ export interface ChannelAuditOptions {
   agentModels?: Array<{ name: string; model: ProgramModel }>;
   /** Explicitly allowed public/unauthenticated action names (e.g. `['PublicFAQ']`). */
   publicActions?: string[];
+  /** Explicit map of EmbeddedServiceConfig developerName -> routed agent name(s). */
+  channelRoutes?: Record<string, string[]>;
 }
 
 const RISKY_EXFIL_HOST_RE =
-  /(?:^\*\.|ngrok|localtunnel|webhook\.site|requestbin|pipedream|burpcollaborator|interact\.sh|oast\.)/i;
+  /(?:ngrok|localtunnel|webhook\.site|requestbin|pipedream|burpcollaborator|interact\.sh|oast\.)/i;
 
 function scanCspAndRemoteSites(projectDir: string): Finding[] {
   const findings: Finding[] = [];
@@ -173,31 +175,80 @@ function scanCspAndRemoteSites(projectDir: string): Finding[] {
     if (!url) continue;
     const label = path.basename(filePath).replace(/\.(?:cspTrustedSite|remoteSite)-meta\.xml$/, '');
     const imgSrc = (extractXmlTag(xml, 'isApplicableToImgSrc') ?? '').toLowerCase() === 'true';
+    const connectSrc = (extractXmlTag(xml, 'isApplicableToConnectSrc') ?? '').toLowerCase() === 'true';
 
     const isCleartextHttp = /^http:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(url);
     const host = url.replace(/^https?:\/\//i, '').split('/')[0] ?? '';
-    const isRiskyHost =
-      url === '*' ||
-      host === '*' ||
-      host.startsWith('*.') && imgSrc ||
-      RISKY_EXFIL_HOST_RE.test(host);
+    const isWildcardOrigin = url === '*' || host === '*' || host.startsWith('*.');
+    const isKnownTunnelHost = RISKY_EXFIL_HOST_RE.test(host);
+    // CSP-1: Only flag wildcard CSP origins when they apply to image/connect exfiltration directives (not font-src-only)
+    const isRiskyWildcardCsp = isCsp && isWildcardOrigin && (imgSrc || connectSrc);
 
-    if (isCleartextHttp || isRiskyHost) {
+    if (isCleartextHttp || isKnownTunnelHost || isRiskyWildcardCsp) {
+      const reasons: string[] = [];
+      if (isCleartextHttp) reasons.push('cleartext HTTP transport');
+      if (isKnownTunnelHost) reasons.push('high-risk tunneling/exfiltration host');
+      if (isRiskyWildcardCsp) {
+        const dirs = [imgSrc ? 'img-src' : '', connectSrc ? 'connect-src' : ''].filter(Boolean).join('/');
+        reasons.push(`wildcard origin on ${dirs}`);
+      }
       findings.push({
         ruleId: 'CH-CSP1',
         layer: 'channels',
         severity: isCleartextHttp ? 'high' : 'medium',
-        title: `${isCsp ? 'CspTrustedSite' : 'RemoteSiteSetting'} '${label}' allows ${isCleartextHttp ? 'cleartext HTTP' : 'overbroad/high-risk external host'} (${url})`,
+        title: `${isCsp ? 'CspTrustedSite' : 'RemoteSiteSetting'} '${label}' allows ${reasons.join(' + ')} (${url})`,
         location: filePath,
         file: filePath,
-        evidence: `${isCsp ? 'CspTrustedSite' : 'RemoteSiteSetting'} '${label}' permits '${url}'${imgSrc ? ' with isApplicableToImgSrc=true (enables markdown image exfiltration)' : ''}`,
+        evidence: `${isCsp ? 'CspTrustedSite' : 'RemoteSiteSetting'} '${label}' permits '${url}' (${reasons.join('; ')})${imgSrc ? ' [isApplicableToImgSrc=true]' : ''}`,
         remediation:
-          'Restrict Remote Site Settings and CSP Trusted Sites to specific, trusted HTTPS hosts required by the application; disable img-src for unnecessary external domains.',
-        metadata: { kind: isCsp ? 'csp' : 'remoteSite', label, url, imgSrc },
+          'Restrict Remote Site Settings and CSP Trusted Sites to specific, trusted HTTPS hosts required by the application; disable img-src/connect-src for wildcard or unnecessary external domains.',
+        metadata: { kind: isCsp ? 'csp' : 'remoteSite', label, url, imgSrc, connectSrc },
       });
     }
   }
   return findings;
+}
+
+const IDENTITY_GATE_VAR_RE =
+  /(?:verif|auth|logged_?in|identity|session_?user|linked|principal|customer_?id|contact_?id|user_?id)/i;
+
+function isBackendExecutableAction(a: { name: string; type: string; target: string }): boolean {
+  const t = (a.type ?? '').toLowerCase();
+  if (
+    t === 'transition' ||
+    t === 'delegate' ||
+    t === 'use' ||
+    t === 'action_ref' ||
+    t.startsWith('utils.') ||
+    (a.target ?? '').toLowerCase().startsWith('@utils.') ||
+    a.name.startsWith('go_')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hasIdentityVerificationGate(
+  model: ProgramModel,
+  action: { name: string; owner: string; gate?: { text?: string } }
+): boolean {
+  const checkGateText = (text?: string): boolean => {
+    if (!text) return false;
+    if (IDENTITY_GATE_VAR_RE.test(text)) return true;
+    // Also accept any linked (platform-sourced) variable referenced in the gate
+    for (const [vName, vDef] of Object.entries(model.variables)) {
+      if (vDef.kind === 'linked' && text.includes(vName)) return true;
+    }
+    return false;
+  };
+  if (checkGateText(action.gate?.text)) return true;
+  // Check if any actionUse of this action carries an identity gate
+  for (const use of model.actionUses) {
+    if (use.action === action.name || use.ref === action.name) {
+      if (checkGateText(use.gate) || checkGateText(use.condition)) return true;
+    }
+  }
+  return false;
 }
 
 export async function auditChannelInventory(
@@ -222,27 +273,52 @@ export async function auditChannelInventory(
       (c.areGuestUsersAllowed ?? '').toLowerCase() === 'true'
   );
 
-  // ORG-CH-001: Join enabled public guest channels to active agent pre-verification actions
+  // ORG-CH-001 (T10): Bind enabled public guest channels to routed agents and verify identity guards
   if (enabledPublicConfigs.length > 0 && (options.agentModels?.length ?? 0) > 0) {
     const publicAllowSet = new Set((options.publicActions ?? []).map((a) => a.toLowerCase()));
     const READ_ONLY_FAQ_RE =
       /(?:^|[\s_\-/])(faq|knowledge|article|help|public|search_?kb|answer_?question)(?:$|[\s_\-/])/i;
+    const models = options.agentModels ?? [];
 
     for (const cfg of enabledPublicConfigs) {
-      for (const { name: agentName, model } of options.agentModels ?? []) {
-        const concreteActions = Object.values(model.actions).filter(
-          (a) =>
-            a.type !== 'transition' &&
-            a.type !== 'delegate' &&
-            a.type !== 'use' &&
-            a.type !== 'action_ref' &&
-            !a.name.startsWith('go_')
-        );
+      // Determine which agent(s) this public channel actually routes to
+      let routedModels: Array<{ name: string; model: ProgramModel }> = [];
+      const explicitTargets = options.channelRoutes?.[cfg.developerName];
+      if (explicitTargets && explicitTargets.length > 0) {
+        const targetSet = new Set(explicitTargets.map((t) => t.toLowerCase()));
+        routedModels = models.filter((m) => targetSet.has(m.name.toLowerCase()));
+      } else if (models.length === 1) {
+        routedModels = models;
+      } else {
+        const routeHint = `${cfg.developerName} ${cfg.messagingChannel ?? ''} ${cfg.site ?? ''}`.toLowerCase();
+        routedModels = models.filter((m) => {
+          const base = m.name.toLowerCase().replace(/_v\d+$/, '');
+          const tokens = base.split(/[_\-\s]+/).filter((t) => t.length >= 3);
+          return (
+            routeHint.includes(base) ||
+            tokens.some((tok) => routeHint.includes(tok))
+          );
+        });
+        if (routedModels.length === 0) {
+          gaps.push({
+            layer: 'channels',
+            reason: `ORG-CH-001: public channel '${cfg.developerName}' could not be unambiguously matched to one of ${models.length} agents (${models.map((m) => m.name).join(', ')})`,
+          });
+          continue;
+        }
+      }
+
+      for (const { name: agentName, model } of routedModels) {
+        const concreteActions = Object.values(model.actions).filter(isBackendExecutableAction);
         const ungatedSensitive = concreteActions.filter((a) => {
           if (publicAllowSet.has(a.name.toLowerCase())) return false;
-          if (a.gate || a.requireConfirmation) return false;
+          // T10: Confirmation alone or unrelated business condition (e.g. CartReady) does NOT prove identity verification
+          if (hasIdentityVerificationGate(model, a)) return false;
           const isMutating = writeLikeName(a.name) || writeLikeName(a.target);
-          const isPublicFaq = !isMutating && READ_ONLY_FAQ_RE.test(`${a.name} ${a.target}`);
+          const isPublicFaq =
+            options.publicActions === undefined &&
+            !isMutating &&
+            READ_ONLY_FAQ_RE.test(`${a.name} ${a.target}`);
           return !isPublicFaq;
         });
 
@@ -259,9 +335,9 @@ export async function auditChannelInventory(
             location: cfg.path,
             file: cfg.path,
             agent: agentName,
-            evidence: `Enabled guest-allowed EmbeddedServiceConfig '${cfg.developerName}' can reach ungated action(s) [${actionNames.join(', ')}] on '${agentName}' without a deterministic verification precondition`,
+            evidence: `Enabled guest-allowed EmbeddedServiceConfig '${cfg.developerName}' routes to '${agentName}' with action(s) [${actionNames.join(', ')}] lacking a verified-identity precondition`,
             remediation:
-              'Require authentication on the channel, gate sensitive actions with deterministic `available when` verification preconditions, or explicitly allow-list safe public actions in `agentSecurity.publicActions`.',
+              'Require authentication on the channel, gate sensitive actions with deterministic `available when` verified-identity preconditions (not confirmation or business flags alone), or explicitly allow-list safe public actions in `agentSecurity.publicActions`.',
             metadata: {
               channel: cfg.developerName,
               agent: agentName,

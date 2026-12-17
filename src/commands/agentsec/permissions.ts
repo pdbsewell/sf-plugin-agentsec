@@ -61,7 +61,9 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
       if (showProgress) this.spinner.stop('done');
     }
 
-    const summary = summarizeFindings(report.findings, report.gaps, failOn);
+    const summary = summarizeFindings(report.findings, report.gaps, failOn, {
+      inspectedAnything: report.inspectedAnything,
+    });
     const auditView: AuditResult = {
       target: `permissions (${username})`,
       targets: [username],
