@@ -1,0 +1,36 @@
+# summary
+
+Run an org-wide defensive security posture sweep across every discovered Agentforce bundle.
+
+# description
+
+Audits every discovered .agent bundle family under --project-dir (AgentScript literal/guard checks, cross-layer taint, FSM invariants, Apex concurrency/idempotency/FLS/sharing checks, plus live org posture and cross-agent permission overlap auditing when --target-org is provided) and prints a consolidated per-agent security heatmap.
+
+# examples
+
+- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone
+- <%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --all-versions --output-dir ~/code/capstone/.agentsec/sweep
+
+# flags.project-dir.summary
+
+Salesforce DX project root directory (defaults to current working directory).
+
+# flags.config.summary
+
+Path to a .agentsecrc.yaml / .agentsecrc.json config file (auto-discovered in --project-dir if omitted).
+
+# flags.all-versions.summary
+
+Include every historical bundle version instead of only the latest version per agent family.
+
+# flags.include-tests.summary
+
+Include @isTest Apex classes in static Apex scanning (skipped by default).
+
+# flags.fail-on.summary
+
+Minimum severity threshold that causes the sweep gate to exit with code 1.
+
+# flags.output-dir.summary
+
+Optional output directory to write sweep_results.json and sweep.sarif.

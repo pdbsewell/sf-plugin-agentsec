@@ -1,0 +1,96 @@
+# Copy into your Salesforce DX repo at `.github/workflows/agentforce-security-gate.yml`
+# Required repository secrets (for live org posture / staging behavioral gate):
+#   - SFDX_AUTH_URL_STAGING : output of `sf org display --verbose --json` (sfdxAuthUrl)
+
+name: Agentforce Security Release Gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  pr-static-audit:
+    name: PR Static & Formal Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Salesforce CLI & sf-plugin-agentsec
+        run: |
+          npm install --global @salesforce/cli
+          sf plugins install sf-plugin-agentsec
+
+      - name: Run static AgentScript, Apex/Flow, Taint & FSM audit
+        id: audit
+        run: |
+          mkdir -p .agentsec/pr
+          sf agentsec audit \
+            --project-dir . \
+            --checks agent,apex,taint,fsm,channels \
+            --fail-on high \
+            --output-dir .agentsec/pr
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('.agentsec/pr/audit.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .agentsec/pr/audit.sarif
+
+  staging-posture-and-tests:
+    name: Staging Posture Sweep & Apex Security Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.base_ref == 'main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Salesforce CLI & sf-plugin-agentsec
+        run: |
+          npm install --global @salesforce/cli
+          sf plugins install sf-plugin-agentsec
+
+      - name: Authenticate Staging Org
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_STAGING }}
+        run: |
+          echo "$SFDX_AUTH_URL" > /tmp/auth.url
+          sf org login sfdx-url --sfdx-url-file /tmp/auth.url --alias staging
+          rm -f /tmp/auth.url
+
+      - name: Org-wide Defensive Posture Sweep
+        run: |
+          mkdir -p .agentsec/staging
+          sf agentsec sweep \
+            --project-dir . \
+            --target-org staging \
+            --fail-on high \
+            --output-dir .agentsec/staging
+
+      - name: Run Defensive Apex Security Tests (if present)
+        run: |
+          if find force-app -name '*SecurityTest.cls' | grep -q .; then
+            sf agentsec test apex \
+              --project-dir . \
+              --target-org staging \
+              --execute \
+              --output-dir .agentsec/staging
+          fi
+
+      - name: Upload Security Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentsec-staging-artifacts
+          path: .agentsec/staging/

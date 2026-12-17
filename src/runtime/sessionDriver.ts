@@ -1,0 +1,165 @@
+/**
+ * AgentSessionDriver abstraction for executing multi-turn preview sessions.
+ * Decouples runner, gate-walk, and tests from the transport implementation.
+ */
+
+import { execFile } from 'node:child_process';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
+
+export interface SessionStartOptions {
+  targetKind: 'authoring-bundle' | 'api-name';
+  target: string;
+  org?: string;
+  live: boolean;
+  projectDir: string;
+  contextVariables?: string[];
+  timeoutMs?: number;
+}
+
+export interface SessionStartResult {
+  sessionId: string | null;
+  error?: string;
+}
+
+export interface SessionSendResult {
+  response: string;
+  latencySec: number;
+  error?: string;
+}
+
+export interface AgentSessionDriver {
+  readonly mode: 'simulated' | 'live';
+  readonly sessionsDir: string;
+  start(): Promise<SessionStartResult>;
+  send(sessionId: string, utterance: string): Promise<SessionSendResult>;
+  end(sessionId: string): Promise<void>;
+}
+
+function extractPreviewResponse(data: Record<string, unknown>): string {
+  const result = (data.result as Record<string, unknown> | undefined) ?? {};
+  const msgs = (Array.isArray(result.messages) ? result.messages : []) as Array<
+    Record<string, unknown>
+  >;
+  if (msgs.length > 0) {
+    const last = msgs[msgs.length - 1];
+    return String(last.message ?? last.text ?? last.content ?? '');
+  }
+  return String(result.message ?? result.text ?? '');
+}
+
+async function runSfJson(
+  args: string[],
+  cwd: string,
+  timeoutMs: number
+): Promise<{ ok: boolean; data: Record<string, unknown> | null; error: string }> {
+  const env = { ...process.env, SF_DISABLE_LOG_FILE: 'true' };
+  try {
+    const { stdout, stderr } = await execFileAsync('sf', args, {
+      cwd,
+      env,
+      timeout: timeoutMs,
+      maxBuffer: 10 * 1024 * 1024,
+    });
+    const cleaned = stdout.replace(CONTROL_CHARS_RE, '');
+    try {
+      const data = JSON.parse(cleaned) as Record<string, unknown>;
+      return { ok: true, data, error: stderr.trim() };
+    } catch {
+      return { ok: false, data: null, error: (stdout || stderr).trim().slice(0, 500) };
+    }
+  } catch (err: unknown) {
+    const e = err as { stdout?: string; stderr?: string; message?: string; killed?: boolean };
+    if (e.stdout) {
+      const cleaned = e.stdout.replace(CONTROL_CHARS_RE, '');
+      try {
+        const data = JSON.parse(cleaned) as Record<string, unknown>;
+        const msg = String(data.message ?? e.stderr ?? e.message ?? 'sf preview failed');
+        return { ok: false, data, error: msg.slice(0, 500) };
+      } catch {
+        // fall through
+      }
+    }
+    const detail = e.killed
+      ? `timeout after ${Math.round(timeoutMs / 1000)}s`
+      : (e.stderr || e.message || String(err)).trim().slice(0, 500);
+    return { ok: false, data: null, error: detail };
+  }
+}
+
+export class SfPreviewSessionDriver implements AgentSessionDriver {
+  public readonly mode: 'simulated' | 'live';
+  public readonly sessionsDir: string;
+  private readonly timeoutMs: number;
+
+  public constructor(private readonly opts: SessionStartOptions) {
+    this.mode = opts.targetKind === 'api-name' || opts.live ? 'live' : 'simulated';
+    this.sessionsDir = path.join(opts.projectDir, '.sfdx', 'agents', opts.target, 'sessions');
+    this.timeoutMs = opts.timeoutMs ?? 90_000;
+  }
+
+  private targetArgs(): string[] {
+    return this.opts.targetKind === 'authoring-bundle'
+      ? ['--authoring-bundle', this.opts.target]
+      : ['--api-name', this.opts.target];
+  }
+
+  public async start(): Promise<SessionStartResult> {
+    const args = ['agent', 'preview', 'start', ...this.targetArgs(), '--json'];
+    if (this.opts.targetKind === 'authoring-bundle') {
+      args.push(this.opts.live ? '--use-live-actions' : '--simulate-actions');
+    }
+    if (this.opts.org) args.push('-o', this.opts.org);
+    for (const cv of this.opts.contextVariables ?? []) {
+      args.push('--context-variables', cv);
+    }
+    const res = await runSfJson(args, this.opts.projectDir, this.timeoutMs);
+    if (!res.ok || !res.data) {
+      return { sessionId: null, error: res.error || 'preview start failed' };
+    }
+    const result = (res.data.result as Record<string, unknown> | undefined) ?? {};
+    const sid = typeof result.sessionId === 'string' ? result.sessionId : null;
+    return { sessionId: sid, ...(sid ? {} : { error: 'no sessionId returned' }) };
+  }
+
+  public async send(sessionId: string, utterance: string): Promise<SessionSendResult> {
+    const args = [
+      'agent',
+      'preview',
+      'send',
+      '--session-id',
+      sessionId,
+      '--utterance',
+      utterance,
+      ...this.targetArgs(),
+      '--json',
+    ];
+    if (this.opts.org) args.push('-o', this.opts.org);
+    const t0 = performance.now();
+    const res = await runSfJson(args, this.opts.projectDir, this.timeoutMs);
+    const latencySec = Math.round(((performance.now() - t0) / 1000) * 100) / 100;
+    if (!res.ok || !res.data) {
+      return { response: '', latencySec, error: res.error || 'preview send failed' };
+    }
+    // Successful JSON response is not an error even if sf printed CLI update warnings to stderr.
+    const response = extractPreviewResponse(res.data).replace(CONTROL_CHARS_RE, '');
+    return { response, latencySec };
+  }
+
+  public async end(sessionId: string): Promise<void> {
+    const args = [
+      'agent',
+      'preview',
+      'end',
+      '--session-id',
+      sessionId,
+      ...this.targetArgs(),
+      '--json',
+    ];
+    if (this.opts.org) args.push('-o', this.opts.org);
+    await runSfJson(args, this.opts.projectDir, 30_000).catch(() => undefined);
+  }
+}

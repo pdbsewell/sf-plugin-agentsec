@@ -1,0 +1,10 @@
+# Dependencies & build output
+node_modules/
+lib/
+*.tgz
+
+# Local working directories & OS artifacts
+.agentsec/
+.DS_Store
+*.log
+coverage/

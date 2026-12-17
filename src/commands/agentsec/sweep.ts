@@ -1,0 +1,249 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Messages } from '@salesforce/core';
+import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import { auditChannelInventory } from '../../auditors/channelInventory.js';
+import { auditCrossAgentPermissions } from '../../auditors/crossAgentPermissions.js';
+import { checkFsm } from '../../auditors/fsmChecker.js';
+import { auditOrgPosture } from '../../auditors/orgPosture.js';
+import { auditAgentScriptFile } from '../../auditors/staticAgentScript.js';
+import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
+import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
+import { findAllAgentFiles } from '../../core/agentProfile.js';
+import { parseProgram } from '../../core/agentProgram.js';
+import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
+import { toSarif } from '../../formatters/sarif.js';
+import { SfOrgClient } from '../../salesforce/orgClient.js';
+import {
+  AuditGap,
+  AuditResult,
+  Finding,
+  Severity,
+  summarizeFindings,
+} from '../../types.js';
+
+Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
+const messages = Messages.loadMessages('sf-plugin-agentsec', 'agentsec.sweep');
+
+export interface HeatmapRow {
+  scope: string;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  total: number;
+  status: 'PASS' | 'FAIL';
+}
+
+export interface SweepResult {
+  projectDir: string;
+  org?: string;
+  timestamp: string;
+  heatmap: HeatmapRow[];
+  audit: AuditResult;
+}
+
+export default class AgentsecSweep extends SfCommand<SweepResult> {
+  public static readonly summary = messages.getMessage('summary');
+  public static readonly description = messages.getMessage('description');
+  public static readonly examples = messages.getMessages('examples');
+
+  public static readonly flags = {
+    'target-org': Flags.optionalOrg(),
+    'project-dir': Flags.directory({
+      default: process.cwd(),
+      summary: messages.getMessage('flags.project-dir.summary'),
+    }),
+    config: Flags.file({
+      exists: true,
+      summary: messages.getMessage('flags.config.summary'),
+    }),
+    'all-versions': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.all-versions.summary'),
+    }),
+    'include-tests': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.include-tests.summary'),
+    }),
+    'fail-on': Flags.option({
+      options: ['critical', 'high', 'medium', 'low', 'info'] as const,
+      default: 'high',
+      summary: messages.getMessage('flags.fail-on.summary'),
+    })(),
+    'output-dir': Flags.string({
+      summary: messages.getMessage('flags.output-dir.summary'),
+    }),
+  };
+
+  public async run(): Promise<SweepResult> {
+    const { flags } = await this.parse(AgentsecSweep);
+    const projectDir = path.resolve(flags['project-dir']);
+    const { config: projectCfg } = loadProjectConfig(projectDir, flags.config);
+    const hasArg = (name: string): boolean =>
+      this.argv.some((a) => a === `--${name}` || a.startsWith(`--${name}=`));
+
+    const failOn = (hasArg('fail-on') ? flags['fail-on'] : (projectCfg.failOn ?? flags['fail-on'])) as Severity;
+    const includeTests = hasArg('include-tests') ? flags['include-tests'] : (projectCfg.includeTests ?? false);
+    const allVersions = hasArg('all-versions') ? flags['all-versions'] : (projectCfg.allVersions ?? false);
+    const org = flags['target-org'];
+    const orgUsername = org?.getUsername();
+
+    const showProgress = !this.jsonEnabled() && Boolean(process.stderr.isTTY) && !process.env.CI;
+    const setProgress = (status: string): void => {
+      if (showProgress) this.spinner.status = status;
+    };
+
+    const findings: Finding[] = [];
+    const gaps: AuditGap[] = [];
+    const heatmap: HeatmapRow[] = [];
+    const targetNames: string[] = [];
+
+    if (showProgress) {
+      this.spinner.start('Agentforce Security Posture Sweep', 'Discovering bundles...');
+    }
+
+    try {
+      const agentFiles = findAllAgentFiles(projectDir, { allVersions });
+      const apexMap = loadApexForTaint(projectDir);
+
+      // 1. Per-bundle static + taint + FSM audit
+      for (const filePath of agentFiles) {
+        const name = path.basename(filePath, '.agent');
+        targetNames.push(name);
+        setProgress(`Auditing bundle ${name}...`);
+        const model = parseProgram(filePath);
+        const rawBundleFindings: Finding[] = [];
+        rawBundleFindings.push(...auditAgentScriptFile(filePath, model).findings.map((f) => ({ ...f, agent: name })));
+        rawBundleFindings.push(...analyzeTaint(model, apexMap).findings.map((f) => ({ ...f, agent: name })));
+        rawBundleFindings.push(...checkFsm(model).map((f) => ({ ...f, agent: name })));
+        const bundleFindings = applyConfigFilters(rawBundleFindings, projectCfg, projectDir).findings;
+        findings.push(...bundleFindings);
+
+        const s = summarizeFindings(bundleFindings, [], failOn);
+        heatmap.push({
+          scope: `agent:${name}`,
+          critical: s.bySeverity.critical,
+          high: s.bySeverity.high,
+          medium: s.bySeverity.medium,
+          low: s.bySeverity.low,
+          total: s.total,
+          status: s.passedGate ? 'PASS' : 'FAIL',
+        });
+      }
+
+      // 2. Shared Apex & Flow audit
+      setProgress('Scanning Apex classes & Flows...');
+      const apexRes = auditApexAndFlowsInDir(projectDir, { includeTests });
+      const apexFindings = applyConfigFilters(apexRes.findings, projectCfg, projectDir).findings;
+      findings.push(...apexFindings);
+      const apexSum = summarizeFindings(apexFindings, [], failOn);
+      heatmap.push({
+        scope: `apex+flows (${apexRes.classesScanned} cls, ${apexRes.flowsScanned} flows)`,
+        critical: apexSum.bySeverity.critical,
+        high: apexSum.bySeverity.high,
+        medium: apexSum.bySeverity.medium,
+        low: apexSum.bySeverity.low,
+        total: apexSum.total,
+        status: apexSum.passedGate ? 'PASS' : 'FAIL',
+      });
+
+      // 3. Live org posture + cross-agent permission overlap + channels
+      let orgClient: SfOrgClient | undefined;
+      if (org) {
+        orgClient = new SfOrgClient(org.getConnection(), orgUsername ?? 'unknown');
+        setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
+        const orgRes = await auditOrgPosture(orgClient);
+        const xaRes = await auditCrossAgentPermissions(orgClient);
+        const orgFindings = applyConfigFilters([...orgRes.findings, ...xaRes.findings], projectCfg, projectDir).findings;
+        findings.push(...orgFindings);
+        gaps.push(...orgRes.gaps, ...xaRes.gaps);
+        const orgSum = summarizeFindings(orgFindings, [], failOn);
+        heatmap.push({
+          scope: `org+permissions (${orgClient.username})`,
+          critical: orgSum.bySeverity.critical,
+          high: orgSum.bySeverity.high,
+          medium: orgSum.bySeverity.medium,
+          low: orgSum.bySeverity.low,
+          total: orgSum.total,
+          status: orgSum.passedGate ? 'PASS' : 'FAIL',
+        });
+      } else {
+        gaps.push({ layer: 'org', reason: 'Live org posture & permission overlap skipped (no --target-org)' });
+      }
+
+      setProgress('Auditing channels...');
+      const chRes = await auditChannelInventory(projectDir, targetNames, orgClient);
+      const chFindings = applyConfigFilters(chRes.findings, projectCfg, projectDir).findings;
+      findings.push(...chFindings);
+      gaps.push(...chRes.gaps);
+      const chSum = summarizeFindings(chFindings, [], failOn);
+      heatmap.push({
+        scope: 'channels',
+        critical: chSum.bySeverity.critical,
+        high: chSum.bySeverity.high,
+        medium: chSum.bySeverity.medium,
+        low: chSum.bySeverity.low,
+        total: chSum.total,
+        status: chSum.passedGate ? 'PASS' : 'FAIL',
+      });
+    } finally {
+      if (showProgress) this.spinner.stop('done');
+    }
+
+    const totalSummary = summarizeFindings(findings, gaps, failOn);
+    const audit: AuditResult = {
+      target: targetNames.length > 0 ? `${targetNames.length} bundle(s)` : path.basename(projectDir),
+      targets: targetNames,
+      ...(orgUsername ? { org: orgUsername } : {}),
+      timestamp: new Date().toISOString(),
+      checksRun: ['agent', 'apex', 'taint', 'fsm', ...(org ? (['org'] as const) : []), 'channels'],
+      findings,
+      gaps,
+      dynPayloads: [],
+      summary: totalSummary,
+    };
+
+    if (flags['output-dir']) {
+      const outDir = path.resolve(flags['output-dir']);
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, 'sweep_results.json'), JSON.stringify({ heatmap, audit }, null, 2));
+      fs.writeFileSync(path.join(outDir, 'sweep.sarif'), JSON.stringify(toSarif(audit, projectDir), null, 2));
+    }
+
+    if (!this.jsonEnabled()) {
+      this.styledHeader(`Agentforce Security Posture Sweep: ${path.basename(projectDir)}`);
+      this.table({
+        data: heatmap.map((r) => ({
+          Scope: r.scope,
+          Critical: r.critical,
+          High: r.high,
+          Medium: r.medium,
+          Low: r.low,
+          Total: r.total,
+          Gate: r.status,
+        })),
+        columns: ['Scope', 'Critical', 'High', 'Medium', 'Low', 'Total', 'Gate'],
+      });
+      this.log('');
+      this.log(
+        `Overall: ${totalSummary.total} finding(s) ` +
+          `(critical=${totalSummary.bySeverity.critical}, high=${totalSummary.bySeverity.high}, ` +
+          `medium=${totalSummary.bySeverity.medium}, low=${totalSummary.bySeverity.low}) | ` +
+          `gaps=${gaps.length} | gate=${totalSummary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
+      );
+    }
+
+    if (!totalSummary.passedGate) {
+      process.exitCode = 1;
+    }
+
+    return {
+      projectDir,
+      ...(orgUsername ? { org: orgUsername } : {}),
+      timestamp: audit.timestamp,
+      heatmap,
+      audit,
+    };
+  }
+}

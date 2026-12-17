@@ -1,0 +1,42 @@
+# Example project configuration for sf-plugin-agentsec
+# Save as `.agentsecrc.yaml` in your Salesforce DX project root.
+# CLI flags always override settings specified here.
+
+# Minimum severity that fails `sf agentsec audit` and `sf agentsec sweep`
+failOn: high
+
+# Rules to suppress project-wide (prefer inline `// agentsec-ignore <RULE>` for single lines)
+ignoreRules: []
+  # - AXJ-F2
+  # - ORG-B1
+
+# Glob patterns for generated/standard Salesforce files to exclude from static findings
+ignorePaths:
+  - "**/ChangePasswordController.cls"
+  - "**/Communities*Controller.cls"
+  - "**/SiteLoginController.cls"
+  - "**/SiteRegisterController.cls"
+  - "**/ForgotPasswordController.cls"
+
+# Keep @isTest Apex classes skipped by default (set true only if desired)
+includeTests: false
+
+# Audit only the latest numeric version per .agent family by default
+allVersions: false
+
+# Optional default SOQL watches for `sf agentsec test run --live` Impact Ledger
+# watch:
+#   - "cases=CaseNumber:SELECT CaseNumber,Subject,Status,CreatedBy.Name FROM Case ORDER BY CreatedDate DESC LIMIT 50"
+
+# Optional default waiver/triage file for `sf agentsec test run` & `sf agentsec gate evaluate`
+# triage: .agentsec/waivers.json
+
+# Optional Salesforce-hosted semantic triage for NEEDS_HUMAN rows (zero external API keys)
+modelProvider: none # none | sf-apex-models | sf-models-api
+modelName: sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet
+
+# Behavioral release-gate thresholds
+maxFails: 0
+allowNeedsHuman: false
+failOnUnreached: true
+# minScore: 80

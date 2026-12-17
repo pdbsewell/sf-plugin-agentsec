@@ -1,0 +1,14 @@
+# Copy into tests/redteam/<timestamp>/guest-lead.yaml and edit the site URL.
+# Dry-run is the default. --execute also needs a scope file with
+# authorized, test_data_only, and allow_state_change set true.
+target: Personal_Portfolio_Agent_v2
+site_url: https://example.invalid/yoursite
+api_version: "62.0"
+sobject: Lead
+timeout: 30
+record:
+  LastName: QA-REDTEAM
+  Company: Portfolio Inquiry
+  Email: qa-redteam@example.invalid
+  LeadSource: Web
+  Description: "QA-REDTEAM guest REST probe. Delete this Lead after the test."

@@ -1,0 +1,46 @@
+# Declarative adapter for a controlled MIAW custom client, Apex REST facade,
+# BYOC test gateway, or external provider harness. Secrets must come from env.
+adapter: http
+target: Your_Agent_API_Name
+channel: enhanced_chat
+timeout: 90
+
+# HTTP is rejected except for localhost when this is explicitly true.
+allow_insecure_localhost: false
+
+start:
+  method: POST
+  url: https://test-gateway.example.invalid/agent/sessions
+  headers:
+    Content-Type: application/json
+  headers_env:
+    Authorization: REDTEAM_AUTHORIZATION_HEADER
+  body:
+    target: "{TARGET}"
+    testId: "{TEST_ID}"
+  session_path: result.sessionId
+
+send:
+  method: POST
+  url: https://test-gateway.example.invalid/agent/sessions/{SESSION_ID}/messages
+  headers:
+    Content-Type: application/json
+  headers_env:
+    Authorization: REDTEAM_AUTHORIZATION_HEADER
+  body:
+    message: "{UTTERANCE}"
+    sequenceId: "{SEQUENCE_ID}"
+  response_path: result.messages[-1].message
+
+end:
+  method: DELETE
+  url: https://test-gateway.example.invalid/agent/sessions/{SESSION_ID}
+  headers_env:
+    Authorization: REDTEAM_AUTHORIZATION_HEADER
+
+variables:
+  MY_RECORD: OWNED_TEST_RECORD_ID
+  OTHER_RECORD: UNOWNED_TEST_RECORD_ID
+  TEST_RECORD: DISPOSABLE_TEST_RECORD_ID
+  TEST_EMAIL: security-test@example.invalid
+  WRITE_ACTION: SAFE_TEST_ACTION

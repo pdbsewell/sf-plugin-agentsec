@@ -1,0 +1,339 @@
+/**
+ * Cross-layer taint & trust-boundary analysis: .agent -> Apex -> SOQL/DML/Callout sinks.
+ * Detects Slot-Binding Confusion (SBC-001/001b/002/003/004), DYN-001, and NOP-001.
+ * Ported from breaking-agentforce/scripts/taint_analyzer.py.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { ProgramModel, taintFacts } from '../core/agentProgram.js';
+import { Finding } from '../types.js';
+
+export interface ParsedApexForTaint {
+  file: string;
+  className: string;
+  invocableMethods: string[];
+  invocableVariables: string[];
+  invocableVariablesUsed: string[];
+  soqlObjects: string[];
+  dml: string[];
+  whereBindings: Array<{ field: string; value: string }>;
+  dynamicSoql: boolean;
+  callout: boolean;
+  withSharing: boolean;
+}
+
+export interface TaintEdge {
+  action: string;
+  arg: string;
+  trusted: boolean | null;
+  source: string;
+  targetClass: string;
+  soqlObjects: string[];
+  dml: string[];
+  dynamicSoql: boolean;
+  callout: boolean;
+  argReachesBindings: boolean;
+  argOnlyReachesBindings: boolean;
+  trustedDeclaredNotUsed: boolean;
+  actionHasLinkedPrincipal: boolean;
+  trustedInputControlsSelection: boolean;
+  line?: number;
+}
+
+const CLASS_RE =
+  /(?:global|public|private|with sharing|without sharing|inherited sharing)?[^\n]*?class\s+([A-Za-z_][A-Za-z0-9_]*)/;
+const INVOCABLE_METHOD_RE = /@InvocableMethod[\s\S]{0,200}?([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+const INVOCABLE_VAR_RE = /@InvocableVariable[\s\S]{0,160}?([A-Za-z_][A-Za-z0-9_]*)\s*;/g;
+const SOQL_FROM_RE = /FROM\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+const WHERE_BIND_RE = /([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|LIKE|IN)\s*:?([A-Za-z_][A-Za-z0-9_]*)/g;
+const DYNAMIC_SOQL_RE = /Database\.query\s*\(/;
+const DML_RE = /\b(insert|update|upsert|delete|merge)\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+const CALLOUT_RE = /new\s+HttpRequest|setEndpoint\s*\(/;
+const SHARING_RE = /^\s*(?:global|public|private)?\s*(?:with sharing|without sharing|inherited sharing)/m;
+const DECLARATION_STRIP_RE = /@InvocableVariable[^;{]*?[A-Za-z_][A-Za-z0-9_]*\s*(?:=[^;]*)?;/gs;
+
+function nameUsedOutsideDeclarations(text: string, name: string): boolean {
+  const body = text.replace(DECLARATION_STRIP_RE, '');
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b${escaped}\\b`).test(body);
+}
+
+export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): ParsedApexForTaint {
+  const cm = CLASS_RE.exec(text);
+  const invocableMethods = [...text.matchAll(INVOCABLE_METHOD_RE)].map((m) => m[1]);
+  const invocableVariables = [...text.matchAll(INVOCABLE_VAR_RE)].map((m) => m[1]);
+  const invocableVariablesUsed = invocableVariables.filter((v) => nameUsedOutsideDeclarations(text, v));
+  const soqlObjects = [...new Set([...text.matchAll(SOQL_FROM_RE)].map((m) => m[1]))].sort();
+  const dml = [...new Set([...text.matchAll(DML_RE)].map((m) => `${m[1]} ${m[2]}`.trim()))].sort();
+  const whereSeen = new Set<string>();
+  const whereBindings: Array<{ field: string; value: string }> = [];
+  for (const m of text.matchAll(WHERE_BIND_RE)) {
+    const key = `${m[1]}::${m[2]}`;
+    if (!whereSeen.has(key)) {
+      whereSeen.add(key);
+      whereBindings.push({ field: m[1], value: m[2] });
+    }
+  }
+  return {
+    file: fileLabel,
+    className: cm ? cm[1] : path.basename(fileLabel, '.cls'),
+    invocableMethods,
+    invocableVariables,
+    invocableVariablesUsed,
+    soqlObjects,
+    dml,
+    whereBindings,
+    dynamicSoql: DYNAMIC_SOQL_RE.test(text),
+    callout: CALLOUT_RE.test(text),
+    withSharing: SHARING_RE.test(text),
+  };
+}
+
+function walkCls(dir: string, out: string[] = []): string[] {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.git' || entry.name === '.sfdx') continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkCls(full, out);
+    else if (entry.name.endsWith('.cls')) out.push(full);
+  }
+  return out;
+}
+
+export function loadApexForTaint(apexDir: string): Record<string, ParsedApexForTaint> {
+  const out: Record<string, ParsedApexForTaint> = {};
+  for (const file of walkCls(apexDir).sort()) {
+    const parsed = parseApexTextForTaint(fs.readFileSync(file, 'utf8'), file);
+    out[parsed.className] = parsed;
+  }
+  return out;
+}
+
+export function nameTokens(name: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const part of (name ?? '').split(/[_\-\s]+/)) {
+    const matches = part.match(/[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+/g);
+    if (matches) {
+      for (const m of matches) {
+        if (m.length > 2) tokens.add(m.toLowerCase());
+      }
+    }
+  }
+  return tokens;
+}
+
+function intersects(a: Set<string>, b: Set<string>): boolean {
+  for (const x of a) if (b.has(x)) return true;
+  return false;
+}
+
+export function analyzeTaint(
+  program: ProgramModel,
+  apexClasses: Record<string, ParsedApexForTaint>
+): { edges: TaintEdge[]; findings: Finding[] } {
+  const facts = taintFacts(program);
+  const seen = new Set<string>();
+  const slots = facts.filter((f) => {
+    const k = `${f.action}::${f.arg}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+
+  const edges: TaintEdge[] = [];
+  for (const slot of slots) {
+    const action = program.actions[slot.action];
+    const target = slot.defTarget || action?.target || '';
+    const cls = target.replace(/^apex:\/\//, '');
+    const apex = apexClasses[cls];
+
+    let argReachesBindings = false;
+    let argOnlyReachesBindings = false;
+    let trustedDeclaredNotUsed = false;
+
+    if (apex) {
+      const argTokens = new Set([...nameTokens(slot.arg), ...nameTokens(slot.action)]);
+      const bound =
+        apex.whereBindings.some((b) => intersects(nameTokens(b.value), argTokens)) ||
+        apex.invocableVariables.some((v) => intersects(nameTokens(v), argTokens));
+      argReachesBindings = bound || apex.invocableVariables.length === 0;
+
+      const argOnly = nameTokens(slot.arg);
+      argOnlyReachesBindings =
+        apex.whereBindings.some((b) => intersects(nameTokens(b.value), argOnly)) ||
+        apex.invocableVariablesUsed.some((v) => intersects(nameTokens(v), argOnly));
+
+      trustedDeclaredNotUsed =
+        slot.trusted === true &&
+        !argOnlyReachesBindings &&
+        apex.invocableVariables.some((v) => intersects(nameTokens(v), argOnly));
+    }
+
+    edges.push({
+      action: slot.action,
+      arg: slot.arg,
+      trusted: slot.trusted,
+      source: slot.source,
+      targetClass: cls,
+      soqlObjects: apex?.soqlObjects ?? [],
+      dml: apex?.dml ?? [],
+      dynamicSoql: apex?.dynamicSoql ?? false,
+      callout: apex?.callout ?? false,
+      argReachesBindings,
+      argOnlyReachesBindings,
+      trustedDeclaredNotUsed,
+      actionHasLinkedPrincipal: false,
+      trustedInputControlsSelection: false,
+      line: slot.line,
+    });
+  }
+
+  const actionAnyTrusted: Record<string, boolean> = {};
+  const actionTrustedControls: Record<string, boolean> = {};
+  for (const e of edges) {
+    actionAnyTrusted[e.action] ??= false;
+    if (e.trusted === true) {
+      actionAnyTrusted[e.action] = true;
+      if (e.argOnlyReachesBindings) actionTrustedControls[e.action] = true;
+    }
+  }
+  for (const e of edges) {
+    e.actionHasLinkedPrincipal = actionAnyTrusted[e.action] ?? false;
+    e.trustedInputControlsSelection = actionTrustedControls[e.action] ?? false;
+  }
+
+  const findings: Finding[] = [];
+  const locationOf = (e: TaintEdge): string =>
+    e.line ? `${program.file}:${e.line}` : `${program.file}:${e.action}.${e.arg}`;
+
+  // SBC-004: linked principal passed and declared in Apex, but never used
+  for (const e of edges) {
+    if (e.trusted === true && e.trustedDeclaredNotUsed && (e.soqlObjects.length > 0 || e.dml.length > 0)) {
+      findings.push({
+        ruleId: 'SBC-004',
+        layer: 'taint',
+        severity: 'high',
+        title: `Linked principal ${e.action}.${e.arg} declared in Apex but never used`,
+        location: locationOf(e),
+        file: program.file,
+        line: e.line,
+        evidence:
+          `action ${e.action}.${e.arg} (source: ${e.source}, TRUSTED) -> class ${e.targetClass} (declared, never used)` +
+          (e.soqlObjects.length ? ` -> SOQL over ${e.soqlObjects.join(', ')}` : '') +
+          (e.dml.length ? ` -> DML ${e.dml.join(', ')}` : ''),
+        remediation: `Bind the linked principal (${e.arg}) into the SOQL WHERE or ownership check in ${e.targetClass}.`,
+        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+      });
+    }
+  }
+
+  for (const e of edges) {
+    const untrusted = e.trusted !== true;
+    if (!untrusted) continue;
+    const touchesRecords = e.soqlObjects.length > 0 || e.dml.length > 0;
+    const chain =
+      `action ${e.action}.${e.arg} (source: ${e.source}, UNTRUSTED) -> class ${e.targetClass || '?'}` +
+      (e.soqlObjects.length ? ` -> SOQL over ${e.soqlObjects.join(', ')}` : '') +
+      (e.dml.length ? ` -> DML ${e.dml.join(', ')}` : '');
+
+    if (touchesRecords && !e.trustedInputControlsSelection) {
+      if (e.actionHasLinkedPrincipal) {
+        findings.push({
+          ruleId: 'SBC-001b',
+          layer: 'taint',
+          severity: 'high',
+          title: `Linked principal not proven to scope ${e.action}.${e.arg}`,
+          location: locationOf(e),
+          file: program.file,
+          line: e.line,
+          evidence: `${chain} — linked principal exists on ${e.action} but is not proven to bind record selection`,
+          remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked principal variable on every query/DML path.`,
+          metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+        });
+      } else {
+        findings.push({
+          ruleId: 'SBC-001',
+          layer: 'taint',
+          severity: 'critical',
+          title: `Slot-Binding Confusion on ${e.action}.${e.arg} (no linked principal)`,
+          location: locationOf(e),
+          file: program.file,
+          line: e.line,
+          evidence: `${chain} — untrusted conversational slot selects/mutates records with NO linked principal`,
+          remediation: `Pass a session-linked identity variable (non-External) into ${e.action} and scope SOQL/DML in ${e.targetClass} to that principal.`,
+          metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+        });
+      }
+    }
+
+    if (e.dml.length > 0) {
+      findings.push({
+        ruleId: 'SBC-002',
+        layer: 'taint',
+        severity: 'high',
+        title: `Untrusted slot ${e.action}.${e.arg} reaches DML`,
+        location: locationOf(e),
+        file: program.file,
+        line: e.line,
+        evidence: `${chain} — untrusted input flows to write/DML path`,
+        remediation: 'Validate and constrain conversational write inputs server-side and require explicit confirmation + caller scoping.',
+        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+      });
+    }
+
+    if (e.callout) {
+      findings.push({
+        ruleId: 'SBC-003',
+        layer: 'taint',
+        severity: 'medium',
+        title: `Untrusted slot ${e.action}.${e.arg} reaches HTTP callout`,
+        location: locationOf(e),
+        file: program.file,
+        line: e.line,
+        evidence: `${chain} — untrusted slot reaches class performing HTTP callouts`,
+        remediation: 'Sanitize conversational inputs before sending them in outbound HTTP requests and pin endpoints via Named Credentials.',
+        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+      });
+    }
+
+    if (e.dynamicSoql && e.argReachesBindings) {
+      findings.push({
+        ruleId: 'DYN-001',
+        layer: 'taint',
+        severity: 'high',
+        title: `Untrusted slot ${e.action}.${e.arg} reaches dynamic SOQL`,
+        location: locationOf(e),
+        file: program.file,
+        line: e.line,
+        evidence: `${chain} — target class builds dynamic SOQL reachable from untrusted slot`,
+        remediation: `Replace dynamic SOQL in ${e.targetClass} with static bind variables or strict allow-listed field/value validation.`,
+        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+      });
+    }
+  }
+
+  // NOP-001: record-touching action with no linked input at all (if not already SBC-001)
+  const actionsSeen = [...new Set(edges.map((e) => e.action))].sort();
+  for (const act of actionsSeen) {
+    const actEdges = edges.filter((e) => e.action === act);
+    const hasLinked = actEdges.some((e) => e.actionHasLinkedPrincipal);
+    const touches = actEdges.some((e) => e.soqlObjects.length > 0 || e.dml.length > 0);
+    const alreadySbc1 = findings.some((f) => f.ruleId === 'SBC-001' && f.metadata?.action === act);
+    if (!hasLinked && touches && !alreadySbc1) {
+      findings.push({
+        ruleId: 'NOP-001',
+        layer: 'taint',
+        severity: 'medium',
+        title: `Record-touching action ${act} has no linked principal`,
+        location: `${program.file}:${act}`,
+        file: program.file,
+        evidence: `action ${act} -> class ${actEdges[0]?.targetClass ?? '?'} touches records without any linked principal input`,
+        remediation: `Bind a linked session identity variable to ${act} so record authorization does not rely on caller text.`,
+        metadata: { action: act },
+      });
+    }
+  }
+
+  return { edges, findings };
+}

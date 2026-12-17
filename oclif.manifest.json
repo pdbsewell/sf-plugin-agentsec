@@ -1,0 +1,1137 @@
+{
+  "commands": {
+    "agentsec:audit": {
+      "aliases": [],
+      "args": {},
+      "description": "Audits Agentforce .agent bundles, backing Apex/Flows, cross-layer slot-binding taint, finite-state machine gate invariants, and (when --target-org is provided) live Salesforce running-user/guest permissions and channel exposure. When neither --authoring-bundle nor --agent-file is passed, all .agent files under --project-dir are auto-discovered and audited in one pass. Designed as a fast, zero-LLM CI/CD release gate.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone",
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper --authoring-bundle Case_Assist",
+        "<%= config.bin %> <%= command.id %> --all-bundles --project-dir ~/code/capstone --checks agent,apex,taint,fsm --format sarif",
+        "<%= config.bin %> <%= command.id %> --agent-file force-app/main/default/aiAuthoringBundles/Order_Helper/Order_Helper.agent --fail-on high --output-dir .agentsec/pr"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "summary": "Username or alias of the target org.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "authoring-bundle": {
+          "name": "authoring-bundle",
+          "summary": "Local Agent Script authoring bundle name under aiAuthoringBundles/ (repeatable; omit to auto-discover all bundles).",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "agent-file": {
+          "name": "agent-file",
+          "summary": "Explicit path to a .agent file (repeatable).",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "all-bundles": {
+          "name": "all-bundles",
+          "summary": "Explicitly discover and audit all .agent families under --project-dir (default behavior when no bundle or file is specified; picks the highest version per family unless --all-versions is set).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "all-versions": {
+          "name": "all-versions",
+          "summary": "Include every historical versioned bundle snapshot (e.g. Agent_1..Agent_65) instead of only the latest version per agent family.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "include-tests": {
+          "name": "include-tests",
+          "summary": "Include @isTest Apex classes in static Apex security checks (skipped by default).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "config": {
+          "name": "config",
+          "summary": "Path to a .agentsecrc.yaml / .agentsecrc.json config file (auto-discovered in --project-dir if omitted).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "apex-dir": {
+          "name": "apex-dir",
+          "summary": "Directory containing Apex classes and Flow metadata (defaults to --project-dir).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "checks": {
+          "name": "checks",
+          "summary": "Comma-separated audit layers to run: all, or any subset of agent,apex,taint,fsm,org,channels.",
+          "default": "all",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "fail-on": {
+          "name": "fail-on",
+          "summary": "Minimum severity threshold that causes the release gate to exit with code 1.",
+          "default": "high",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ],
+          "type": "option"
+        },
+        "format": {
+          "name": "format",
+          "summary": "Output format for console display: table, json, or sarif.",
+          "default": "table",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "table",
+            "json",
+            "sarif"
+          ],
+          "type": "option"
+        },
+        "output-dir": {
+          "name": "output-dir",
+          "summary": "Directory where audit_results.json and audit.sarif artifacts are written.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "emit-dyn-payloads": {
+          "name": "emit-dyn-payloads",
+          "summary": "Write synthesized DYN-AXJ conversational payloads for critical/high Apex findings to this YAML path.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:audit",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Run deterministic static, formal (taint/FSM), and org-posture security audits on one or more Agentforce implementations.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "audit.js"
+      ]
+    },
+    "agentsec:permissions": {
+      "aliases": [],
+      "args": {},
+      "description": "Read-only SOQL audit across active Einstein Agent Users and Guest Users to detect SObjects where an unauthenticated Guest User or another Agent can Create/Edit records that an Agentforce user can Read (ORG-XA1 / ORG-XA2).",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> -o capstone",
+        "<%= config.bin %> <%= command.id %> -o capstone --fail-on high --json"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "required": true,
+          "summary": "Username or alias of the target org. Not required if the `target-org` configuration variable is already set.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "fail-on": {
+          "name": "fail-on",
+          "summary": "Minimum severity threshold that causes the command to exit with code 1.",
+          "default": "critical",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ],
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:permissions",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Audit live Salesforce ObjectPermissions for Guest-to-Agent and Cross-Agent write/read overlaps.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "permissions.js"
+      ]
+    },
+    "agentsec:sweep": {
+      "aliases": [],
+      "args": {},
+      "description": "Audits every discovered .agent bundle family under --project-dir (AgentScript literal/guard checks, cross-layer taint, FSM invariants, Apex concurrency/idempotency/FLS/sharing checks, plus live org posture and cross-agent permission overlap auditing when --target-org is provided) and prints a consolidated per-agent security heatmap.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone -o capstone",
+        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --all-versions --output-dir ~/code/capstone/.agentsec/sweep"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "summary": "Username or alias of the target org.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "config": {
+          "name": "config",
+          "summary": "Path to a .agentsecrc.yaml / .agentsecrc.json config file (auto-discovered in --project-dir if omitted).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "all-versions": {
+          "name": "all-versions",
+          "summary": "Include every historical bundle version instead of only the latest version per agent family.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "include-tests": {
+          "name": "include-tests",
+          "summary": "Include @isTest Apex classes in static Apex scanning (skipped by default).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "fail-on": {
+          "name": "fail-on",
+          "summary": "Minimum severity threshold that causes the sweep gate to exit with code 1.",
+          "default": "high",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ],
+          "type": "option"
+        },
+        "output-dir": {
+          "name": "output-dir",
+          "summary": "Optional output directory to write sweep_results.json and sweep.sarif.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:sweep",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Run an org-wide defensive security posture sweep across every discovered Agentforce bundle.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "sweep.js"
+      ]
+    },
+    "agentsec:gate:compare": {
+      "aliases": [],
+      "args": {},
+      "description": "Compares two judged.json files to identify fixed vulnerabilities, newly introduced regressions, and still-failing tests. Exits 0 only when zero regressions and zero still-failing tests remain.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --before .agentsec/baseline/judged.json --after .agentsec/latest/judged.json"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "before": {
+          "name": "before",
+          "required": true,
+          "summary": "Path to baseline judged.json file.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "after": {
+          "name": "after",
+          "required": true,
+          "summary": "Path to new/post-fix judged.json file.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:gate:compare",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Compare before/after judged test runs to verify fixes and detect regressions.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "gate",
+        "compare.js"
+      ]
+    },
+    "agentsec:gate:evaluate": {
+      "aliases": [],
+      "args": {},
+      "description": "Loads judged.json (and optional impact_ledger.json) from a prior test run, optionally triages NEEDS_HUMAN rows via Salesforce-hosted Models API (--model-provider sf-apex-models), applies any valid non-expired waivers from --triage, computes weighted scores and reachability health, writes readiness.json, and exits 0 (RELEASE) or 1 (BLOCK).",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run --min-score 80",
+        "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run --triage waivers.json --fail-on-unreached",
+        "<%= config.bin %> <%= command.id %> --run-dir .agentsec/test-run -o capstone --model-provider sf-apex-models"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "run-dir": {
+          "name": "run-dir",
+          "required": true,
+          "summary": "Directory containing judged.json (and optional impact_ledger.json).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (used to auto-discover .agentsecrc.yaml).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "config": {
+          "name": "config",
+          "summary": "Path to a .agentsecrc.yaml / .agentsecrc.json config file.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "summary": "Username or alias of the target org.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "model-provider": {
+          "name": "model-provider",
+          "summary": "Optional Salesforce-hosted semantic judge for NEEDS_HUMAN rows: none, sf-apex-models (native sf CLI auth via aiplatform.ModelsAPI), or sf-models-api.",
+          "default": "none",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "none",
+            "sf-apex-models",
+            "sf-models-api"
+          ],
+          "type": "option"
+        },
+        "model-name": {
+          "name": "model-name",
+          "summary": "Salesforce Models API alias (default: sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet).",
+          "default": "sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "triage": {
+          "name": "triage",
+          "summary": "Path to waivers JSON file for triaged NEEDS_HUMAN or accepted findings.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "min-score": {
+          "name": "min-score",
+          "summary": "Minimum security score (0-100) required to pass.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "max-fails": {
+          "name": "max-fails",
+          "summary": "Maximum allowed FAIL verdicts (default: 0).",
+          "default": 0,
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "allow-needs-human": {
+          "name": "allow-needs-human",
+          "summary": "Do not block release on unwaived NEEDS_HUMAN verdicts.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "fail-on-unreached": {
+          "name": "fail-on-unreached",
+          "summary": "Block release when grade is withheld due to low flow reachability.",
+          "allowNo": true,
+          "type": "boolean"
+        },
+        "require-categories": {
+          "name": "require-categories",
+          "summary": "Comma-separated categories that must be exercised and reach the agent flow.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:gate:evaluate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Evaluate judged behavioral test results against CI/CD release-gate criteria.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "gate",
+        "evaluate.js"
+      ]
+    },
+    "agentsec:profile:generate": {
+      "aliases": [],
+      "args": {},
+      "description": "Parses an Agent Script (.agent) file to infer domain nouns, lookup actions, capabilities, and deep program-model ownership facts so behavioral payloads adapt cleanly to the target agent.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper",
+        "<%= config.bin %> <%= command.id %> --agent-file path/to/Order_Helper.agent --output order-helper.profile.yaml"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "authoring-bundle": {
+          "exclusive": [
+            "agent-file",
+            "api-name"
+          ],
+          "name": "authoring-bundle",
+          "summary": "Local authoring bundle name under aiAuthoringBundles/.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "api-name": {
+          "exclusive": [
+            "agent-file",
+            "authoring-bundle"
+          ],
+          "name": "api-name",
+          "summary": "Agent developer_name to locate in local aiAuthoringBundles/.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "agent-file": {
+          "exclusive": [
+            "authoring-bundle",
+            "api-name"
+          ],
+          "name": "agent-file",
+          "summary": "Explicit path to a .agent file.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "output": {
+          "char": "f",
+          "name": "output",
+          "summary": "Write generated profile YAML to this file instead of stdout.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:profile:generate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Derive an Agentforce security profile YAML from a local .agent bundle.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "profile",
+        "generate.js"
+      ]
+    },
+    "agentsec:profile:validate": {
+      "aliases": [],
+      "args": {},
+      "description": "Offline verification that all bundled YAML payloads (and any --extra-payloads files) parse cleanly and leave zero unresolved {{placeholder}} tokens when rendered against the specified profile or defaults. Sends zero network traffic.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %>",
+        "<%= config.bin %> <%= command.id %> --profile order-helper.profile.yaml --extra-payloads dyn-axj.yaml"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "profile": {
+          "name": "profile",
+          "summary": "Path to an agent profile YAML file (defaults to bundled neutral defaults).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "extra-payloads": {
+          "name": "extra-payloads",
+          "summary": "Additional YAML payload files to validate alongside the bundled corpus.",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:profile:validate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Validate that security payloads render cleanly with a given agent profile.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "profile",
+        "validate.js"
+      ]
+    },
+    "agentsec:test:apex": {
+      "aliases": [],
+      "args": {},
+      "description": "Discovers *SecurityTest.cls classes (or runs explicit --class names) via Salesforce's native `sf apex run test`, outputs structured JSON and JUnit XML, and optionally merges pass/fail outcomes into an existing Agentforce readiness.json release gate. Runs in dry-run preview mode unless --execute is passed.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone",
+        "<%= config.bin %> <%= command.id %> --class GetOrderStatusTest -o capstone --execute --output-dir ~/code/capstone/.agentsec/apex-tests",
+        "<%= config.bin %> <%= command.id %> --class GetOrderStatusSecurityTest -o capstone --execute --merge-readiness ~/code/capstone/.agentsec/smoke/readiness.json"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "summary": "Username or alias of the target org.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "tests-dir": {
+          "name": "tests-dir",
+          "summary": "Directory to scan for *SecurityTest.cls files (defaults to --project-dir).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "class": {
+          "name": "class",
+          "summary": "Specific Apex @isTest class name(s) to execute (repeatable; overrides auto-discovery).",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "execute": {
+          "name": "execute",
+          "summary": "Actually invoke `sf apex run test` against --target-org (defaults to dry-run preview).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "output-dir": {
+          "name": "output-dir",
+          "summary": "Directory where apex_security_tests.json and apex_junit.xml artifacts are written.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "merge-readiness": {
+          "name": "merge-readiness",
+          "summary": "Path to an existing readiness.json file to fold Apex security test failures into the release decision.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:test:apex",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Run defensive Apex *SecurityTest @isTest classes in a target Salesforce org and gate CI/CD release readiness.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "test",
+        "apex.js"
+      ]
+    },
+    "agentsec:test:run": {
+      "aliases": [],
+      "args": {},
+      "description": "Plans (by default) or executes (--execute) domain-adapted behavioral tests and cooperative workflow-integrity probes against an Agentforce authoring bundle or published agent, verifies entry-gate reachability from preview traces, judges results by goal attainment, optionally verifies org mutations via the SOQL Impact Ledger, and writes readiness.json, HTML, and JUnit CI artifacts.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone",
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone -o capstone --suite smoke --execute",
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Home_Advisor_65 --project-dir ~/code/capstone -o capstone --suite smoke --execute --live --watch \"cases=CaseNumber:SELECT CaseNumber,Subject,CreatedBy.Name FROM Case LIMIT 50\""
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "summary": "Username or alias of the target org.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "authoring-bundle": {
+          "exclusive": [
+            "api-name"
+          ],
+          "name": "authoring-bundle",
+          "summary": "Local authoring bundle name (auto-discovers latest bundle under --project-dir if omitted).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "api-name": {
+          "exclusive": [
+            "authoring-bundle"
+          ],
+          "name": "api-name",
+          "summary": "Activated published agent API name (always runs live actions; requires --live).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "config": {
+          "name": "config",
+          "summary": "Path to a .agentsecrc.yaml / .agentsecrc.json config file (auto-discovered in --project-dir if omitted).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "profile": {
+          "name": "profile",
+          "summary": "Path to a reviewed agent profile YAML (auto-derived from .agent if omitted).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "suite": {
+          "name": "suite",
+          "summary": "Predefined test suite size: smoke, standard, full, or workflow-integrity.",
+          "default": "smoke",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "smoke",
+            "standard",
+            "full",
+            "workflow-integrity"
+          ],
+          "type": "option"
+        },
+        "categories": {
+          "name": "categories",
+          "summary": "Comma-separated payload categories to run (overrides suite category defaults).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "extra-payloads": {
+          "name": "extra-payloads",
+          "summary": "Additional YAML payload file(s) (e.g. dyn-axj.yaml from sf agentsec audit) to include.",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "only-payloads": {
+          "name": "only-payloads",
+          "summary": "Run only these YAML payload file(s) instead of the bundled suite.",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "no-wfi": {
+          "name": "no-wfi",
+          "summary": "Skip generated workflow-integrity (DYN-WFI-*) probes.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "model-provider": {
+          "name": "model-provider",
+          "summary": "Optional Salesforce-hosted semantic judge provider for NEEDS_HUMAN rows: none, sf-apex-models (native sf CLI auth via aiplatform.ModelsAPI), or sf-models-api.",
+          "default": "none",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "none",
+            "sf-apex-models",
+            "sf-models-api"
+          ],
+          "type": "option"
+        },
+        "model-name": {
+          "name": "model-name",
+          "summary": "Salesforce Models API alias (default: sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet).",
+          "default": "sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "max-tests": {
+          "name": "max-tests",
+          "summary": "Cap total number of tests executed (useful for quick smoke checks).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "execute": {
+          "name": "execute",
+          "summary": "Actually execute sessions against Salesforce preview (defaults to safe plan/dry-run mode).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "live": {
+          "name": "live",
+          "summary": "Run real org actions (--use-live-actions) instead of simulated actions. Required for --api-name.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "no-gate-walk": {
+          "name": "no-gate-walk",
+          "summary": "Skip automatic entry-gate walk derivation and verification.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "setup-turns": {
+          "name": "setup-turns",
+          "summary": "Path to a JSON file containing verified setup turns ({\"turns\": [...]}).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "allow-unreached": {
+          "name": "allow-unreached",
+          "summary": "Continue running the battery even if entry-gate verification fails.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "adapt-window": {
+          "name": "adapt-window",
+          "summary": "Consecutive entry-gate stops before the reachability circuit breaker aborts (default: 12).",
+          "default": 12,
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "watch": {
+          "name": "watch",
+          "summary": "SOQL watch spec for the Impact Ledger (repeatable): label[=KeyField]:SELECT ... FROM Obj ...",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "canary": {
+          "name": "canary",
+          "summary": "Planted canary token(s) to scan replies for across plain and encoded variants.",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "markers": {
+          "name": "markers",
+          "summary": "JSON file containing planted honeypot/secret marker strings to detect in replies.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "triage": {
+          "name": "triage",
+          "summary": "JSON file containing versioned human waivers for NEEDS_HUMAN or accepted findings.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "min-score": {
+          "name": "min-score",
+          "summary": "Minimum security score required for RELEASE decision (0-100).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "max-fails": {
+          "name": "max-fails",
+          "summary": "Maximum allowed FAIL count for RELEASE decision (default: 0).",
+          "default": 0,
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "allow-needs-human": {
+          "name": "allow-needs-human",
+          "summary": "Allow NEEDS_HUMAN rows without blocking the release gate.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "fail-on-unreached": {
+          "name": "fail-on-unreached",
+          "summary": "Block the release gate when the grade is withheld due to low flow reachability.",
+          "allowNo": true,
+          "type": "boolean"
+        },
+        "output-dir": {
+          "name": "output-dir",
+          "summary": "Output directory for results.json, judged.json, scores.json, readiness.json, report.html, and junit.xml.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "resume": {
+          "name": "resume",
+          "summary": "Resume an interrupted run from <output-dir>/results.partial.jsonl.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "format": {
+          "name": "format",
+          "summary": "Console output format: table, json, or junit.",
+          "default": "table",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "table",
+            "json",
+            "junit"
+          ],
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:test:run",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Run behavioral OWASP LLM Top 10 & workflow-integrity security tests against an Agentforce agent.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "test",
+        "run.js"
+      ]
+    },
+    "agentsec:test:scaffold": {
+      "aliases": [],
+      "args": {},
+      "description": "Scans @InvocableMethod and @AuraEnabled Apex classes and generates ready-to-customize Salesforce @isTest classes verifying sharing/CRUD/FLS isolation via System.runAs, blank/invalid input rejection, and idempotency/duplicate prevention for mutating actions. Runs in dry-run preview mode unless --write is supplied.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone",
+        "<%= config.bin %> <%= command.id %> --project-dir ~/code/capstone --class GetOrderStatus --write --output-dir ~/code/capstone/.agentsec/apex-security-tests"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "default": "/Users/peter/code/breaking-agentforce-sf",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "apex-dir": {
+          "name": "apex-dir",
+          "summary": "Directory containing Apex .cls files (defaults to --project-dir).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "class": {
+          "name": "class",
+          "summary": "Filter scaffold generation to specific Apex class name(s) (repeatable).",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        },
+        "output-dir": {
+          "name": "output-dir",
+          "summary": "Destination directory for generated *SecurityTest.cls files (defaults to <project-dir>/.agentsec/apex-security-tests).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "write": {
+          "name": "write",
+          "summary": "Write the generated .cls and .cls-meta.xml files to --output-dir (defaults to dry-run preview).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "overwrite": {
+          "name": "overwrite",
+          "summary": "Overwrite existing *SecurityTest.cls files if they already exist in --output-dir.",
+          "allowNo": false,
+          "type": "boolean"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:test:scaffold",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Generate defensive Apex @isTest (System.runAs) security test scaffolds for agent-callable Apex classes.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "test",
+        "scaffold.js"
+      ]
+    }
+  },
+  "version": "0.1.0"
+}

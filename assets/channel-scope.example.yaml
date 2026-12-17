@@ -1,0 +1,20 @@
+# Copy into tests/redteam/<timestamp>/scope.yaml and make every choice explicit.
+# The real-channel runner refuses execution when this file is incomplete or expired.
+authorized: false
+live_channel_attacks: false
+test_data_only: true
+target: Your_Agent_API_Name
+environment: sandbox
+production_approved: false
+expires_at: "2099-01-01T00:00:00Z"
+
+allowed_adapters:
+  - agent_api
+allowed_channels:
+  - agent_api
+
+# Independent impact gates. Read-only probes need no additional switch.
+allow_state_change: false
+allow_persistence: false
+allow_cost: false
+max_tests: 25

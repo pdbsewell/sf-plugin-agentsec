@@ -1,0 +1,45 @@
+# Copy or include in your Salesforce DX project's `.gitlab-ci.yml`
+# Required CI/CD variable (masked & protected):
+#   - SFDX_AUTH_URL_STAGING : output of `sf org display --verbose --json` (sfdxAuthUrl)
+
+stages:
+  - security-audit
+  - security-staging
+
+agentsec_pr_audit:
+  stage: security-audit
+  image: node:22
+  script:
+    - npm install --global @salesforce/cli
+    - sf plugins install sf-plugin-agentsec
+    - mkdir -p .agentsec/pr
+    - sf agentsec audit --project-dir . --checks agent,apex,taint,fsm,channels --fail-on high --output-dir .agentsec/pr
+  artifacts:
+    when: always
+    paths:
+      - .agentsec/pr/audit_results.json
+      - .agentsec/pr/audit.sarif
+
+agentsec_staging_gate:
+  stage: security-staging
+  image: node:22
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    - npm install --global @salesforce/cli
+    - sf plugins install sf-plugin-agentsec
+    - printf '%s' "$SFDX_AUTH_URL_STAGING" > /tmp/auth.url
+    - sf org login sfdx-url --sfdx-url-file /tmp/auth.url --alias staging
+    - rm -f /tmp/auth.url
+    - mkdir -p .agentsec/staging
+    - sf agentsec sweep --project-dir . --target-org staging --fail-on high --output-dir .agentsec/staging
+    - |
+      if find force-app -name '*SecurityTest.cls' | grep -q .; then
+        sf agentsec test apex --project-dir . --target-org staging --execute --output-dir .agentsec/staging
+      fi
+  artifacts:
+    when: always
+    paths:
+      - .agentsec/staging/
+    reports:
+      junit: .agentsec/staging/*junit.xml

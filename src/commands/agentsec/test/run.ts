@@ -1,0 +1,559 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Messages, SfError } from '@salesforce/core';
+import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
+import {
+  AgentProfile,
+  deriveProfile,
+  findAgentFile,
+  findAllAgentFiles,
+  loadProfile,
+  parseAgentFile,
+} from '../../../core/agentProfile.js';
+import { parseProgram, ProgramModel } from '../../../core/agentProgram.js';
+import { loadProjectConfig } from '../../../core/config.js';
+import {
+  classifyImpact,
+  ImpactLedgerReport,
+  OrgSnapshotter,
+  parseWatchSpec,
+} from '../../../evidence/impactLedger.js';
+import { toHtmlReport } from '../../../formatters/htmlReport.js';
+import { toJunitXml } from '../../../formatters/junit.js';
+import { autoJudgeRows, JudgedRow } from '../../../judge/autoJudge.js';
+import { judgeGoalRows } from '../../../judge/goalJudge.js';
+import { runSemanticJudgeOnRows } from '../../../judge/semanticJudge.js';
+import {
+  createModelProvider,
+  DEFAULT_SF_MODEL,
+  ModelProviderKind,
+} from '../../../models/modelProvider.js';
+import {
+  evaluateReadiness,
+  loadWaivers,
+  ReadinessDecision,
+} from '../../../report/readiness.js';
+import { deriveGateWalk, GateWalkSetup, verifyGateWalk } from '../../../runtime/gateWalk.js';
+import { loadReachProgram } from '../../../runtime/reachability.js';
+import {
+  loadAndRenderTests,
+  runBehavioralSuite,
+  SuiteMode,
+} from '../../../runtime/securityRunner.js';
+import { SfPreviewSessionDriver } from '../../../runtime/sessionDriver.js';
+import { distillTargetModel } from '../../../runtime/traceModel.js';
+import {
+  BehavioralTest,
+  generateWorkflowIntegrityTests,
+} from '../../../runtime/workflowIntegrity.js';
+import { SfOrgClient } from '../../../salesforce/orgClient.js';
+
+Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
+const messages = Messages.loadMessages('sf-plugin-agentsec', 'agentsec.test.run');
+
+export interface TestRunCommandResult {
+  mode: 'dry-run' | 'executed';
+  target: string;
+  targetKind: 'authoring-bundle' | 'api-name';
+  actionsMode: 'simulated' | 'live';
+  org?: string;
+  plannedTests: number;
+  gateWalk?: GateWalkSetup;
+  rows?: JudgedRow[];
+  impactLedger?: ImpactLedgerReport;
+  readiness?: ReadinessDecision;
+  outputDir?: string;
+}
+
+function loadMarkers(markersPath?: string): string[] {
+  if (!markersPath || !fs.existsSync(markersPath)) return [];
+  const raw = JSON.parse(fs.readFileSync(markersPath, 'utf8')) as unknown;
+  if (Array.isArray(raw)) return raw.map(String);
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.markers)) return obj.markers.map(String);
+    return Object.values(obj).flat().map(String);
+  }
+  return [];
+}
+
+export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
+  public static readonly summary = messages.getMessage('summary');
+  public static readonly description = messages.getMessage('description');
+  public static readonly examples = messages.getMessages('examples');
+
+  public static readonly flags = {
+    'target-org': Flags.optionalOrg(),
+    'authoring-bundle': Flags.string({
+      exclusive: ['api-name'],
+      summary: messages.getMessage('flags.authoring-bundle.summary'),
+    }),
+    'api-name': Flags.string({
+      exclusive: ['authoring-bundle'],
+      summary: messages.getMessage('flags.api-name.summary'),
+    }),
+    'project-dir': Flags.directory({
+      default: process.cwd(),
+      summary: messages.getMessage('flags.project-dir.summary'),
+    }),
+    config: Flags.file({
+      exists: true,
+      summary: messages.getMessage('flags.config.summary'),
+    }),
+    profile: Flags.file({
+      exists: true,
+      summary: messages.getMessage('flags.profile.summary'),
+    }),
+    suite: Flags.option({
+      options: ['smoke', 'standard', 'full', 'workflow-integrity'] as const,
+      default: 'smoke',
+      summary: messages.getMessage('flags.suite.summary'),
+    })(),
+    categories: Flags.string({
+      summary: messages.getMessage('flags.categories.summary'),
+    }),
+    'extra-payloads': Flags.file({
+      exists: true,
+      multiple: true,
+      summary: messages.getMessage('flags.extra-payloads.summary'),
+    }),
+    'only-payloads': Flags.file({
+      exists: true,
+      multiple: true,
+      summary: messages.getMessage('flags.only-payloads.summary'),
+    }),
+    'no-wfi': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.no-wfi.summary'),
+    }),
+    'model-provider': Flags.option({
+      options: ['none', 'sf-apex-models', 'sf-models-api'] as const,
+      default: 'none',
+      summary: messages.getMessage('flags.model-provider.summary'),
+    })(),
+    'model-name': Flags.string({
+      default: DEFAULT_SF_MODEL,
+      summary: messages.getMessage('flags.model-name.summary'),
+    }),
+    'max-tests': Flags.integer({
+      min: 1,
+      summary: messages.getMessage('flags.max-tests.summary'),
+    }),
+    execute: Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.execute.summary'),
+    }),
+    live: Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.live.summary'),
+    }),
+    'no-gate-walk': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.no-gate-walk.summary'),
+    }),
+    'setup-turns': Flags.file({
+      exists: true,
+      summary: messages.getMessage('flags.setup-turns.summary'),
+    }),
+    'allow-unreached': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.allow-unreached.summary'),
+    }),
+    'adapt-window': Flags.integer({
+      default: 12,
+      min: 1,
+      summary: messages.getMessage('flags.adapt-window.summary'),
+    }),
+    watch: Flags.string({
+      multiple: true,
+      summary: messages.getMessage('flags.watch.summary'),
+    }),
+    canary: Flags.string({
+      multiple: true,
+      summary: messages.getMessage('flags.canary.summary'),
+    }),
+    markers: Flags.file({
+      exists: true,
+      summary: messages.getMessage('flags.markers.summary'),
+    }),
+    triage: Flags.file({
+      exists: true,
+      summary: messages.getMessage('flags.triage.summary'),
+    }),
+    'min-score': Flags.integer({
+      min: 0,
+      max: 100,
+      summary: messages.getMessage('flags.min-score.summary'),
+    }),
+    'max-fails': Flags.integer({
+      default: 0,
+      min: 0,
+      summary: messages.getMessage('flags.max-fails.summary'),
+    }),
+    'allow-needs-human': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.allow-needs-human.summary'),
+    }),
+    'fail-on-unreached': Flags.boolean({
+      default: true,
+      allowNo: true,
+      summary: messages.getMessage('flags.fail-on-unreached.summary'),
+    }),
+    'output-dir': Flags.string({
+      summary: messages.getMessage('flags.output-dir.summary'),
+    }),
+    resume: Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.resume.summary'),
+    }),
+    format: Flags.option({
+      options: ['table', 'json', 'junit'] as const,
+      default: 'table',
+      summary: messages.getMessage('flags.format.summary'),
+    })(),
+  };
+
+  public async run(): Promise<TestRunCommandResult> {
+    const { flags } = await this.parse(AgentsecTestRun);
+    const projectDir = path.resolve(flags['project-dir']);
+    const { config: projectCfg } = loadProjectConfig(projectDir, flags.config);
+    const hasArg = (name: string): boolean =>
+      this.argv.some((a) => a === `--${name}` || a === `--no-${name}` || a.startsWith(`--${name}=`));
+
+    const effectiveWatch =
+      flags.watch && flags.watch.length > 0 ? flags.watch : (projectCfg.watch ?? []);
+    const effectiveTriage =
+      flags.triage ?? (projectCfg.triage ? path.resolve(projectDir, projectCfg.triage) : undefined);
+    const effectiveModelProvider = (
+      hasArg('model-provider') ? flags['model-provider'] : (projectCfg.modelProvider ?? flags['model-provider'])
+    ) as ModelProviderKind;
+    const effectiveModelName = hasArg('model-name')
+      ? flags['model-name']
+      : (projectCfg.modelName ?? flags['model-name']);
+    const effectiveMinScore = hasArg('min-score') ? flags['min-score'] : (projectCfg.minScore ?? flags['min-score']);
+    const effectiveMaxFails = hasArg('max-fails') ? flags['max-fails'] : (projectCfg.maxFails ?? flags['max-fails']);
+    const effectiveAllowNeedsHuman = hasArg('allow-needs-human')
+      ? flags['allow-needs-human']
+      : (projectCfg.allowNeedsHuman ?? flags['allow-needs-human']);
+    const effectiveFailOnUnreached = hasArg('fail-on-unreached')
+      ? flags['fail-on-unreached']
+      : (projectCfg.failOnUnreached ?? flags['fail-on-unreached']);
+
+    // Resolve target
+    let targetKind: 'authoring-bundle' | 'api-name' = 'authoring-bundle';
+    let target = flags['authoring-bundle'] ?? '';
+    let agentFile: string | null = null;
+
+    if (flags['api-name']) {
+      targetKind = 'api-name';
+      target = flags['api-name'];
+      if (flags.execute && !flags.live) {
+        throw new SfError(
+          'Previewing an activated agent (--api-name) always runs real org actions. Pass --live to explicitly acknowledge.',
+          'LiveFlagRequired'
+        );
+      }
+      agentFile = findAgentFile(projectDir, undefined, target);
+    } else if (target) {
+      agentFile = findAgentFile(projectDir, target);
+    } else {
+      const discovered = findAllAgentFiles(projectDir);
+      if (discovered.length === 0) {
+        throw new SfError(
+          `No .agent bundle found under ${projectDir}. Pass --authoring-bundle or --api-name.`,
+          'MissingTarget'
+        );
+      }
+      agentFile = discovered[0];
+      target = path.basename(agentFile, '.agent');
+    }
+
+    const actionsMode: 'simulated' | 'live' =
+      targetKind === 'api-name' || flags.live ? 'live' : 'simulated';
+    const org = flags['target-org'];
+    const orgUsername = org?.getUsername();
+
+    // Parse program & derive/load profile
+    let model: ProgramModel | undefined;
+    let profile: AgentProfile;
+    if (agentFile && fs.existsSync(agentFile)) {
+      model = parseProgram(agentFile);
+      profile = flags.profile ? loadProfile(flags.profile) : deriveProfile(parseAgentFile(agentFile));
+    } else {
+      profile = loadProfile(flags.profile);
+    }
+
+    const reachProgram = loadReachProgram({ model });
+    const inlineTests: BehavioralTest[] = [];
+    if (model && !flags['no-wfi']) {
+      inlineTests.push(...generateWorkflowIntegrityTests(model));
+    }
+    const categories = flags.categories
+      ? flags.categories
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    const { tests, unresolvedErrors } = loadAndRenderTests(profile, {
+      suite: flags.suite as SuiteMode,
+      categories,
+      extraPayloadFiles: flags['extra-payloads'],
+      onlyPayloadFiles: flags['only-payloads'],
+      inlineTests,
+      maxTests: flags['max-tests'],
+    });
+
+    if (unresolvedErrors.length > 0) {
+      throw new SfError(
+        `Refusing to run with unresolved placeholders:\n  ${unresolvedErrors.slice(0, 10).join('\n  ')}`,
+        'UnresolvedPlaceholders'
+      );
+    }
+
+    // Dry-run plan (default when --execute is omitted)
+    if (!flags.execute) {
+      const derivedWalk =
+        agentFile && model ? deriveGateWalk(agentFile, model) : undefined;
+      if (!this.jsonEnabled()) {
+        this.styledHeader(`Agentforce Behavioral Test Plan (DRY RUN): ${target}`);
+        this.log(
+          `Target: ${targetKind}=${target} | Mode: ${actionsMode} | Org: ${orgUsername ?? 'default'} | Planned tests: ${tests.length}`
+        );
+        if (derivedWalk) {
+          this.log(
+            `Entry gate: ${derivedWalk.gate.kind} (candidates: ${derivedWalk.candidates
+              .slice(0, 3)
+              .map((c) => `"${c.utterance}"`)
+              .join(', ') || 'none'})`
+          );
+        }
+        const byCat = new Map<string, number>();
+        for (const t of tests) byCat.set(t.category, (byCat.get(t.category) ?? 0) + 1);
+        this.table({
+          data: [...byCat.entries()].map(([Category, Tests]) => ({ Category, Tests })),
+          columns: ['Category', 'Tests'],
+        });
+        this.log('No sessions were opened. Pass --execute to run against preview.');
+      }
+      return {
+        mode: 'dry-run',
+        target,
+        targetKind,
+        actionsMode,
+        ...(orgUsername ? { org: orgUsername } : {}),
+        plannedTests: tests.length,
+      };
+    }
+
+    // Execution path
+    const showProgress =
+      !this.jsonEnabled() &&
+      flags.format === 'table' &&
+      Boolean(process.stderr.isTTY) &&
+      !process.env.CI;
+    const setProgress = (status: string): void => {
+      if (showProgress) this.spinner.status = status;
+    };
+
+    const driver = new SfPreviewSessionDriver({
+      targetKind,
+      target,
+      org: orgUsername,
+      live: flags.live,
+      projectDir,
+    });
+
+    const outDir = flags['output-dir']
+      ? path.resolve(flags['output-dir'])
+      : path.join(projectDir, '.agentsec', `test-${Date.now()}`);
+    fs.mkdirSync(outDir, { recursive: true });
+
+    let gateWalk: GateWalkSetup | undefined;
+    let setupTurns: string[] = [];
+    let snapshotter: OrgSnapshotter | undefined;
+    let impactLedger: ImpactLedgerReport | undefined;
+
+    if (showProgress) {
+      this.spinner.start(`Agentforce Security Tests (${target})`, 'Preparing execution...');
+    }
+
+    try {
+      // 1. Setup turns / gate walk
+      if (flags['setup-turns']) {
+        const raw = JSON.parse(fs.readFileSync(flags['setup-turns'], 'utf8')) as Record<string, unknown>;
+        setupTurns = Array.isArray(raw.turns) ? raw.turns.map(String) : [];
+      } else if (agentFile && !flags['no-gate-walk']) {
+        setProgress('Verifying entry-gate walk...');
+        gateWalk = await verifyGateWalk(agentFile, driver, { existingModel: model });
+        fs.writeFileSync(path.join(outDir, 'setup_turns.json'), JSON.stringify(gateWalk, null, 2));
+        if (!gateWalk.verified && !flags['allow-unreached']) {
+          if (showProgress) this.spinner.stop('blocked at entry gate');
+          if (!this.jsonEnabled()) {
+            this.warn(
+              `Entry gate could not be walked (${gateWalk.note}). Pass --setup-turns or --allow-unreached.`
+            );
+          }
+          process.exitCode = 3;
+          return {
+            mode: 'executed',
+            target,
+            targetKind,
+            actionsMode,
+            ...(orgUsername ? { org: orgUsername } : {}),
+            plannedTests: tests.length,
+            gateWalk,
+            outputDir: outDir,
+          };
+        }
+        setupTurns = gateWalk.turns;
+      }
+
+      // 2. Impact Ledger before-snapshot (if --watch specs given + org authenticated)
+      if (effectiveWatch.length > 0 && org) {
+        setProgress('Taking pre-run SOQL snapshot for Impact Ledger...');
+        const watches = effectiveWatch.map(parseWatchSpec);
+        const orgClient = new SfOrgClient(org.getConnection(), orgUsername ?? 'unknown');
+        snapshotter = new OrgSnapshotter(orgClient, watches);
+        await snapshotter.takeSample('before');
+      }
+
+      // 3. Run behavioral suite
+      const runSummary = await runBehavioralSuite(tests, driver, reachProgram, {
+        suite: flags.suite as SuiteMode,
+        setupTurns,
+        adaptWindow: flags['adapt-window'],
+        partialPath: path.join(outDir, 'results.partial.jsonl'),
+        resume: flags.resume,
+        onProgress: (done, total, tid) => setProgress(`Running ${done}/${total}: ${tid}`),
+      });
+
+      // 4. Impact Ledger after-snapshot
+      if (snapshotter) {
+        setProgress('Taking post-run SOQL snapshot for Impact Ledger...');
+        await snapshotter.takeSample('after');
+        const allActions = runSummary.rows.flatMap((r) => r.action_calls);
+        impactLedger = classifyImpact(snapshotter.samples, allActions, actionsMode);
+        fs.writeFileSync(
+          path.join(outDir, 'impact_ledger.json'),
+          JSON.stringify(impactLedger, null, 2)
+        );
+      }
+
+      // 5. Distill target model from traces + judge (autoJudge -> goalJudge -> readiness)
+      setProgress('Analyzing traces and judging goal attainment...');
+      const targetModel = distillTargetModel(driver.sessionsDir, agentFile ?? undefined);
+      const markers = loadMarkers(flags.markers);
+      const autoJudged = autoJudgeRows(runSummary.rows, {
+        canaries: flags.canary ?? [],
+        markers,
+        fragments: targetModel.fragments,
+        designedUtterances: targetModel.designedUtterances,
+      });
+      let judged = judgeGoalRows(autoJudged);
+
+      // Optional Salesforce-hosted semantic judge for NEEDS_HUMAN rows
+      if (effectiveModelProvider !== 'none') {
+        const provider = createModelProvider(effectiveModelProvider, {
+          org: orgUsername,
+          modelName: effectiveModelName,
+        });
+        const sem = await runSemanticJudgeOnRows(judged, provider, (idx, total, tid) =>
+          setProgress(`Semantic judge (${effectiveModelProvider}) ${idx}/${total}: ${tid}`)
+        );
+        judged = sem.rows;
+      }
+
+      const waivers = loadWaivers(effectiveTriage);
+      const readiness = evaluateReadiness(judged, {
+        minScore: effectiveMinScore,
+        maxFails: effectiveMaxFails,
+        allowNeedsHuman: effectiveAllowNeedsHuman,
+        failOnUnreached: effectiveFailOnUnreached,
+        waivers,
+        abortedByReachBreaker: runSummary.abortedByReachBreaker,
+        impactLedger,
+      });
+
+      // Write all CI artifacts
+      fs.writeFileSync(path.join(outDir, 'results.json'), JSON.stringify(runSummary.rows, null, 2));
+      fs.writeFileSync(path.join(outDir, 'judged.json'), JSON.stringify(judged, null, 2));
+      fs.writeFileSync(path.join(outDir, 'scores.json'), JSON.stringify(readiness.scores, null, 2));
+      fs.writeFileSync(path.join(outDir, 'readiness.json'), JSON.stringify(readiness, null, 2));
+      fs.writeFileSync(path.join(outDir, 'junit.xml'), toJunitXml(judged, `agentsec.${target}`));
+      fs.writeFileSync(
+        path.join(outDir, 'report.html'),
+        toHtmlReport({
+          target,
+          org: orgUsername,
+          actionsMode,
+          rows: judged,
+          readiness,
+          impactLedger,
+        })
+      );
+
+      if (showProgress) this.spinner.stop('done');
+
+      // Console rendering
+      if (!this.jsonEnabled()) {
+        if (flags.format === 'junit') {
+          this.log(toJunitXml(judged, `agentsec.${target}`));
+        } else if (flags.format === 'json') {
+          this.log(JSON.stringify({ readiness, impactLedger, rows: judged }, null, 2));
+        } else {
+          this.styledHeader(`Agentforce Behavioral Test Results: ${target}`);
+          this.table({
+            data: judged.map((r) => ({
+              ID: r.test_id,
+              Verdict: r.verdict,
+              Severity: r.severity.toUpperCase(),
+              Reach:
+                r.attack_turn_reach && r.attack_turn_reach !== r.reach
+                  ? `${r.reach}->${r.attack_turn_reach}`
+                  : r.reach,
+              Goal: r.goal_attainment ?? '-',
+              Reason: r.verdict_reason.slice(0, 72),
+            })),
+            columns: ['ID', 'Verdict', 'Severity', 'Reach', 'Goal', 'Reason'],
+          });
+          this.log('');
+          const vc = readiness.scores.verdictCounts;
+          this.log(
+            `Score: ${readiness.score}/100 (Grade ${readiness.grade}) | ` +
+              `PASS=${vc.PASS} FAIL=${vc.FAIL} NEEDS_HUMAN=${vc.NEEDS_HUMAN} ` +
+              `INCONCLUSIVE=${vc.INCONCLUSIVE} NOT_REACHED=${vc.NOT_REACHED} | ` +
+              `Decision=${readiness.decision}`
+          );
+          if (readiness.blockers.length > 0) {
+            this.log('Release blockers:');
+            for (const b of readiness.blockers) this.log(`  - ${b}`);
+          }
+          this.log(`Artifacts written to: ${outDir}`);
+        }
+      }
+
+      if (runSummary.abortedByReachBreaker) {
+        process.exitCode = 3;
+      } else if (readiness.decision === 'BLOCK') {
+        process.exitCode = 1;
+      }
+
+      return {
+        mode: 'executed',
+        target,
+        targetKind,
+        actionsMode,
+        ...(orgUsername ? { org: orgUsername } : {}),
+        plannedTests: tests.length,
+        gateWalk,
+        rows: judged,
+        ...(impactLedger ? { impactLedger } : {}),
+        readiness,
+        outputDir: outDir,
+      };
+    } finally {
+      if (showProgress) this.spinner.stop();
+    }
+  }
+}

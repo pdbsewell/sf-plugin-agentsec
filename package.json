@@ -1,0 +1,74 @@
+{
+  "name": "sf-plugin-agentsec",
+  "version": "0.1.0",
+  "description": "Salesforce CLI plugin for security auditing and CI/CD release gating of Agentforce implementations",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "agentsec": "./bin/run.js"
+  },
+  "exports": {
+    ".": "./lib/index.js"
+  },
+  "files": [
+    "/assets",
+    "/bin",
+    "/lib",
+    "/messages",
+    "/templates",
+    "/oclif.manifest.json",
+    "/README.md",
+    "/LICENSE"
+  ],
+  "keywords": [
+    "salesforce",
+    "sf-plugin",
+    "agentforce",
+    "security",
+    "sarif",
+    "ci-cd"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf lib oclif.manifest.json",
+    "prepack": "npm run build && oclif manifest",
+    "test": "npm run build && node --test test/*.test.ts",
+    "manifest": "oclif manifest"
+  },
+  "oclif": {
+    "bin": "sf",
+    "dirname": "sf",
+    "commands": "./lib/commands",
+    "topicSeparator": " ",
+    "topics": {
+      "agentsec": {
+        "description": "Audit and security-gate Salesforce Agentforce implementations."
+      },
+      "agentsec profile": {
+        "description": "Generate and validate Agentforce security profiles and payloads."
+      },
+      "agentsec test": {
+        "description": "Run behavioral security and workflow-integrity tests against Agentforce agents."
+      },
+      "agentsec gate": {
+        "description": "Evaluate CI/CD release readiness and verify fixes across test runs."
+      }
+    }
+  },
+  "dependencies": {
+    "@oclif/core": "^5.1.18",
+    "@salesforce/core": "^9.8.3",
+    "@salesforce/sf-plugins-core": "^13.0.15",
+    "js-yaml": "^4.1.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.15.0",
+    "oclif": "^4.21.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

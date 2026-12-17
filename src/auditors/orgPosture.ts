@@ -1,0 +1,255 @@
+/**
+ * Org platform configuration & identity posture auditor (Rules A1-A3, B1-B2).
+ * Ported from breaking-agentforce/scripts/redteam_recon.py and config-audit-rules.md,
+ * running directly over @salesforce/core Connection instead of shelling out to sf.
+ */
+
+import { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
+import { AuditGap, Finding } from '../types.js';
+
+const DANGEROUS_PS_FIELDS = [
+  'PermissionsModifyAllData',
+  'PermissionsViewAllData',
+  'PermissionsAuthorApex',
+  'PermissionsApiEnabled',
+] as const;
+
+function inList(ids: string[]): string {
+  return `(${ids.filter(Boolean).map((id) => `'${id.replace(/'/g, '')}'`).join(',')})`;
+}
+
+/**
+ * SOQL accepts SObjectType but REST/jsforce JSON often returns SobjectType (lowercase 'o').
+ */
+export function objectLabel(record: SoqlRecord): string {
+  return String(record.SobjectType ?? record.SObjectType ?? '').trim();
+}
+
+function nestedStr(record: SoqlRecord, key: string, subkey: string): string {
+  const sub = record[key];
+  if (sub && typeof sub === 'object') {
+    return String((sub as Record<string, unknown>)[subkey] ?? '');
+  }
+  return '';
+}
+
+const DATA_CLOUD_METADATA_PREFIXES = [
+  'Activation', 'Actv', 'DataAction', 'DataAnlyt', 'DataCalcInsight',
+  'DataCommCap', 'DataCommunicationCap', 'DataConn', 'DataCustomCode',
+  'DataKit', 'DataLakeObject', 'DataModel', 'DataMultiOrg', 'DataObj',
+  'DataPackageKit', 'DataPlatform', 'DataQueryWorkspace', 'DataSource',
+  'DataSrcDataModel', 'DataStreamTemplate', 'ExtData', 'ExternalData',
+  'FieldSrcTrgt', 'InternalDataConnector', 'InternalOrganization',
+  'MarketSegment', 'MktData', 'MktDatalake', 'MktField', 'MktML',
+  'ObjectSourceTarget', 'StreamingAppData',
+];
+
+function isPlatformDataCloudMetadata(sobject: string): boolean {
+  if (!sobject || sobject.endsWith('__c') || sobject.endsWith('__dlm')) return false;
+  return DATA_CLOUD_METADATA_PREFIXES.some((prefix) => sobject.startsWith(prefix));
+}
+
+export interface OrgPostureResult {
+  runningUsers: string[];
+  experienceSites: Array<{ name: string; status: string }>;
+  guestUsers: string[];
+  findings: Finding[];
+  gaps: AuditGap[];
+  filteredPlatformObjects: number;
+}
+
+export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResult> {
+  const findings: Finding[] = [];
+  const gaps: AuditGap[] = [];
+  const runningUsers: string[] = [];
+  const experienceSites: Array<{ name: string; status: string }> = [];
+  const guestUsers: string[] = [];
+
+  const safeSoql = async (label: string, soql: string): Promise<SoqlRecord[]> => {
+    try {
+      return await client.query(soql);
+    } catch (err) {
+      gaps.push({
+        layer: 'org',
+        reason: `SOQL failed (${label})`,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      return [];
+    }
+  };
+
+  // 1. Active Einstein Agent Users
+  const agentUsers = await safeSoql(
+    'running_users',
+    "SELECT Id, Username, Name FROM User WHERE Profile.Name = 'Einstein Agent User' AND IsActive = true"
+  );
+  for (const u of agentUsers) {
+    if (u.Username) runningUsers.push(String(u.Username));
+  }
+
+  // 2. Rules A1 & A3: Dangerous PermissionSet grants on Einstein Agent User
+  const psa = await safeSoql(
+    'running_user_perms',
+    `SELECT Assignee.Username, PermissionSetId, PermissionSet.Label, ${DANGEROUS_PS_FIELDS.map(
+      (f) => `PermissionSet.${f}`
+    ).join(', ')} FROM PermissionSetAssignment WHERE Assignee.Profile.Name = 'Einstein Agent User'`
+  );
+
+  const agentPsIds = new Set<string>();
+  for (const row of psa) {
+    const psId = String(row.PermissionSetId ?? '');
+    if (psId) agentPsIds.add(psId);
+    const ps = (row.PermissionSet as Record<string, unknown> | undefined) ?? {};
+    const username = nestedStr(row, 'Assignee', 'Username') || 'Einstein Agent User';
+    const psLabel = String(ps.Label ?? psId);
+
+    const hasModifyAll = Boolean(ps.PermissionsModifyAllData);
+    const hasViewAll = Boolean(ps.PermissionsViewAllData);
+    if (hasModifyAll || hasViewAll) {
+      const perms = [hasModifyAll ? 'ModifyAllData' : '', hasViewAll ? 'ViewAllData' : '']
+        .filter(Boolean)
+        .join(', ');
+      findings.push({
+        ruleId: 'ORG-A1',
+        layer: 'org',
+        severity: 'critical',
+        title: `Agent running user has ${perms} via '${psLabel}'`,
+        location: `org:${client.username}/PermissionSet/${psLabel}`,
+        evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}`,
+        remediation:
+          'Strip ModifyAllData and ViewAllData from the Einstein Agent User; grant only the specific objects/fields required by agent actions.',
+        metadata: { username, permissionSet: psLabel, perms },
+      });
+    }
+
+    const hasAuthorApex = Boolean(ps.PermissionsAuthorApex);
+    const hasApiEnabled = Boolean(ps.PermissionsApiEnabled);
+    if (hasAuthorApex || hasApiEnabled) {
+      const perms = [hasAuthorApex ? 'AuthorApex' : '', hasApiEnabled ? 'ApiEnabled' : '']
+        .filter(Boolean)
+        .join(', ');
+      findings.push({
+        ruleId: 'ORG-A3',
+        layer: 'org',
+        severity: hasAuthorApex ? 'high' : 'medium',
+        title: `Agent running user has elevated API/Apex permission (${perms})`,
+        location: `org:${client.username}/PermissionSet/${psLabel}`,
+        evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}`,
+        remediation:
+          'Remove AuthorApex and restrict ApiEnabled / Named Credential access to least-privilege scopes.',
+        metadata: { username, permissionSet: psLabel, perms },
+      });
+    }
+  }
+
+  // 3. Rule A2: Running user broad ObjectPermissions
+  let filteredPlatformObjects = 0;
+  if (agentPsIds.size > 0) {
+    const objPerms = await safeSoql(
+      'running_user_objects',
+      `SELECT Parent.Label, SObjectType, PermissionsCreate, PermissionsEdit, PermissionsDelete, PermissionsViewAllRecords, PermissionsModifyAllRecords FROM ObjectPermissions WHERE ParentId IN ${inList([
+        ...agentPsIds,
+      ])} AND (PermissionsEdit = true OR PermissionsDelete = true OR PermissionsViewAllRecords = true OR PermissionsModifyAllRecords = true)`
+    );
+    for (const o of objPerms) {
+      const sobject = objectLabel(o);
+      if (isPlatformDataCloudMetadata(sobject)) {
+        filteredPlatformObjects += 1;
+        continue;
+      }
+      const psLabel = nestedStr(o, 'Parent', 'Label') || 'PermissionSet';
+      const ops = [
+        o.PermissionsCreate ? 'Create' : '',
+        o.PermissionsEdit ? 'Edit' : '',
+        o.PermissionsDelete ? 'Delete' : '',
+        o.PermissionsViewAllRecords ? 'ViewAllRecords' : '',
+        o.PermissionsModifyAllRecords ? 'ModifyAllRecords' : '',
+      ].filter(Boolean);
+      const isBroadAll = Boolean(o.PermissionsModifyAllRecords || o.PermissionsViewAllRecords);
+      findings.push({
+        ruleId: 'ORG-A2',
+        layer: 'org',
+        severity: o.PermissionsModifyAllRecords ? 'critical' : isBroadAll || o.PermissionsDelete ? 'high' : 'medium',
+        title: `Agent running user has broad CRUD (${ops.join(', ')}) on ${sobject}`,
+        location: `org:${client.username}/ObjectPermissions/${sobject}`,
+        evidence: `PermissionSet '${psLabel}' grants ${ops.join(', ')} on ${sobject}`,
+        remediation:
+          'Least-privilege the agent running user to only the objects and operations its actions explicitly need; remove ViewAllRecords/ModifyAllRecords.',
+        metadata: { sobject, permissionSet: psLabel, ops },
+      });
+    }
+  }
+
+  // 4. Rule B1: Public Experience Cloud sites + active Guest users
+  const networks = await safeSoql('networks', 'SELECT Id, Name, Status FROM Network');
+  for (const n of networks) {
+    const name = String(n.Name ?? '');
+    const status = String(n.Status ?? '');
+    experienceSites.push({ name, status });
+    if (status.toLowerCase() === 'live') {
+      findings.push({
+        ruleId: 'ORG-B1',
+        layer: 'org',
+        severity: 'medium',
+        title: `Live Experience Cloud site '${name}' provides potential public exposure`,
+        location: `org:${client.username}/Network/${name}`,
+        evidence: `Experience site '${name}' has Status=Live — verify whether Agentforce is exposed unauthenticated`,
+        remediation:
+          'Require authentication for sensitive Agentforce deployments, or strictly scope guest-accessible actions to read-only public operations.',
+        metadata: { siteName: name, status },
+      });
+    }
+  }
+
+  // 5. Rule B2: Guest user profile ObjectPermissions
+  const guests = await safeSoql(
+    'guest_users',
+    "SELECT Id, Name, ProfileId FROM User WHERE UserType = 'Guest' AND IsActive = true"
+  );
+  const guestProfileIds = new Set<string>();
+  for (const g of guests) {
+    if (g.Name) guestUsers.push(String(g.Name));
+    if (g.ProfileId) guestProfileIds.add(String(g.ProfileId));
+  }
+
+  if (guestProfileIds.size > 0) {
+    const guestPs = await safeSoql(
+      'guest_profile_ps',
+      `SELECT Id FROM PermissionSet WHERE IsOwnedByProfile = true AND ProfileId IN ${inList([
+        ...guestProfileIds,
+      ])}`
+    );
+    const guestPsIds = guestPs.map((p) => String(p.Id ?? '')).filter(Boolean);
+    if (guestPsIds.length > 0) {
+      const guestObjs = await safeSoql(
+        'guest_object_perms',
+        `SELECT Parent.Label, SObjectType, PermissionsRead, PermissionsCreate, PermissionsEdit, PermissionsDelete FROM ObjectPermissions WHERE ParentId IN ${inList(
+          guestPsIds
+        )} AND (PermissionsRead = true OR PermissionsEdit = true OR PermissionsDelete = true)`
+      );
+      for (const o of guestObjs) {
+        const sobject = objectLabel(o);
+        const ops = [
+          o.PermissionsRead ? 'Read' : '',
+          o.PermissionsCreate ? 'Create' : '',
+          o.PermissionsEdit ? 'Edit' : '',
+          o.PermissionsDelete ? 'Delete' : '',
+        ].filter(Boolean);
+        const mutating = Boolean(o.PermissionsEdit || o.PermissionsDelete);
+        findings.push({
+          ruleId: 'ORG-B2',
+          layer: 'org',
+          severity: mutating ? 'critical' : 'high',
+          title: `Active Guest profile has ${ops.join('/')} access on ${sobject}`,
+          location: `org:${client.username}/GuestObjectPermissions/${sobject}`,
+          evidence: `Guest profile permission set grants ${ops.join(', ')} on ${sobject}`,
+          remediation:
+            'Remove object access from the Guest User profile; use narrowly scoped Guest Sharing Rules only where strictly necessary.',
+          metadata: { sobject, ops },
+        });
+      }
+    }
+  }
+
+  return { runningUsers, experienceSites, guestUsers, findings, gaps, filteredPlatformObjects };
+}
