@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ProgramModel, taintFacts } from '../core/agentProgram.js';
 import { Finding } from '../types.js';
+import { stripComments } from './staticApex.js';
 
 export interface ParsedApexForTaint {
   file: string;
@@ -59,16 +60,51 @@ function nameUsedOutsideDeclarations(text: string, name: string): boolean {
   return new RegExp(`\\b${escaped}\\b`).test(body);
 }
 
+function maskStrings(code: string): string {
+  return code.replace(/'(?:\\.|[^'\\])*'/g, (m) => `'${' '.repeat(Math.max(0, m.length - 2))}'`);
+}
+
+function extractSoqlSegments(noComments: string, plain: string, hasDynamicSoql: boolean): string[] {
+  const segments: string[] = [];
+  const re = /\[\s*select\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(plain)) !== null) {
+    let depth = 0;
+    let j = m.index;
+    while (j < plain.length) {
+      if (plain[j] === '[') depth += 1;
+      else if (plain[j] === ']') {
+        depth -= 1;
+        if (depth === 0) break;
+      }
+      j += 1;
+    }
+    segments.push(plain.slice(m.index, j + 1));
+  }
+  if (hasDynamicSoql) {
+    for (const lit of noComments.matchAll(/'((?:\\.|[^'\\])*)'/g)) {
+      if (/\b(?:select|from|where)\b/i.test(lit[1])) {
+        segments.push(lit[1]);
+      }
+    }
+  }
+  return segments;
+}
+
 export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): ParsedApexForTaint {
-  const cm = CLASS_RE.exec(text);
-  const invocableMethods = [...text.matchAll(INVOCABLE_METHOD_RE)].map((m) => m[1]);
-  const invocableVariables = [...text.matchAll(INVOCABLE_VAR_RE)].map((m) => m[1]);
-  const invocableVariablesUsed = invocableVariables.filter((v) => nameUsedOutsideDeclarations(text, v));
-  const soqlObjects = [...new Set([...text.matchAll(SOQL_FROM_RE)].map((m) => m[1]))].sort();
-  const dml = [...new Set([...text.matchAll(DML_RE)].map((m) => `${m[1]} ${m[2]}`.trim()))].sort();
+  const noComments = stripComments(text);
+  const plain = maskStrings(noComments);
+  const cm = CLASS_RE.exec(plain);
+  const invocableMethods = [...plain.matchAll(INVOCABLE_METHOD_RE)].map((m) => m[1]);
+  const invocableVariables = [...plain.matchAll(INVOCABLE_VAR_RE)].map((m) => m[1]);
+  const invocableVariablesUsed = invocableVariables.filter((v) => nameUsedOutsideDeclarations(plain, v));
+  const dynamicSoql = DYNAMIC_SOQL_RE.test(plain);
+  const soqlText = extractSoqlSegments(noComments, plain, dynamicSoql).join('\n');
+  const soqlObjects = [...new Set([...soqlText.matchAll(/FROM\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]))].sort();
+  const dml = [...new Set([...plain.matchAll(DML_RE)].map((m) => `${m[1]} ${m[2]}`.trim()))].sort();
   const whereSeen = new Set<string>();
   const whereBindings: Array<{ field: string; value: string }> = [];
-  for (const m of text.matchAll(WHERE_BIND_RE)) {
+  for (const m of soqlText.matchAll(WHERE_BIND_RE)) {
     const key = `${m[1]}::${m[2]}`;
     if (!whereSeen.has(key)) {
       whereSeen.add(key);
@@ -84,9 +120,9 @@ export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): Par
     soqlObjects,
     dml,
     whereBindings,
-    dynamicSoql: DYNAMIC_SOQL_RE.test(text),
-    callout: CALLOUT_RE.test(text),
-    withSharing: SHARING_RE.test(text),
+    dynamicSoql,
+    callout: CALLOUT_RE.test(plain),
+    withSharing: SHARING_RE.test(plain),
   };
 }
 

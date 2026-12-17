@@ -6,6 +6,7 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { resolveSfInvocation } from '../salesforce/sfCli.js';
 
 const execFileAsync = promisify(execFile);
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f]/g;
@@ -57,8 +58,9 @@ async function runSfJson(
   timeoutMs: number
 ): Promise<{ ok: boolean; data: Record<string, unknown> | null; error: string }> {
   const env = { ...process.env, SF_DISABLE_LOG_FILE: 'true' };
+  const inv = resolveSfInvocation(args);
   try {
-    const { stdout, stderr } = await execFileAsync('sf', args, {
+    const { stdout, stderr } = await execFileAsync(inv.command, inv.args, {
       cwd,
       env,
       timeout: timeoutMs,

@@ -13,7 +13,7 @@ import {
 } from '../../../models/modelProvider.js';
 import {
   evaluateReadiness,
-  loadWaivers,
+  loadWaiversWithExpiry,
   ReadinessDecision,
 } from '../../../report/readiness.js';
 
@@ -131,7 +131,7 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
 
     const triagePath =
       flags.triage ?? (projectCfg.triage ? path.resolve(projectDir, projectCfg.triage) : undefined);
-    const waivers = loadWaivers(triagePath);
+    const { active: waivers, expired: expiredWaivers } = loadWaiversWithExpiry(triagePath);
     const requiredCategories = flags['require-categories']
       ? flags['require-categories']
           .split(',')
@@ -150,6 +150,7 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
         : (projectCfg.failOnUnreached ?? flags['fail-on-unreached']),
       requiredCategories,
       waivers,
+      expiredWaivers,
       impactLedger,
     });
 

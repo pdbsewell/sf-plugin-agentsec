@@ -8,7 +8,7 @@
  *   - ORG-XA2 (HIGH):     Agent A Create/Edit -> Agent B Read overlap
  */
 
-import { objectLabel } from './orgPosture.js';
+import { isBusinessSObject, objectLabel } from './orgPosture.js';
 import { OrgClient } from '../salesforce/orgClient.js';
 import { AuditGap, Finding, Severity } from '../types.js';
 
@@ -35,27 +35,6 @@ export interface CrossAgentPermissionReport {
   gaps: AuditGap[];
 }
 
-const SKIP_PLATFORM_PREFIXES = [
-  'AbnExperiment', 'Activation', 'Actv', 'CalculatedAffinity',
-  'DataAction', 'DataAnlyt', 'DataCalcInsight', 'DataCommCap',
-  'DataCommunicationCap', 'DataConn', 'DataContentLens', 'DataCustomCode',
-  'DataGraph', 'DataKit', 'DataLakeObject', 'DataModel', 'DataMultiOrg',
-  'DataObj', 'DataPackageKit', 'DataPlatform', 'DataQueryWorkspace',
-  'DataQuickAttr', 'DataRemoteOrg', 'DataSemanticSearch', 'DataSource',
-  'DataSpace', 'DataSrcDataModel', 'DataStream', 'EngagementSignal',
-  'ExtData', 'ExternalData', 'FieldSrcTrgt', 'IdRsol', 'IdentityResolution',
-  'IdpConfiguration', 'InternalData', 'InternalOrganization', 'MarketSegment',
-  'MktCalc', 'MktData', 'MktDatalake', 'MktField', 'MktML',
-  'ObjectSourceTarget', 'Personalization', 'SemanticModel', 'StreamingAppData',
-];
-
-function isBusinessObject(sobject: string): boolean {
-  if (!sobject) return false;
-  if (sobject.endsWith('__c') || sobject.endsWith('__dlm')) return true;
-  if (sobject.endsWith('Def') || sobject.endsWith('Definition')) return false;
-  return !SKIP_PLATFORM_PREFIXES.some((p) => sobject.startsWith(p));
-}
-
 function inList(ids: string[]): string {
   return `(${ids.filter(Boolean).map((id) => `'${id.replace(/'/g, '')}'`).join(',')})`;
 }
@@ -79,7 +58,7 @@ export async function auditCrossAgentPermissions(
     );
     for (const r of rows) {
       const obj = objectLabel(r);
-      if (!isBusinessObject(obj)) continue;
+      if (!isBusinessSObject(obj)) continue;
       if (r.PermissionsCreate || r.PermissionsEdit) writable.add(obj);
       if (r.PermissionsRead) readable.add(obj);
     }

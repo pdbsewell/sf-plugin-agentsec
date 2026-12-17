@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { ReadinessDecision } from '../report/readiness.js';
+import { resolveSfInvocation } from '../salesforce/sfCli.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -132,8 +133,9 @@ export async function runSfApexSecurityTests(
     args.push('--class-names', cls);
   }
 
+  const inv = resolveSfInvocation(args);
   try {
-    const { stdout } = await execFileAsync('sf', args, {
+    const { stdout } = await execFileAsync(inv.command, inv.args, {
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
     });

@@ -2,8 +2,27 @@
  * SARIF 2.1.0 formatter for CI/CD code scanning (GitHub, GitLab, Azure DevOps).
  */
 
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { AuditResult, Finding, Severity } from '../types.js';
+
+const PKG_JSON_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json');
+
+function loadPluginMeta(): { version: string; homepage: string } {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(PKG_JSON_PATH, 'utf8')) as {
+      version?: string;
+      homepage?: string;
+    };
+    return {
+      version: pkg.version ?? '0.1.0',
+      homepage: pkg.homepage ?? 'https://github.com/salesforcecli/sf',
+    };
+  } catch {
+    return { version: '0.1.0', homepage: 'https://github.com/salesforcecli/sf' };
+  }
+}
 
 function sarifLevel(severity: Severity): 'error' | 'warning' | 'note' {
   if (severity === 'critical' || severity === 'high') return 'error';
@@ -58,7 +77,9 @@ export interface SarifLog {
   }>;
 }
 
-export function toSarif(result: AuditResult, projectDir = process.cwd(), version = '0.1.0'): SarifLog {
+export function toSarif(result: AuditResult, projectDir = process.cwd(), version?: string): SarifLog {
+  const meta = loadPluginMeta();
+  const effectiveVersion = version ?? meta.version;
   const rulesMap = new Map<string, Finding>();
   for (const f of result.findings) {
     if (!rulesMap.has(f.ruleId)) rulesMap.set(f.ruleId, f);
@@ -109,8 +130,8 @@ export function toSarif(result: AuditResult, projectDir = process.cwd(), version
         tool: {
           driver: {
             name: 'sf-plugin-agentsec',
-            version,
-            informationUri: 'https://github.com/salesforcecli/sf',
+            version: effectiveVersion,
+            informationUri: meta.homepage,
             rules,
           },
         },

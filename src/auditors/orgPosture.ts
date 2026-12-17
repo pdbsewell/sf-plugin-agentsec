@@ -33,20 +33,25 @@ function nestedStr(record: SoqlRecord, key: string, subkey: string): string {
   return '';
 }
 
-const DATA_CLOUD_METADATA_PREFIXES = [
-  'Activation', 'Actv', 'DataAction', 'DataAnlyt', 'DataCalcInsight',
-  'DataCommCap', 'DataCommunicationCap', 'DataConn', 'DataCustomCode',
-  'DataKit', 'DataLakeObject', 'DataModel', 'DataMultiOrg', 'DataObj',
-  'DataPackageKit', 'DataPlatform', 'DataQueryWorkspace', 'DataSource',
-  'DataSrcDataModel', 'DataStreamTemplate', 'ExtData', 'ExternalData',
-  'FieldSrcTrgt', 'InternalDataConnector', 'InternalOrganization',
-  'MarketSegment', 'MktData', 'MktDatalake', 'MktField', 'MktML',
-  'ObjectSourceTarget', 'StreamingAppData',
+const PLATFORM_METADATA_PREFIXES = [
+  'AbnExperiment', 'Activation', 'Actv', 'CalculatedAffinity',
+  'DataAction', 'DataAnlyt', 'DataCalcInsight', 'DataCommCap',
+  'DataCommunicationCap', 'DataConn', 'DataContentLens', 'DataCustomCode',
+  'DataGraph', 'DataKit', 'DataLakeObject', 'DataModel', 'DataMultiOrg',
+  'DataObj', 'DataPackageKit', 'DataPlatform', 'DataQueryWorkspace',
+  'DataQuickAttr', 'DataRemoteOrg', 'DataSemanticSearch', 'DataSource',
+  'DataSpace', 'DataSrcDataModel', 'DataStream', 'EngagementSignal',
+  'ExtData', 'ExternalData', 'FieldSrcTrgt', 'IdRsol', 'IdentityResolution',
+  'IdpConfiguration', 'InternalData', 'InternalOrganization', 'MarketSegment',
+  'MktCalc', 'MktData', 'MktDatalake', 'MktField', 'MktML',
+  'ObjectSourceTarget', 'Personalization', 'SemanticModel', 'StreamingAppData',
 ];
 
-function isPlatformDataCloudMetadata(sobject: string): boolean {
-  if (!sobject || sobject.endsWith('__c') || sobject.endsWith('__dlm')) return false;
-  return DATA_CLOUD_METADATA_PREFIXES.some((prefix) => sobject.startsWith(prefix));
+export function isBusinessSObject(sobject: string): boolean {
+  if (!sobject) return false;
+  if (sobject.endsWith('__c') || sobject.endsWith('__dlm')) return true;
+  if (sobject.endsWith('Def') || sobject.endsWith('Definition')) return false;
+  return !PLATFORM_METADATA_PREFIXES.some((prefix) => sobject.startsWith(prefix));
 }
 
 export interface OrgPostureResult {
@@ -153,7 +158,7 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     );
     for (const o of objPerms) {
       const sobject = objectLabel(o);
-      if (isPlatformDataCloudMetadata(sobject)) {
+      if (!isBusinessSObject(sobject)) {
         filteredPlatformObjects += 1;
         continue;
       }
@@ -201,7 +206,7 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     }
   }
 
-  // 5. Rule B2: Guest user profile ObjectPermissions
+  // 5. Rule B2: Guest user ObjectPermissions (both profile-owned and custom PermissionSetAssignments)
   const guests = await safeSoql(
     'guest_users',
     "SELECT Id, Name, ProfileId FROM User WHERE UserType = 'Guest' AND IsActive = true"
@@ -212,6 +217,19 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     if (g.ProfileId) guestProfileIds.add(String(g.ProfileId));
   }
 
+  const guestPsIdSet = new Set<string>();
+  try {
+    const guestPsa = await client.query(
+      "SELECT PermissionSetId FROM PermissionSetAssignment WHERE Assignee.UserType = 'Guest' AND Assignee.IsActive = true"
+    );
+    for (const r of guestPsa) {
+      const psId = String(r.PermissionSetId ?? '');
+      if (psId) guestPsIdSet.add(psId);
+    }
+  } catch {
+    // Fallback below handles orgs/mocks without Assignee.UserType filter support
+  }
+
   if (guestProfileIds.size > 0) {
     const guestPs = await safeSoql(
       'guest_profile_ps',
@@ -219,35 +237,47 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
         ...guestProfileIds,
       ])}`
     );
-    const guestPsIds = guestPs.map((p) => String(p.Id ?? '')).filter(Boolean);
-    if (guestPsIds.length > 0) {
-      const guestObjs = await safeSoql(
-        'guest_object_perms',
-        `SELECT Parent.Label, SObjectType, PermissionsRead, PermissionsCreate, PermissionsEdit, PermissionsDelete FROM ObjectPermissions WHERE ParentId IN ${inList(
-          guestPsIds
-        )} AND (PermissionsRead = true OR PermissionsEdit = true OR PermissionsDelete = true)`
-      );
-      for (const o of guestObjs) {
-        const sobject = objectLabel(o);
-        const ops = [
-          o.PermissionsRead ? 'Read' : '',
-          o.PermissionsCreate ? 'Create' : '',
-          o.PermissionsEdit ? 'Edit' : '',
-          o.PermissionsDelete ? 'Delete' : '',
-        ].filter(Boolean);
-        const mutating = Boolean(o.PermissionsEdit || o.PermissionsDelete);
-        findings.push({
-          ruleId: 'ORG-B2',
-          layer: 'org',
-          severity: mutating ? 'critical' : 'high',
-          title: `Active Guest profile has ${ops.join('/')} access on ${sobject}`,
-          location: `org:${client.username}/GuestObjectPermissions/${sobject}`,
-          evidence: `Guest profile permission set grants ${ops.join(', ')} on ${sobject}`,
-          remediation:
-            'Remove object access from the Guest User profile; use narrowly scoped Guest Sharing Rules only where strictly necessary.',
-          metadata: { sobject, ops },
-        });
-      }
+    for (const p of guestPs) {
+      const psId = String(p.Id ?? '');
+      if (psId) guestPsIdSet.add(psId);
+    }
+  }
+
+  const guestPsIds = [...guestPsIdSet];
+  if (guestPsIds.length > 0) {
+    const guestObjs = await safeSoql(
+      'guest_object_perms',
+      `SELECT Parent.Label, SObjectType, PermissionsRead, PermissionsCreate, PermissionsEdit, PermissionsDelete FROM ObjectPermissions WHERE ParentId IN ${inList(
+        guestPsIds
+      )} AND (PermissionsRead = true OR PermissionsCreate = true OR PermissionsEdit = true OR PermissionsDelete = true)`
+    );
+    for (const o of guestObjs) {
+      const sobject = objectLabel(o);
+      if (!isBusinessSObject(sobject)) continue;
+      const psLabel = nestedStr(o, 'Parent', 'Label') || 'Guest PermissionSet';
+      const ops = [
+        o.PermissionsRead ? 'Read' : '',
+        o.PermissionsCreate ? 'Create' : '',
+        o.PermissionsEdit ? 'Edit' : '',
+        o.PermissionsDelete ? 'Delete' : '',
+      ].filter(Boolean);
+      const mutating = Boolean(o.PermissionsCreate || o.PermissionsEdit || o.PermissionsDelete);
+      const isPublicKnowledgeReadOnly = !mutating && sobject.toLowerCase().endsWith('__kav');
+      findings.push({
+        ruleId: 'ORG-B2',
+        layer: 'org',
+        severity: Boolean(o.PermissionsEdit || o.PermissionsDelete)
+          ? 'critical'
+          : isPublicKnowledgeReadOnly
+            ? 'low'
+            : 'high',
+        title: `Active Guest user has ${ops.join('/')} access on ${sobject}`,
+        location: `org:${client.username}/GuestObjectPermissions/${sobject}`,
+        evidence: `Guest permission set '${psLabel}' grants ${ops.join(', ')} on ${sobject}`,
+        remediation:
+          'Remove unnecessary object access from Guest Profiles and Guest Permission Sets; use narrowly scoped Guest Sharing Rules only for public data.',
+        metadata: { sobject, permissionSet: psLabel, ops },
+      });
     }
   }
 

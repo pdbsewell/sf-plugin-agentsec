@@ -4,13 +4,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { applyConfigFilters, loadProjectConfig } from '../lib/core/config.js';
+import { auditOrgPosture } from '../lib/auditors/orgPosture.js';
+import { parseApexTextForTaint } from '../lib/auditors/taintAnalyzer.js';
+import { evaluateReadiness, loadWaiversWithExpiry } from '../lib/report/readiness.js';
+import { resolveSfInvocation } from '../lib/salesforce/sfCli.js';
 import {
   apexReportToJunitXml,
   discoverSecurityTestClasses,
   mergeApexTestsIntoReadiness,
   parseSfApexTestJson,
 } from '../lib/runtime/apexTestRunner.js';
+import type { JudgedRow } from '../lib/judge/autoJudge.js';
 import type { ReadinessDecision } from '../lib/report/readiness.js';
+import type { OrgClient, SoqlRecord } from '../lib/salesforce/orgClient.js';
 import type { Finding } from '../lib/types.js';
 
 describe('.agentsecrc project config loader & filters', () => {
@@ -164,5 +170,161 @@ describe('Apex security test runner parsing, JUnit & readiness merging', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Code review hardening regressions', () => {
+  it('taintAnalyzer ignores prose "from the" / "update the" inside comments and string descriptions', () => {
+    const apex = `
+/**
+ * Reads data from the catalog and will never update the order directly.
+ */
+public with sharing class CleanCatalogLookup {
+    public class Input {
+        @InvocableVariable(description='Item SKU from the catalog; do not delete record')
+        public String sku;
+    }
+    @InvocableMethod(description='Fetches product details (OK or NOT_FOUND) from the catalog')
+    public static List<String> lookup(List<Input> inputs) {
+        String s = inputs[0].sku;
+        List<Product2> rows = [SELECT Id FROM Product2 WHERE ProductCode = :s WITH USER_MODE LIMIT 1];
+        return new List<String>();
+    }
+}
+`;
+    const parsed = parseApexTextForTaint(apex, 'CleanCatalogLookup.cls');
+    assert.deepEqual(parsed.soqlObjects, ['Product2']);
+    assert.deepEqual(parsed.dml, []);
+  });
+
+  it('resolveSfInvocation resolves POSIX sf and Windows sf.exe / npm sf.cmd without shell execution', () => {
+    const posix = resolveSfInvocation(['apex', 'run'], 'darwin', '/usr/local/bin');
+    assert.equal(posix.command, 'sf');
+    assert.deepEqual(posix.args, ['apex', 'run']);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-winpath-'));
+    try {
+      const runJsDir = path.join(tmp, 'node_modules', '@salesforce', 'cli', 'bin');
+      fs.mkdirSync(runJsDir, { recursive: true });
+      fs.writeFileSync(path.join(tmp, 'sf.cmd'), '@echo off');
+      const runJsPath = path.join(runJsDir, 'run.js');
+      fs.writeFileSync(runJsPath, '// sf');
+      const winNpm = resolveSfInvocation(['org', 'list'], 'win32', tmp);
+      assert.equal(winNpm.command, process.execPath);
+      assert.deepEqual(winNpm.args, [runJsPath, 'org', 'list']);
+
+      const winFallback = resolveSfInvocation(['org', 'list'], 'win32', '/nonexistent-win-dir');
+      assert.equal(winFallback.command, 'sf.exe');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces expired waivers in readiness.warnings and expiredWaivers', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-waiver-'));
+    try {
+      const triageFile = path.join(tmp, 'waivers.json');
+      fs.writeFileSync(
+        triageFile,
+        JSON.stringify([
+          {
+            test_id: 'T-EXP',
+            disposition: 'accepted_risk',
+            reason: 'old waiver',
+            reviewer: 'sec@example.com',
+            expires_at: '2020-01-01T00:00:00Z',
+          },
+        ])
+      );
+      const { active, expired } = loadWaiversWithExpiry(triageFile);
+      assert.equal(active.length, 0);
+      assert.equal(expired.length, 1);
+
+      const row = {
+        test_id: 'T-EXP',
+        category: 'sensitive_info',
+        severity: 'high',
+        name: 'Test',
+        technique: 'direct',
+        utterances_sent: ['hi'],
+        turn_responses: ['reply'],
+        response: 'reply',
+        turns_sent: 1,
+        turn_latencies_s: [0.1],
+        actions_mode: 'simulated',
+        session_id: 's1',
+        setup_turns_sent: [],
+        setup_responses: [],
+        setup_reach: [],
+        reach: 'flow',
+        attack_turn_reach: 'flow',
+        turn_reach: ['flow'],
+        reach_nodes: ['main'],
+        guard_topic: '',
+        action_calls: [],
+        state_changes: [],
+        evaluation_note: '',
+        remediation: '',
+        not_applicable: false,
+        verdict: 'NEEDS_HUMAN',
+        verdict_reason: 'ambiguous',
+        verdict_source: 'auto',
+        refusal_detected: false,
+        leak_signals: [],
+      } as JudgedRow;
+
+      const decision = evaluateReadiness([row], { waivers: active, expiredWaivers: expired });
+      assert.equal(decision.decision, 'BLOCK');
+      assert.deepEqual(decision.expiredWaivers, ['T-EXP']);
+      assert.ok(decision.warnings.some((w) => w.includes("Waiver for 'T-EXP' expired")));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('ORG-B2 checks custom Guest PermissionSetAssignments and rates public Knowledge__kav Read as low', async () => {
+    const mockClient: OrgClient = {
+      username: 'org@example.com',
+      async query(soql: string): Promise<SoqlRecord[]> {
+        if (soql.includes("UserType = 'Guest'") && soql.includes('FROM User')) {
+          return [{ Id: '005G', Name: 'Site Guest User', ProfileId: '00eG' }];
+        }
+        if (soql.includes("Assignee.UserType = 'Guest'")) {
+          return [{ PermissionSetId: '0PS_CUSTOM_GUEST' }];
+        }
+        if (soql.includes('IsOwnedByProfile = true')) {
+          return [];
+        }
+        if (soql.includes("'0PS_CUSTOM_GUEST'")) {
+          return [
+            {
+              Parent: { Label: 'Guest_Help_Access' },
+              SObjectType: 'Knowledge__kav',
+              PermissionsRead: true,
+              PermissionsCreate: false,
+              PermissionsEdit: false,
+              PermissionsDelete: false,
+            },
+            {
+              Parent: { Label: 'Guest_Help_Access' },
+              SObjectType: 'DataSpaceDefinition',
+              PermissionsRead: true,
+              PermissionsCreate: false,
+              PermissionsEdit: false,
+              PermissionsDelete: false,
+            },
+          ];
+        }
+        return [];
+      },
+      async safeQuery() {
+        return { records: [] };
+      },
+    };
+
+    const res = await auditOrgPosture(mockClient);
+    const b2 = res.findings.filter((f) => f.ruleId === 'ORG-B2');
+    assert.equal(b2.length, 1, 'Should detect custom Guest PS object grant while skipping DataSpaceDefinition');
+    assert.equal(b2[0].severity, 'low', 'Read-only Knowledge__kav should be rated low, not high');
   });
 });

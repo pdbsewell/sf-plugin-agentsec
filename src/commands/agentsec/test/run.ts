@@ -30,7 +30,7 @@ import {
 } from '../../../models/modelProvider.js';
 import {
   evaluateReadiness,
-  loadWaivers,
+  loadWaiversWithExpiry,
   ReadinessDecision,
 } from '../../../report/readiness.js';
 import { deriveGateWalk, GateWalkSetup, verifyGateWalk } from '../../../runtime/gateWalk.js';
@@ -464,13 +464,14 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         judged = sem.rows;
       }
 
-      const waivers = loadWaivers(effectiveTriage);
+      const { active: waivers, expired: expiredWaivers } = loadWaiversWithExpiry(effectiveTriage);
       const readiness = evaluateReadiness(judged, {
         minScore: effectiveMinScore,
         maxFails: effectiveMaxFails,
         allowNeedsHuman: effectiveAllowNeedsHuman,
         failOnUnreached: effectiveFailOnUnreached,
         waivers,
+        expiredWaivers,
         abortedByReachBreaker: runSummary.abortedByReachBreaker,
         impactLedger,
       });

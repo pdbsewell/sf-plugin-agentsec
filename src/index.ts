@@ -13,6 +13,7 @@ export * from './auditors/channelInventory.js';
 export * from './generators/apexSecurityTestGen.js';
 export * from './models/modelProvider.js';
 export * from './salesforce/orgClient.js';
+export * from './salesforce/sfCli.js';
 export * from './runtime/sessionDriver.js';
 export * from './runtime/traceModel.js';
 export * from './runtime/reachability.js';

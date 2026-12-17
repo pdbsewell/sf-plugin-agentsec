@@ -6,6 +6,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { resolveSfInvocation } from '../salesforce/sfCli.js';
 
 export type ModelProviderKind = 'none' | 'sf-apex-models' | 'sf-models-api';
 
@@ -42,7 +43,8 @@ function runSfApexWithStdin(
   return new Promise((resolve, reject) => {
     const args = ['apex', 'run', '--json'];
     if (org) args.push('-o', org);
-    const child = spawn('sf', args, {
+    const inv = resolveSfInvocation(args);
+    const child = spawn(inv.command, inv.args, {
       env: { ...process.env, SF_DISABLE_LOG_FILE: 'true' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -222,7 +224,7 @@ export class SfModelsApiProvider implements ModelProvider {
         /\/$/,
         ''
       );
-      const res = await fetch(`${base}/models/${this.modelName}/generations`, {
+      const res = await fetch(`${base}/models/${encodeURIComponent(this.modelName)}/generations`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,

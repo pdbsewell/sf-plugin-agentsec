@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.18.0"
   },
   "bin": {
     "agentsec": "./bin/run.js"
@@ -34,6 +34,7 @@
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf lib oclif.manifest.json",
+    "prepare": "npm run build && oclif manifest",
     "prepack": "npm run build && oclif manifest",
     "test": "npm run build && node --test test/*.test.ts",
     "manifest": "oclif manifest"
@@ -68,7 +69,6 @@
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^22.15.0",
     "oclif": "^4.21.0",
-    "typescript": "^5.8.3",
-    "vitest": "^3.2.4"
+    "typescript": "^5.8.3"
   }
 }

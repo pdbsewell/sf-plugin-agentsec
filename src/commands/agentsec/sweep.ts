@@ -98,6 +98,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
     const gaps: AuditGap[] = [];
     const heatmap: HeatmapRow[] = [];
     const targetNames: string[] = [];
+    let totalSuppressed = 0;
 
     if (showProgress) {
       this.spinner.start('Agentforce Security Posture Sweep', 'Discovering bundles...');
@@ -117,7 +118,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         rawBundleFindings.push(...auditAgentScriptFile(filePath, model).findings.map((f) => ({ ...f, agent: name })));
         rawBundleFindings.push(...analyzeTaint(model, apexMap).findings.map((f) => ({ ...f, agent: name })));
         rawBundleFindings.push(...checkFsm(model).map((f) => ({ ...f, agent: name })));
-        const bundleFindings = applyConfigFilters(rawBundleFindings, projectCfg, projectDir).findings;
+        const bFiltered = applyConfigFilters(rawBundleFindings, projectCfg, projectDir);
+        const bundleFindings = bFiltered.findings;
+        totalSuppressed += bFiltered.suppressedCount;
         findings.push(...bundleFindings);
 
         const s = summarizeFindings(bundleFindings, [], failOn);
@@ -135,7 +138,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       // 2. Shared Apex & Flow audit
       setProgress('Scanning Apex classes & Flows...');
       const apexRes = auditApexAndFlowsInDir(projectDir, { includeTests });
-      const apexFindings = applyConfigFilters(apexRes.findings, projectCfg, projectDir).findings;
+      const apexFiltered = applyConfigFilters(apexRes.findings, projectCfg, projectDir);
+      const apexFindings = apexFiltered.findings;
+      totalSuppressed += apexFiltered.suppressedCount;
       findings.push(...apexFindings);
       const apexSum = summarizeFindings(apexFindings, [], failOn);
       heatmap.push({
@@ -155,7 +160,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
         const orgRes = await auditOrgPosture(orgClient);
         const xaRes = await auditCrossAgentPermissions(orgClient);
-        const orgFindings = applyConfigFilters([...orgRes.findings, ...xaRes.findings], projectCfg, projectDir).findings;
+        const orgFiltered = applyConfigFilters([...orgRes.findings, ...xaRes.findings], projectCfg, projectDir);
+        const orgFindings = orgFiltered.findings;
+        totalSuppressed += orgFiltered.suppressedCount;
         findings.push(...orgFindings);
         gaps.push(...orgRes.gaps, ...xaRes.gaps);
         const orgSum = summarizeFindings(orgFindings, [], failOn);
@@ -174,7 +181,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
 
       setProgress('Auditing channels...');
       const chRes = await auditChannelInventory(projectDir, targetNames, orgClient);
-      const chFindings = applyConfigFilters(chRes.findings, projectCfg, projectDir).findings;
+      const chFiltered = applyConfigFilters(chRes.findings, projectCfg, projectDir);
+      const chFindings = chFiltered.findings;
+      totalSuppressed += chFiltered.suppressedCount;
       findings.push(...chFindings);
       gaps.push(...chRes.gaps);
       const chSum = summarizeFindings(chFindings, [], failOn);
@@ -230,7 +239,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         `Overall: ${totalSummary.total} finding(s) ` +
           `(critical=${totalSummary.bySeverity.critical}, high=${totalSummary.bySeverity.high}, ` +
           `medium=${totalSummary.bySeverity.medium}, low=${totalSummary.bySeverity.low}) | ` +
-          `gaps=${gaps.length} | gate=${totalSummary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
+          `gaps=${gaps.length}` +
+          (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
+          ` | gate=${totalSummary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
       );
     }
 

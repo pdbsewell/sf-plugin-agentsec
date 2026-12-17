@@ -377,8 +377,9 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
           `Summary: ${summary.total} finding(s) ` +
             `(critical=${summary.bySeverity.critical}, high=${summary.bySeverity.high}, ` +
             `medium=${summary.bySeverity.medium}, low=${summary.bySeverity.low}) | ` +
-            `bundles=${bundles.length} | gaps=${summary.gaps} | ` +
-            `gate=${summary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
+            `bundles=${bundles.length} | gaps=${summary.gaps}` +
+            (filtered.suppressedCount > 0 ? ` | suppressed=${filtered.suppressedCount}` : '') +
+            ` | gate=${summary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
         );
         if (gaps.length > 0) {
           this.log('Audit gaps:');

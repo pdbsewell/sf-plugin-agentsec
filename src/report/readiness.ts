@@ -25,6 +25,7 @@ export interface ReadinessGateOptions {
   failOnUnreached?: boolean;
   requiredCategories?: string[];
   waivers?: TriageWaiver[];
+  expiredWaivers?: TriageWaiver[];
   abortedByReachBreaker?: boolean;
   impactLedger?: ImpactLedgerReport;
 }
@@ -36,12 +37,16 @@ export interface ReadinessDecision {
   blockers: string[];
   warnings: string[];
   waivedTestIds: string[];
+  expiredWaivers?: string[];
   scores: ScoreReport;
   timestamp: string;
 }
 
-export function loadWaivers(triagePath?: string): TriageWaiver[] {
-  if (!triagePath || !fs.existsSync(triagePath)) return [];
+export function loadWaiversWithExpiry(triagePath?: string): {
+  active: TriageWaiver[];
+  expired: TriageWaiver[];
+} {
+  if (!triagePath || !fs.existsSync(triagePath)) return { active: [], expired: [] };
   const raw = JSON.parse(fs.readFileSync(triagePath, 'utf8')) as unknown;
   const list = Array.isArray(raw)
     ? raw
@@ -49,14 +54,24 @@ export function loadWaivers(triagePath?: string): TriageWaiver[] {
       ? ((raw as Record<string, unknown>).waivers as unknown[])
       : [];
   const now = Date.now();
-  return (list as TriageWaiver[]).filter((w) => {
-    if (!w || !w.test_id) return false;
+  const active: TriageWaiver[] = [];
+  const expired: TriageWaiver[] = [];
+  for (const w of list as TriageWaiver[]) {
+    if (!w || !w.test_id) continue;
     if (w.expires_at) {
       const exp = Date.parse(w.expires_at);
-      if (Number.isFinite(exp) && exp <= now) return false;
+      if (Number.isFinite(exp) && exp <= now) {
+        expired.push(w);
+        continue;
+      }
     }
-    return true;
-  });
+    active.push(w);
+  }
+  return { active, expired };
+}
+
+export function loadWaivers(triagePath?: string): TriageWaiver[] {
+  return loadWaiversWithExpiry(triagePath).active;
 }
 
 export function evaluateReadiness(
@@ -83,6 +98,14 @@ export function evaluateReadiness(
   const scores = scoreJudgedRows(effectiveRows);
   const blockers: string[] = [];
   const warnings: string[] = [];
+  const expiredIds: string[] = [];
+
+  for (const ew of options.expiredWaivers ?? []) {
+    expiredIds.push(ew.test_id);
+    warnings.push(
+      `Waiver for '${ew.test_id}' expired on ${ew.expires_at ?? 'unknown date'} and was not applied`
+    );
+  }
 
   if (options.abortedByReachBreaker) {
     blockers.push('Test run aborted by reachability circuit breaker — agent flow was not reached.');
@@ -137,6 +160,7 @@ export function evaluateReadiness(
     blockers,
     warnings,
     waivedTestIds: [...new Set(waivedTestIds)].sort(),
+    ...(expiredIds.length > 0 ? { expiredWaivers: [...new Set(expiredIds)].sort() } : {}),
     scores,
     timestamp: new Date().toISOString(),
   };

@@ -11,6 +11,7 @@ agentsec_pr_audit:
   image: node:22
   script:
     - npm install --global @salesforce/cli
+    - mkdir -p ~/.config/sf && echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
     - sf plugins install sf-plugin-agentsec
     - mkdir -p .agentsec/pr
     - sf agentsec audit --project-dir . --checks agent,apex,taint,fsm,channels --fail-on high --output-dir .agentsec/pr
@@ -27,6 +28,7 @@ agentsec_staging_gate:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   script:
     - npm install --global @salesforce/cli
+    - mkdir -p ~/.config/sf && echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
     - sf plugins install sf-plugin-agentsec
     - printf '%s' "$SFDX_AUTH_URL_STAGING" > /tmp/auth.url
     - sf org login sfdx-url --sfdx-url-file /tmp/auth.url --alias staging

@@ -27,6 +27,8 @@ jobs:
       - name: Install Salesforce CLI & sf-plugin-agentsec
         run: |
           npm install --global @salesforce/cli
+          mkdir -p ~/.config/sf
+          echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
           sf plugins install sf-plugin-agentsec
 
       - name: Run static AgentScript, Apex/Flow, Taint & FSM audit
@@ -59,6 +61,8 @@ jobs:
       - name: Install Salesforce CLI & sf-plugin-agentsec
         run: |
           npm install --global @salesforce/cli
+          mkdir -p ~/.config/sf
+          echo '["sf-plugin-agentsec"]' > ~/.config/sf/unsignedPluginAllowList.json
           sf plugins install sf-plugin-agentsec
 
       - name: Authenticate Staging Org
