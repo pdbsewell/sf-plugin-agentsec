@@ -63,3 +63,11 @@ Block release when grade is withheld due to low flow reachability.
 # flags.require-categories.summary
 
 Comma-separated categories that must be exercised and reach the agent flow.
+
+# flags.risk-report.summary
+
+Write a plain-English Markdown risk report explaining each behavioral vulnerability and why it is a risk if unaddressed.
+
+# flags.remediation-prompt.summary
+
+Write a self-contained Markdown (.md) prompt for a coding agent to remediate failing behavioral tests and verify fixes.

@@ -68,3 +68,11 @@ Directory where audit_results.json and audit.sarif artifacts are written.
 # flags.emit-dyn-payloads.summary
 
 Write synthesized DYN-AXJ conversational payloads for critical/high Apex findings to this YAML path.
+
+# flags.risk-report.summary
+
+Write a plain-English Markdown risk report explaining each vulnerability and why it is a risk if unaddressed.
+
+# flags.remediation-prompt.summary
+
+Write a self-contained Markdown (.md) prompt for a coding agent to remediate the findings and verify fixes.

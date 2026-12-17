@@ -38,3 +38,11 @@ Fail the sweep gate if any audit coverage gaps were recorded.
 # flags.output-dir.summary
 
 Optional output directory to write sweep_results.json and sweep.sarif.
+
+# flags.risk-report.summary
+
+Write a plain-English Markdown risk report explaining each vulnerability and why it is a risk if unaddressed.
+
+# flags.remediation-prompt.summary
+
+Write a self-contained Markdown (.md) prompt for a coding agent to remediate the findings and verify fixes.

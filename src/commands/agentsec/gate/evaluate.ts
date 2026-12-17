@@ -2,9 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
-import { projectDirFlag, usageError } from '../../../core/cliFlags.js';
+import {
+  projectDirFlag,
+  remediationPromptFlag,
+  riskReportFlag,
+  usageError,
+  writeMarkdownOutput,
+} from '../../../core/cliFlags.js';
 import { loadProjectConfig } from '../../../core/config.js';
 import { ImpactLedgerReport } from '../../../evidence/impactLedger.js';
+import { toBehavioralRemediationPrompt } from '../../../formatters/remediationPrompt.js';
+import { toBehavioralRiskReport } from '../../../formatters/riskExplanation.js';
 import { JudgedRow } from '../../../judge/autoJudge.js';
 import { runSemanticJudgeOnRows } from '../../../judge/semanticJudge.js';
 import {
@@ -82,6 +90,10 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
     'require-categories': Flags.string({
       summary: messages.getMessage('flags.require-categories.summary'),
     }),
+    'risk-report': riskReportFlag(messages.getMessage('flags.risk-report.summary')),
+    'remediation-prompt': remediationPromptFlag(
+      messages.getMessage('flags.remediation-prompt.summary')
+    ),
   };
 
   public async run(): Promise<ReadinessDecision> {
@@ -199,6 +211,33 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
 
     fs.writeFileSync(path.join(runDir, 'readiness.json'), JSON.stringify(readiness, null, 2));
 
+    const targetLabel = path.basename(runDir);
+    const riskReportPath = flags['risk-report']
+      ? writeMarkdownOutput(
+          flags['risk-report'],
+          toBehavioralRiskReport({
+            target: targetLabel,
+            org: flags['target-org']?.getUsername(),
+            rows,
+            readiness,
+            impactLedger,
+          })
+        )
+      : undefined;
+    const remediationPromptPath = flags['remediation-prompt']
+      ? writeMarkdownOutput(
+          flags['remediation-prompt'],
+          toBehavioralRemediationPrompt({
+            target: targetLabel,
+            org: flags['target-org']?.getUsername(),
+            projectDir,
+            rows,
+            readiness,
+            impactLedger,
+          })
+        )
+      : undefined;
+
     if (!this.jsonEnabled()) {
       this.styledHeader(`Release Readiness Gate: ${readiness.decision}`);
       if (semanticEvaluated > 0) {
@@ -213,6 +252,12 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       );
       for (const b of readiness.blockers) this.log(`  [BLOCK] ${b}`);
       for (const w of readiness.warnings) this.log(`  [WARN]  ${w}`);
+      if (riskReportPath) {
+        this.log(`Plain-English risk report written to: ${riskReportPath}`);
+      }
+      if (remediationPromptPath) {
+        this.log(`Coding-agent remediation prompt written to: ${remediationPromptPath}`);
+      }
     }
 
     if (readiness.decision === 'BLOCK') {

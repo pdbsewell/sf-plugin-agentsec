@@ -4,8 +4,15 @@ import {
   auditCrossAgentPermissions,
   CrossAgentPermissionReport,
 } from '../../auditors/crossAgentPermissions.js';
+import {
+  remediationPromptFlag,
+  riskReportFlag,
+  writeMarkdownOutput,
+} from '../../core/cliFlags.js';
+import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
+import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
-import { Severity, summarizeFindings } from '../../types.js';
+import { AuditResult, Severity, summarizeFindings } from '../../types.js';
 
 Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
 const messages = Messages.loadMessages('sf-plugin-agentsec', 'agentsec.permissions');
@@ -13,6 +20,8 @@ const messages = Messages.loadMessages('sf-plugin-agentsec', 'agentsec.permissio
 export interface PermissionsAuditResult extends CrossAgentPermissionReport {
   org: string;
   passedGate: boolean;
+  riskReportPath?: string;
+  remediationPromptPath?: string;
 }
 
 export default class AgentsecPermissions extends SfCommand<PermissionsAuditResult> {
@@ -27,6 +36,10 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
       default: 'critical',
       summary: messages.getMessage('flags.fail-on.summary'),
     })(),
+    'risk-report': riskReportFlag(messages.getMessage('flags.risk-report.summary')),
+    'remediation-prompt': remediationPromptFlag(
+      messages.getMessage('flags.remediation-prompt.summary')
+    ),
   };
 
   public async run(): Promise<PermissionsAuditResult> {
@@ -49,6 +62,30 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
     }
 
     const summary = summarizeFindings(report.findings, report.gaps, failOn);
+    const auditView: AuditResult = {
+      target: `permissions (${username})`,
+      targets: [username],
+      org: username,
+      orgSource: 'flag',
+      timestamp: new Date().toISOString(),
+      checksRun: ['org'],
+      findings: report.findings,
+      gaps: report.gaps,
+      dynPayloads: [],
+      summary,
+    };
+
+    const riskReportPath = flags['risk-report']
+      ? writeMarkdownOutput(flags['risk-report'], toPlainEnglishRiskReport(auditView))
+      : undefined;
+    const remediationPromptPath = flags['remediation-prompt']
+      ? writeMarkdownOutput(
+          flags['remediation-prompt'],
+          toAuditRemediationPrompt(auditView, {
+            verifyCommand: `sf agentsec permissions -o ${username} --fail-on ${failOn}`,
+          })
+        )
+      : undefined;
 
     if (!this.jsonEnabled()) {
       this.styledHeader(`Agentforce Permission Overlap Audit: ${username}`);
@@ -76,6 +113,12 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
           `(critical=${summary.bySeverity.critical}, high=${summary.bySeverity.high}) | ` +
           `gaps=${report.gaps.length} | gate=${summary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
       );
+      if (riskReportPath) {
+        this.log(`Plain-English risk report written to: ${riskReportPath}`);
+      }
+      if (remediationPromptPath) {
+        this.log(`Coding-agent remediation prompt written to: ${remediationPromptPath}`);
+      }
     }
 
     if (!summary.passedGate) {
@@ -86,6 +129,8 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
       org: username,
       ...report,
       passedGate: summary.passedGate,
+      ...(riskReportPath ? { riskReportPath } : {}),
+      ...(remediationPromptPath ? { remediationPromptPath } : {}),
     };
   }
 }

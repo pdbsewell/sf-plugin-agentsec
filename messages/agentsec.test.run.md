@@ -70,7 +70,11 @@ Actually execute sessions against Salesforce preview (defaults to safe plan/dry-
 
 # flags.live.summary
 
-Run real org actions (--use-live-actions) instead of simulated actions. Required for --api-name.
+Run real org actions (--use-live-actions) instead of simulated actions. Required for --api-name. Prompts for confirmation before executing unless --no-prompt (-y) is passed.
+
+# flags.no-prompt.summary
+
+Suppress interactive confirmation prompts before executing operations that may modify target org data (for headless/CI invocations).
 
 # flags.no-gate-walk.summary
 
@@ -139,3 +143,11 @@ Resume an interrupted run from <output-dir>/results.partial.jsonl.
 # flags.format.summary
 
 Console output format: table, json, or junit.
+
+# flags.risk-report.summary
+
+Write a plain-English Markdown risk report explaining each behavioral vulnerability and why it is a risk if unaddressed.
+
+# flags.remediation-prompt.summary
+
+Write a self-contained Markdown (.md) prompt for a coding agent to remediate failing behavioral tests and verify fixes.

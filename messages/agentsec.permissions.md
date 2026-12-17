@@ -14,3 +14,11 @@ Read-only SOQL audit across active Einstein Agent Users and Guest Users to detec
 # flags.fail-on.summary
 
 Minimum severity threshold that causes the command to exit with code 1.
+
+# flags.risk-report.summary
+
+Write a plain-English Markdown risk report explaining each permission overlap and why it is a risk if unaddressed.
+
+# flags.remediation-prompt.summary
+
+Write a self-contained Markdown (.md) prompt for a coding agent to remediate the findings and verify fixes.

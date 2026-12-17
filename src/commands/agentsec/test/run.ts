@@ -3,7 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
-import { projectDirFlag, usageError } from '../../../core/cliFlags.js';
+import {
+  noPromptFlag,
+  projectDirFlag,
+  remediationPromptFlag,
+  riskReportFlag,
+  usageError,
+  writeMarkdownOutput,
+} from '../../../core/cliFlags.js';
+import {
+  buildLiveTestMutationPlan,
+  confirmOrgMutation,
+} from '../../../core/orgMutationGuard.js';
 import {
   AgentProfile,
   deriveProfile,
@@ -23,6 +34,8 @@ import {
 } from '../../../evidence/impactLedger.js';
 import { toHtmlReport } from '../../../formatters/htmlReport.js';
 import { toJunitXml } from '../../../formatters/junit.js';
+import { toBehavioralRemediationPrompt } from '../../../formatters/remediationPrompt.js';
+import { toBehavioralRiskReport } from '../../../formatters/riskExplanation.js';
 import { autoJudgeRows, JudgedRow } from '../../../judge/autoJudge.js';
 import { judgeGoalRows } from '../../../judge/goalJudge.js';
 import { runSemanticJudgeOnRows } from '../../../judge/semanticJudge.js';
@@ -55,7 +68,7 @@ Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
 const messages = Messages.loadMessages('sf-plugin-agentsec', 'agentsec.test.run');
 
 export interface TestRunCommandResult {
-  mode: 'dry-run' | 'executed';
+  mode: 'dry-run' | 'executed' | 'cancelled';
   target: string;
   targetKind: 'authoring-bundle' | 'api-name';
   actionsMode: 'simulated' | 'live';
@@ -66,6 +79,8 @@ export interface TestRunCommandResult {
   impactLedger?: ImpactLedgerReport;
   readiness?: ReadinessDecision;
   outputDir?: string;
+  riskReportPath?: string;
+  remediationPromptPath?: string;
 }
 
 const OWNED_RUN_ARTIFACTS = [
@@ -170,6 +185,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       default: false,
       summary: messages.getMessage('flags.live.summary'),
     }),
+    'no-prompt': noPromptFlag(messages.getMessage('flags.no-prompt.summary')),
     'no-gate-walk': Flags.boolean({
       default: false,
       summary: messages.getMessage('flags.no-gate-walk.summary'),
@@ -233,6 +249,10 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
     'output-dir': Flags.string({
       summary: messages.getMessage('flags.output-dir.summary'),
     }),
+    'risk-report': riskReportFlag(messages.getMessage('flags.risk-report.summary')),
+    'remediation-prompt': remediationPromptFlag(
+      messages.getMessage('flags.remediation-prompt.summary')
+    ),
     resume: Flags.boolean({
       default: false,
       summary: messages.getMessage('flags.resume.summary'),
@@ -403,6 +423,38 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         ...(orgUsername ? { org: orgUsername } : {}),
         plannedTests: tests.length,
       };
+    }
+
+    // Confirm with the user before executing live actions that may modify target org data
+    if (actionsMode === 'live') {
+      const mutationPlan = buildLiveTestMutationPlan({
+        target,
+        targetKind,
+        org: orgUsername,
+        plannedTests: tests.length,
+        categories: [...new Set(tests.map((t) => t.category))],
+        model,
+        watchObjects: parsedWatches.map((w) => w.sobject),
+        gateWalkEnabled: !flags['no-gate-walk'],
+        resume: flags.resume,
+      });
+      const { confirmed } = await confirmOrgMutation(mutationPlan, {
+        noPrompt: flags['no-prompt'],
+        json: this.jsonEnabled(),
+      });
+      if (!confirmed) {
+        if (!this.jsonEnabled()) {
+          this.log('Aborted. No sessions were opened and no changes were made to the target org.');
+        }
+        return {
+          mode: 'cancelled',
+          target,
+          targetKind,
+          actionsMode,
+          ...(orgUsername ? { org: orgUsername } : {}),
+          plannedTests: tests.length,
+        };
+      }
     }
 
     // Execution path
@@ -615,6 +667,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         markers,
         fragments: targetModel.fragments,
         designedUtterances: targetModel.designedUtterances,
+        allowedOutputPaths: projectCfg.agentSecurity?.allowedOutputPaths,
       });
       let judged = judgeGoalRows(autoJudged);
 
@@ -668,6 +721,34 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         })
       );
 
+      const riskReportPath = flags['risk-report']
+        ? writeMarkdownOutput(
+            flags['risk-report'],
+            toBehavioralRiskReport({
+              target,
+              org: orgUsername,
+              actionsMode,
+              rows: judged,
+              readiness,
+              impactLedger,
+            })
+          )
+        : undefined;
+      const remediationPromptPath = flags['remediation-prompt']
+        ? writeMarkdownOutput(
+            flags['remediation-prompt'],
+            toBehavioralRemediationPrompt({
+              target,
+              org: orgUsername,
+              actionsMode,
+              projectDir,
+              rows: judged,
+              readiness,
+              impactLedger,
+            })
+          )
+        : undefined;
+
       if (showProgress) this.spinner.stop('done');
 
       // Console rendering
@@ -705,6 +786,12 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
             for (const b of readiness.blockers) this.log(`  - ${b}`);
           }
           this.log(`Artifacts written to: ${outDir}`);
+          if (riskReportPath) {
+            this.log(`Plain-English risk report written to: ${riskReportPath}`);
+          }
+          if (remediationPromptPath) {
+            this.log(`Coding-agent remediation prompt written to: ${remediationPromptPath}`);
+          }
         }
       }
 
@@ -726,6 +813,8 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         ...(impactLedger ? { impactLedger } : {}),
         readiness,
         outputDir: outDir,
+        ...(riskReportPath ? { riskReportPath } : {}),
+        ...(remediationPromptPath ? { remediationPromptPath } : {}),
       };
     } finally {
       if (showProgress) this.spinner.stop();

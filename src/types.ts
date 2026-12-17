@@ -66,6 +66,8 @@ export interface AuditResult {
   gaps: AuditGap[];
   dynPayloads: DynPayload[];
   summary: AuditSummary;
+  riskReportPath?: string;
+  remediationPromptPath?: string;
 }
 
 export function severityAtOrAbove(severity: Severity, threshold: Severity): boolean {
