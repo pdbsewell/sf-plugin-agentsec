@@ -16,6 +16,7 @@ import {
   loadWaiversWithExpiry,
   ReadinessDecision,
 } from '../../../report/readiness.js';
+import type { ApexSecurityTestReport } from '../../../runtime/apexTestRunner.js';
 
 Messages.importMessagesDirectoryFromMetaUrl(import.meta.url);
 const messages = Messages.loadMessages('sf-plugin-agentsec', 'agentsec.gate.evaluate');
@@ -67,6 +68,10 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       default: false,
       summary: messages.getMessage('flags.allow-needs-human.summary'),
     }),
+    'allow-incomplete-impact': Flags.boolean({
+      default: false,
+      summary: messages.getMessage('flags.allow-incomplete-impact.summary'),
+    }),
     'fail-on-unreached': Flags.boolean({
       default: true,
       allowNo: true,
@@ -94,6 +99,20 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
     const ledgerPath = path.join(runDir, 'impact_ledger.json');
     const impactLedger = fs.existsSync(ledgerPath)
       ? (JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as ImpactLedgerReport)
+      : undefined;
+
+    // Load persisted run metadata (breaker abort & watch state) and merged Apex security report
+    const runMetaPath = path.join(runDir, 'run_meta.json');
+    const runMeta = fs.existsSync(runMetaPath)
+      ? (JSON.parse(fs.readFileSync(runMetaPath, 'utf8')) as {
+          abortedByReachBreaker?: boolean;
+          watchRequested?: boolean;
+        })
+      : undefined;
+
+    const apexReportPath = path.join(runDir, 'apex_security_tests.json');
+    const apexReport = fs.existsSync(apexReportPath)
+      ? (JSON.parse(fs.readFileSync(apexReportPath, 'utf8')) as ApexSecurityTestReport)
       : undefined;
 
     const providerKind = (
@@ -131,7 +150,11 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
 
     const triagePath =
       flags.triage ?? (projectCfg.triage ? path.resolve(projectDir, projectCfg.triage) : undefined);
-    const { active: waivers, expired: expiredWaivers } = loadWaiversWithExpiry(triagePath);
+    const {
+      active: waivers,
+      expired: expiredWaivers,
+      invalid: invalidWaivers,
+    } = loadWaiversWithExpiry(triagePath);
     const requiredCategories = flags['require-categories']
       ? flags['require-categories']
           .split(',')
@@ -145,13 +168,18 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       allowNeedsHuman: hasArg('allow-needs-human')
         ? flags['allow-needs-human']
         : (projectCfg.allowNeedsHuman ?? flags['allow-needs-human']),
+      allowIncompleteImpact: flags['allow-incomplete-impact'],
       failOnUnreached: hasArg('fail-on-unreached')
         ? flags['fail-on-unreached']
         : (projectCfg.failOnUnreached ?? flags['fail-on-unreached']),
       requiredCategories,
       waivers,
       expiredWaivers,
+      invalidWaivers,
+      abortedByReachBreaker: runMeta?.abortedByReachBreaker,
+      watchRequested: runMeta?.watchRequested,
       impactLedger,
+      apexReport,
     });
 
     fs.writeFileSync(path.join(runDir, 'readiness.json'), JSON.stringify(readiness, null, 2));

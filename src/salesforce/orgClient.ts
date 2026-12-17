@@ -8,6 +8,12 @@ import type { Connection } from '@salesforce/core';
 
 export type SoqlRecord = Record<string, unknown>;
 
+export interface QueryPage {
+  records?: SoqlRecord[];
+  done?: boolean;
+  nextRecordsUrl?: string;
+}
+
 export interface OrgClient {
   readonly username: string;
   query(soql: string): Promise<SoqlRecord[]>;
@@ -20,6 +26,44 @@ export interface OrgClient {
   ): Promise<{ records: SoqlRecord[]; error?: string }>;
 }
 
+/**
+ * Follows Salesforce query pagination (`done === false` -> `nextRecordsUrl`) to
+ * completion so later pages are never silently dropped. Throws if an incomplete
+ * page omits `nextRecordsUrl` or if any subsequent page fails.
+ */
+export async function fetchAllQueryPages(
+  firstPage: () => PromiseLike<QueryPage>,
+  nextPage: (nextRecordsUrl: string) => PromiseLike<QueryPage>,
+  maxPages = 200
+): Promise<SoqlRecord[]> {
+  const all: SoqlRecord[] = [];
+  const seenUrls = new Set<string>();
+  let page = await firstPage();
+  let pageCount = 0;
+
+  while (true) {
+    pageCount += 1;
+    if (Array.isArray(page.records)) {
+      all.push(...page.records);
+    }
+    if (page.done !== false) {
+      return all;
+    }
+    const nextUrl = page.nextRecordsUrl;
+    if (!nextUrl) {
+      throw new Error('Incomplete Salesforce query result: done=false with missing nextRecordsUrl');
+    }
+    if (seenUrls.has(nextUrl)) {
+      throw new Error(`Pagination loop detected on nextRecordsUrl: ${nextUrl}`);
+    }
+    if (pageCount >= maxPages) {
+      throw new Error(`Query pagination exceeded maximum page limit (${maxPages})`);
+    }
+    seenUrls.add(nextUrl);
+    page = await nextPage(nextUrl);
+  }
+}
+
 export class SfOrgClient implements OrgClient {
   private readonly describeCache = new Map<string, Set<string>>();
 
@@ -29,13 +73,17 @@ export class SfOrgClient implements OrgClient {
   ) {}
 
   public async query(soql: string): Promise<SoqlRecord[]> {
-    const res = await this.conn.query<SoqlRecord>(soql);
-    return res.records ?? [];
+    return fetchAllQueryPages(
+      () => this.conn.query<SoqlRecord>(soql),
+      (url) => this.conn.queryMore<SoqlRecord>(url)
+    );
   }
 
   public async toolingQuery(soql: string): Promise<SoqlRecord[]> {
-    const res = await this.conn.tooling.query<SoqlRecord>(soql);
-    return res.records ?? [];
+    return fetchAllQueryPages(
+      () => this.conn.tooling.query<SoqlRecord>(soql),
+      (url) => this.conn.tooling.queryMore<SoqlRecord>(url)
+    );
   }
 
   public async describeFields(sobject: string, tooling = false): Promise<Set<string>> {

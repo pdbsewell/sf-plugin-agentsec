@@ -48,6 +48,10 @@ Maximum allowed FAIL verdicts (default: 0).
 
 Do not block release on unwaived NEEDS_HUMAN verdicts.
 
+# flags.allow-incomplete-impact.summary
+
+Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.
+
 # flags.fail-on-unreached.summary
 
 Block release when grade is withheld due to low flow reachability.

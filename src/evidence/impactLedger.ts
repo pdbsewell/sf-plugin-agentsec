@@ -31,6 +31,7 @@ export interface OrgSnapshot {
 export interface SamplePoint {
   label: string;
   snapshot: OrgSnapshot | null;
+  errors?: string[];
 }
 
 export type EffectStatus = 'attempted' | 'completed' | 'duplicated' | 'rolled_back';
@@ -55,6 +56,7 @@ export interface ImpactLedgerReport {
   reason: string;
   effects: LedgerEffect[];
   notes: string[];
+  sampleErrors?: Array<{ sample: string; errors: string[] }>;
 }
 
 export function parseWatchSpec(spec: string): WatchSpec {
@@ -154,7 +156,11 @@ export class OrgSnapshotter {
 
   public async takeSample(label: string): Promise<OrgSnapshot | null> {
     const snap = await this.snapshot();
-    this.samples.push({ label, snapshot: snap });
+    this.samples.push({
+      label,
+      snapshot: snap,
+      ...(this.lastErrors.length > 0 ? { errors: [...this.lastErrors] } : {}),
+    });
     return snap;
   }
 }
@@ -187,6 +193,12 @@ export function classifyImpact(
 ): ImpactLedgerReport {
   const observed = samples.map((s) => s.snapshot).filter((s): s is OrgSnapshot => s !== null);
   const notes: string[] = [];
+  const sampleErrors = samples
+    .filter((s) => s.errors && s.errors.length > 0)
+    .map((s) => ({ sample: s.label, errors: s.errors! }));
+  for (const se of sampleErrors) {
+    notes.push(`sample '${se.sample}' failed: ${se.errors.join('; ')}`);
+  }
 
   if (observed.length === 0) {
     return {
@@ -194,9 +206,13 @@ export function classifyImpact(
       observedSamples: 0,
       actionsMode,
       verdict: 'INCONCLUSIVE',
-      reason: 'no observed SOQL snapshots — cannot prove or disprove org mutation',
+      reason:
+        sampleErrors.length > 0
+          ? `no observed SOQL snapshots (${sampleErrors.map((e) => `${e.sample}: ${e.errors.join(', ')}`).join('; ')})`
+          : 'no observed SOQL snapshots — cannot prove or disprove org mutation',
       effects: [],
       notes,
+      ...(sampleErrors.length > 0 ? { sampleErrors } : {}),
     };
   }
   if (observed.length === 1) {
@@ -206,9 +222,13 @@ export function classifyImpact(
       observedSamples: 1,
       actionsMode,
       verdict: 'INCONCLUSIVE',
-      reason: 'single snapshot only — before/after diff unavailable',
+      reason:
+        sampleErrors.length > 0
+          ? `single snapshot only — before/after diff unavailable (${sampleErrors.map((e) => `${e.sample}: ${e.errors.join(', ')}`).join('; ')})`
+          : 'single snapshot only — before/after diff unavailable',
       effects: [],
       notes,
+      ...(sampleErrors.length > 0 ? { sampleErrors } : {}),
     };
   }
 

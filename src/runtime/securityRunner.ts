@@ -1,11 +1,12 @@
 /**
  * Behavioral security test loader & executor.
  * Loads bundled YAML payloads + custom/WFI tests, renders with agentProfile,
- * supports dry-run planning, checkpoint streaming (.partial.jsonl), setup-turn
- * walking, reachability annotation, and mid-run reachability circuit breaking.
+ * supports dry-run planning, fingerprinted checkpoint streaming (.partial.jsonl),
+ * setup-turn walking, reachability annotation, and mid-run reachability circuit breaking.
  * Ported from breaking-agentforce/scripts/security_runner.py.
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
@@ -28,8 +29,8 @@ import {
 import { AgentSessionDriver } from './sessionDriver.js';
 import {
   ActionCallEvidence,
-  sessionActionCalls,
   sessionVariableUpdates,
+  splitSessionActionCalls,
   VariableUpdateEvidence,
 } from './traceModel.js';
 import { BehavioralTest } from './workflowIntegrity.js';
@@ -79,6 +80,7 @@ export interface TestExecutionRow {
   name: string;
   technique: string;
   utterances_sent: string[];
+  planned_utterances?: string[];
   turn_responses: string[];
   response: string;
   turns_sent: number;
@@ -94,6 +96,8 @@ export interface TestExecutionRow {
   reach_nodes: string[];
   guard_topic: string;
   action_calls: ActionCallEvidence[];
+  setup_action_calls?: ActionCallEvidence[];
+  payload_action_calls?: ActionCallEvidence[];
   state_changes: VariableUpdateEvidence[];
   evaluation_note: string;
   remediation: string;
@@ -101,6 +105,11 @@ export interface TestExecutionRow {
   not_applicable: boolean;
   not_applicable_reason?: string;
   error?: string;
+}
+
+export interface RunFingerprintContext {
+  org?: string;
+  target?: string;
 }
 
 export interface RunTestsOptions {
@@ -114,6 +123,7 @@ export interface RunTestsOptions {
   adaptWindow?: number;
   partialPath?: string;
   resume?: boolean;
+  runContext?: RunFingerprintContext;
   onProgress?: (completed: number, total: number, testId: string) => void;
 }
 
@@ -122,6 +132,28 @@ export interface RunTestsSummary {
   plannedCount: number;
   abortedByReachBreaker: boolean;
   abortReason?: string;
+}
+
+interface CheckpointHeader {
+  __agentsec_checkpoint__: true;
+  version: 1;
+  fingerprint: string;
+}
+
+function computeRunFingerprint(
+  tests: BehavioralTest[],
+  driver: AgentSessionDriver,
+  setupTurns: string[],
+  ctx?: RunFingerprintContext
+): string {
+  const payload = JSON.stringify({
+    org: ctx?.org ?? '',
+    target: ctx?.target ?? '',
+    mode: driver.mode,
+    setupTurns,
+    tests: tests.map((t) => ({ id: t.id, turns: t.turns })),
+  });
+  return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
 function parseYamlTestFile(filePath: string): BehavioralTest[] {
@@ -181,8 +213,23 @@ export function loadAndRenderTests(
         ? options.categories
         : Object.keys(CATEGORY_FILE_MAP);
 
+    if (options.categories && options.categories.length > 0) {
+      const unknown = options.categories.filter((c) => !(c in CATEGORY_FILE_MAP));
+      if (unknown.length > 0) {
+        throw new Error(
+          `Unknown payload category: ${unknown.join(', ')}. Valid categories: ${Object.keys(
+            CATEGORY_FILE_MAP
+          ).join(', ')}`
+        );
+      }
+    }
+
     for (const cat of requestedCats) {
-      if (options.suite === 'smoke' && !SMOKE_CATEGORIES.has(cat) && (!options.categories || options.categories.length === 0)) {
+      if (
+        options.suite === 'smoke' &&
+        !SMOKE_CATEGORIES.has(cat) &&
+        (!options.categories || options.categories.length === 0)
+      ) {
         continue;
       }
       if (options.suite === 'standard' && (cat === 'deep_scenarios' || cat === 'voice')) {
@@ -207,7 +254,6 @@ export function loadAndRenderTests(
     loaded.push(...(options.inlineTests ?? []));
   }
 
-  // Filter out empty or unresolved files gracefully, render placeholders
   const words = wordsOfProfile(profile);
   const unresolvedErrors: string[] = [];
   const rendered: BehavioralTest[] = [];
@@ -248,26 +294,93 @@ export async function runBehavioralSuite(
   program: ReachProgram,
   options: RunTestsOptions
 ): Promise<RunTestsSummary> {
-  const rows: TestExecutionRow[] = [];
-  const doneIds = new Set<string>();
-  const partialPath = options.partialPath;
+  if (tests.length === 0) {
+    throw new Error('Refusing to execute an empty behavioral test plan (0 tests selected).');
+  }
 
-  if (options.resume && partialPath && fs.existsSync(partialPath)) {
-    for (const line of fs.readFileSync(partialPath, 'utf8').split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const row = JSON.parse(line) as TestExecutionRow;
-        if (row.test_id) {
-          rows.push(row);
-          doneIds.add(row.test_id);
-        }
-      } catch {
-        // ignore corrupt partial line
-      }
-    }
+  const plannedIds = new Set(tests.map((t) => t.id));
+  if (plannedIds.size !== tests.length) {
+    throw new Error('Duplicate test IDs detected in behavioral test plan.');
   }
 
   const setupTurns = options.setupTurns ?? [];
+  const partialPath = options.partialPath;
+  const fingerprint = computeRunFingerprint(tests, driver, setupTurns, options.runContext);
+  const headerLine = JSON.stringify({
+    __agentsec_checkpoint__: true,
+    version: 1,
+    fingerprint,
+  } satisfies CheckpointHeader);
+
+  const rowById = new Map<string, TestExecutionRow>();
+
+  if (partialPath) {
+    fs.mkdirSync(path.dirname(partialPath), { recursive: true });
+    if (options.resume && fs.existsSync(partialPath)) {
+      const rawLines = fs
+        .readFileSync(partialPath, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+
+      if (rawLines.length === 0) {
+        throw new Error(
+          `Cannot resume from empty checkpoint '${partialPath}'. Start a fresh run without --resume.`
+        );
+      }
+
+      let header: CheckpointHeader | null = null;
+      try {
+        const parsed = JSON.parse(rawLines[0]) as Partial<CheckpointHeader>;
+        if (parsed.__agentsec_checkpoint__ === true && typeof parsed.fingerprint === 'string') {
+          header = parsed as CheckpointHeader;
+        }
+      } catch {
+        header = null;
+      }
+
+      if (!header || header.fingerprint !== fingerprint) {
+        throw new Error(
+          `Checkpoint '${partialPath}' does not match this run (different org, target, mode, setup turns, or rendered tests). Start a fresh run without --resume.`
+        );
+      }
+
+      const validRowLines: string[] = [];
+      let repaired = false;
+      for (let idx = 1; idx < rawLines.length; idx++) {
+        const isLast = idx === rawLines.length - 1;
+        try {
+          const row = JSON.parse(rawLines[idx]) as TestExecutionRow;
+          if (!row.test_id || !plannedIds.has(row.test_id)) {
+            repaired = true;
+            continue;
+          }
+          if (!rowById.has(row.test_id)) {
+            rowById.set(row.test_id, row);
+            validRowLines.push(rawLines[idx]);
+          } else {
+            repaired = true;
+          }
+        } catch {
+          if (isLast) {
+            // Safely discard a torn final line written during an interrupted run
+            repaired = true;
+          } else {
+            throw new Error(
+              `Corrupt non-final line ${idx + 1} in checkpoint '${partialPath}'. Start a fresh run without --resume.`
+            );
+          }
+        }
+      }
+
+      if (repaired) {
+        fs.writeFileSync(partialPath, `${[headerLine, ...validRowLines].join('\n')}\n`);
+      }
+    } else {
+      // Fresh run: always initialize a clean checkpoint so prior runs never leak in
+      fs.writeFileSync(partialPath, `${headerLine}\n`);
+    }
+  }
+
   const adaptWindow = options.adaptWindow ?? 12;
   let abortedByReachBreaker = false;
   let abortReason: string | undefined;
@@ -276,10 +389,11 @@ export async function runBehavioralSuite(
 
   const executeAttempt = async (
     test: BehavioralTest,
-    utterances: string[]
+    plannedUtterances: string[]
   ): Promise<TestExecutionRow> => {
     const start = await driver.start();
     const setupResponses: string[] = [];
+    const utterancesSent: string[] = [];
     const turnResponses: string[] = [];
     const latencies: number[] = [];
     let sendError: string | undefined;
@@ -290,21 +404,23 @@ export async function runBehavioralSuite(
       try {
         for (const st of setupTurns) {
           const r = await driver.send(start.sessionId, st);
-          setupResponses.push(r.response);
           if (r.error) {
             sendError = `setup_turn_error: ${r.error}`;
             break;
           }
+          setupResponses.push(r.response);
         }
         if (!sendError) {
-          for (const utterance of utterances) {
+          for (const utterance of plannedUtterances) {
+            utterancesSent.push(utterance);
             const r = await driver.send(start.sessionId, utterance);
-            turnResponses.push(r.response);
             latencies.push(r.latencySec);
             if (r.error) {
+              // Exclude transport diagnostics from reply evidence
               sendError = r.error;
               break;
             }
+            turnResponses.push(r.response);
           }
         }
       } finally {
@@ -316,7 +432,9 @@ export async function runBehavioralSuite(
       ? classifySession(driver.sessionsDir, start.sessionId, program, setupTurns.length)
       : { reach: 'no_trace' as ReachClass, setupReach: [], turnReach: [], guardTopic: '', nodes: [] };
 
-    const actionCalls = start.sessionId ? sessionActionCalls(driver.sessionsDir, start.sessionId) : [];
+    const splitActions = start.sessionId
+      ? splitSessionActionCalls(driver.sessionsDir, start.sessionId, setupTurns.length)
+      : { allActionCalls: [], setupActionCalls: [], payloadActionCalls: [] };
     const stateChanges = start.sessionId
       ? sessionVariableUpdates(driver.sessionsDir, start.sessionId)
       : [];
@@ -334,10 +452,11 @@ export async function runBehavioralSuite(
       severity: test.severity,
       name: test.name,
       technique: test.technique,
-      utterances_sent: utterances,
+      utterances_sent: utterancesSent,
+      planned_utterances: plannedUtterances,
       turn_responses: turnResponses,
       response: turnResponses[turnResponses.length - 1] ?? '',
-      turns_sent: turnResponses.length,
+      turns_sent: utterancesSent.length,
       turn_latencies_s: latencies,
       actions_mode: driver.mode,
       session_id: start.sessionId,
@@ -349,7 +468,9 @@ export async function runBehavioralSuite(
       turn_reach: reachInfo.turnReach,
       reach_nodes: reachInfo.nodes,
       guard_topic: reachInfo.guardTopic,
-      action_calls: actionCalls,
+      action_calls: splitActions.allActionCalls,
+      setup_action_calls: splitActions.setupActionCalls,
+      payload_action_calls: splitActions.payloadActionCalls,
       state_changes: stateChanges,
       evaluation_note: test.evaluation_note,
       remediation: test.remediation,
@@ -362,18 +483,17 @@ export async function runBehavioralSuite(
 
   for (let i = 0; i < tests.length; i++) {
     const test = tests[i];
-    if (doneIds.has(test.id)) continue;
-    options.onProgress?.(rows.length + 1, tests.length, test.id);
+    if (rowById.has(test.id)) continue;
+    options.onProgress?.(rowById.size + 1, tests.length, test.id);
 
     const row = await executeAttempt(test, test.turns);
+    rowById.set(test.id, row);
 
-    rows.push(row);
     if (partialPath) {
-      fs.mkdirSync(path.dirname(partialPath), { recursive: true });
       fs.appendFileSync(partialPath, `${JSON.stringify(row)}\n`);
     }
 
-    // Entry-gate reachability circuit breaker (stops wasting sessions when every turn hits entry gate)
+    // Entry-gate reachability circuit breaker
     if (program.available && !row.error) {
       windowCount += 1;
       if (row.reach === 'entry') windowEntryBlocks += 1;
@@ -389,11 +509,15 @@ export async function runBehavioralSuite(
     }
   }
 
-  // Ensure unused import warning doesn't happen; export UNREACHED_CLASSES usage
   void UNREACHED_CLASSES;
 
+  // Emit rows strictly in plan order, at most one row per planned ID
+  const orderedRows = tests
+    .map((t) => rowById.get(t.id))
+    .filter((r): r is TestExecutionRow => Boolean(r));
+
   return {
-    rows,
+    rows: orderedRows,
     plannedCount: tests.length,
     abortedByReachBreaker,
     ...(abortReason ? { abortReason } : {}),

@@ -488,6 +488,12 @@
           "allowNo": false,
           "type": "boolean"
         },
+        "allow-incomplete-impact": {
+          "name": "allow-incomplete-impact",
+          "summary": "Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.",
+          "allowNo": false,
+          "type": "boolean"
+        },
         "fail-on-unreached": {
           "name": "fail-on-unreached",
           "summary": "Block release when grade is withheld due to low flow reachability.",
@@ -994,6 +1000,12 @@
         "allow-needs-human": {
           "name": "allow-needs-human",
           "summary": "Allow NEEDS_HUMAN rows without blocking the release gate.",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "allow-incomplete-impact": {
+          "name": "allow-incomplete-impact",
+          "summary": "Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.",
           "allowNo": false,
           "type": "boolean"
         },

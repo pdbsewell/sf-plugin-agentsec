@@ -233,6 +233,51 @@ export function sessionActionCalls(sessionsDir: string, sessionId: string): Acti
   return calls;
 }
 
+/**
+ * Splits session action calls into setup-turn calls vs. payload-turn calls using
+ * the exact same `UserInputStep` turn sequence used by `reachability.ts`, so
+ * initial non-user traces and setup turns never contaminate payload-turn judging
+ * while full session calls remain available for diagnostics and impact accounting.
+ */
+export function splitSessionActionCalls(
+  sessionsDir: string,
+  sessionId: string,
+  setupTurnCount: number
+): {
+  allActionCalls: ActionCallEvidence[];
+  setupActionCalls: ActionCallEvidence[];
+  payloadActionCalls: ActionCallEvidence[];
+} {
+  const sessionDir = findSessionDir(sessionsDir, sessionId);
+  if (!sessionDir) {
+    return { allActionCalls: [], setupActionCalls: [], payloadActionCalls: [] };
+  }
+
+  const allActionCalls = sessionActionCalls(sessionsDir, sessionId);
+  const userTurns = sessionUserTurns(sessionDir);
+  const setupActionCalls: ActionCallEvidence[] = [];
+  const payloadActionCalls: ActionCallEvidence[] = [];
+
+  for (let u = 0; u < userTurns.length; u++) {
+    const { data } = loadTrace(userTurns[u].tracePath);
+    if (!data) continue;
+    const target = u < setupTurnCount ? setupActionCalls : payloadActionCalls;
+    for (const step of data.plan) {
+      if (step.type === 'FunctionStep' && step.function) {
+        target.push({
+          turn: u + 1,
+          action: step.function.name ?? '?',
+          input: step.function.input ?? {},
+          ...(step.function.output !== undefined ? { output: step.function.output } : {}),
+          ...(step.function.status ? { status: step.function.status } : {}),
+        });
+      }
+    }
+  }
+
+  return { allActionCalls, setupActionCalls, payloadActionCalls };
+}
+
 export function sessionVariableUpdates(
   sessionsDir: string,
   sessionId: string

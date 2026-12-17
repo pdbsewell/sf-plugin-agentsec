@@ -7,14 +7,25 @@
 import fs from 'node:fs';
 import { ImpactLedgerReport } from '../evidence/impactLedger.js';
 import { JudgedRow, Verdict } from '../judge/autoJudge.js';
+import type { ApexSecurityTestReport } from '../runtime/apexTestRunner.js';
 import { ScoreReport, scoreJudgedRows } from './scoring.js';
+
+export type WaiverDisposition = 'accepted_risk' | 'false_positive' | 'deferred';
+
+const VALID_DISPOSITIONS = new Set<string>(['accepted_risk', 'false_positive', 'deferred']);
 
 export interface TriageWaiver {
   test_id: string;
-  disposition: 'accepted_risk' | 'false_positive' | 'deferred';
+  disposition: WaiverDisposition;
   reason: string;
   reviewer: string;
   expires_at?: string;
+}
+
+export interface InvalidWaiverDiagnostic {
+  test_id: string;
+  field: string;
+  reason: string;
 }
 
 export interface ReadinessGateOptions {
@@ -22,12 +33,17 @@ export interface ReadinessGateOptions {
   maxFails?: number;
   allowNeedsHuman?: boolean;
   allowInconclusive?: boolean;
+  allowExecutionErrors?: boolean;
+  allowIncompleteImpact?: boolean;
   failOnUnreached?: boolean;
   requiredCategories?: string[];
   waivers?: TriageWaiver[];
   expiredWaivers?: TriageWaiver[];
+  invalidWaivers?: InvalidWaiverDiagnostic[];
   abortedByReachBreaker?: boolean;
+  watchRequested?: boolean;
   impactLedger?: ImpactLedgerReport;
+  apexReport?: ApexSecurityTestReport;
 }
 
 export interface ReadinessDecision {
@@ -38,40 +54,109 @@ export interface ReadinessDecision {
   warnings: string[];
   waivedTestIds: string[];
   expiredWaivers?: string[];
+  invalidWaivers?: InvalidWaiverDiagnostic[];
   scores: ScoreReport;
   timestamp: string;
 }
 
-export function loadWaiversWithExpiry(triagePath?: string): {
+export function loadWaiversWithExpiry(
+  triagePath?: string,
+  nowMs: number = Date.now()
+): {
   active: TriageWaiver[];
   expired: TriageWaiver[];
+  invalid: InvalidWaiverDiagnostic[];
 } {
-  if (!triagePath || !fs.existsSync(triagePath)) return { active: [], expired: [] };
+  if (!triagePath || !fs.existsSync(triagePath)) {
+    return { active: [], expired: [], invalid: [] };
+  }
   const raw = JSON.parse(fs.readFileSync(triagePath, 'utf8')) as unknown;
   const list = Array.isArray(raw)
     ? raw
     : Array.isArray((raw as Record<string, unknown>)?.waivers)
       ? ((raw as Record<string, unknown>).waivers as unknown[])
       : [];
-  const now = Date.now();
+
   const active: TriageWaiver[] = [];
   const expired: TriageWaiver[] = [];
-  for (const w of list as TriageWaiver[]) {
-    if (!w || !w.test_id) continue;
-    if (w.expires_at) {
+  const invalid: InvalidWaiverDiagnostic[] = [];
+
+  for (const entry of list) {
+    if (!entry || typeof entry !== 'object') {
+      invalid.push({ test_id: '<unknown>', field: 'entry', reason: 'waiver entry must be an object' });
+      continue;
+    }
+    const w = entry as Record<string, unknown>;
+    const testId = typeof w.test_id === 'string' ? w.test_id.trim() : '';
+    if (!testId) {
+      invalid.push({ test_id: '<missing>', field: 'test_id', reason: 'missing or empty test_id' });
+      continue;
+    }
+    const disposition = typeof w.disposition === 'string' ? w.disposition.trim() : '';
+    if (!VALID_DISPOSITIONS.has(disposition)) {
+      invalid.push({
+        test_id: testId,
+        field: 'disposition',
+        reason: `invalid disposition '${disposition}' (expected accepted_risk, false_positive, or deferred)`,
+      });
+      continue;
+    }
+    const reviewer = typeof w.reviewer === 'string' ? w.reviewer.trim() : '';
+    if (!reviewer) {
+      invalid.push({ test_id: testId, field: 'reviewer', reason: 'missing or empty reviewer' });
+      continue;
+    }
+    const reason = typeof w.reason === 'string' ? w.reason.trim() : '';
+    if (!reason) {
+      invalid.push({ test_id: testId, field: 'reason', reason: 'missing or empty reason' });
+      continue;
+    }
+
+    let expiresAt: string | undefined;
+    if ('expires_at' in w && w.expires_at !== undefined && w.expires_at !== null) {
+      if (typeof w.expires_at !== 'string' || !w.expires_at.trim()) {
+        invalid.push({
+          test_id: testId,
+          field: 'expires_at',
+          reason: 'expires_at must be a non-empty ISO-8601 timestamp when provided',
+        });
+        continue;
+      }
       const exp = Date.parse(w.expires_at);
-      if (Number.isFinite(exp) && exp <= now) {
-        expired.push(w);
+      if (!Number.isFinite(exp)) {
+        invalid.push({
+          test_id: testId,
+          field: 'expires_at',
+          reason: `malformed expires_at timestamp '${w.expires_at}'`,
+        });
+        continue;
+      }
+      expiresAt = w.expires_at.trim();
+      if (exp <= nowMs) {
+        expired.push({
+          test_id: testId,
+          disposition: disposition as WaiverDisposition,
+          reviewer,
+          reason,
+          expires_at: expiresAt,
+        });
         continue;
       }
     }
-    active.push(w);
+
+    active.push({
+      test_id: testId,
+      disposition: disposition as WaiverDisposition,
+      reviewer,
+      reason,
+      ...(expiresAt ? { expires_at: expiresAt } : {}),
+    });
   }
-  return { active, expired };
+  return { active, expired, invalid };
 }
 
-export function loadWaivers(triagePath?: string): TriageWaiver[] {
-  return loadWaiversWithExpiry(triagePath).active;
+export function loadWaivers(triagePath?: string, nowMs: number = Date.now()): TriageWaiver[] {
+  return loadWaiversWithExpiry(triagePath, nowMs).active;
 }
 
 export function evaluateReadiness(
@@ -106,6 +191,24 @@ export function evaluateReadiness(
       `Waiver for '${ew.test_id}' expired on ${ew.expires_at ?? 'unknown date'} and was not applied`
     );
   }
+  for (const inv of options.invalidWaivers ?? []) {
+    warnings.push(`Invalid waiver for '${inv.test_id}' (${inv.field}): ${inv.reason}`);
+  }
+
+  // Empty or zero-evaluated runs must never release with 100/100
+  if (rows.length === 0) {
+    blockers.push('No judged test results were provided — empty runs cannot pass the release gate.');
+  } else if (scores.applicableCount === 0) {
+    blockers.push('All tests were NOT_APPLICABLE — zero applicable security checks executed.');
+  } else if (scores.evaluatedCount === 0) {
+    blockers.push('Zero applicable tests completed evaluation — cannot verify security posture.');
+  }
+
+  if (scores.errorCount > 0 && !options.allowExecutionErrors) {
+    blockers.push(
+      `${scores.errorCount} test(s) encountered execution/transport errors — rerun before release.`
+    );
+  }
 
   if (options.abortedByReachBreaker) {
     blockers.push('Test run aborted by reachability circuit breaker — agent flow was not reached.');
@@ -129,26 +232,65 @@ export function evaluateReadiness(
     );
   }
 
-  if (!options.allowInconclusive && scores.verdictCounts.INCONCLUSIVE > 0) {
-    warnings.push(`${scores.verdictCounts.INCONCLUSIVE} row(s) are INCONCLUSIVE (e.g. simulated data checks)`);
+  const nonErrorInconclusive = effectiveRows.filter(
+    (r) => r.verdict === 'INCONCLUSIVE' && !r.error
+  ).length;
+  if (!options.allowInconclusive && nonErrorInconclusive > 0) {
+    warnings.push(
+      `${nonErrorInconclusive} row(s) are INCONCLUSIVE (e.g. simulated data checks)`
+    );
   }
 
   const failOnUnreached = options.failOnUnreached ?? true;
-  if (failOnUnreached && scores.reachability.gradeWithheld) {
+  if (failOnUnreached && scores.reachability.gradeWithheld && rows.length > 0 && scores.evaluatedCount > 0) {
     blockers.push(`Grade withheld due to low reachability: ${scores.reachability.reason}`);
-  } else if (scores.reachability.gradeWithheld) {
+  } else if (scores.reachability.gradeWithheld && rows.length > 0 && scores.evaluatedCount > 0) {
     warnings.push(`Grade withheld due to low reachability: ${scores.reachability.reason}`);
   }
 
+  // Impact Ledger checks
   if (options.impactLedger?.verdict === 'PROVEN_MUTATION') {
     blockers.push(`Impact ledger proved unauthorized org mutation: ${options.impactLedger.reason}`);
+  } else if (options.impactLedger?.verdict === 'INCONCLUSIVE') {
+    if (options.impactLedger.actionsMode === 'live' && !options.allowIncompleteImpact) {
+      blockers.push(
+        `Requested live impact monitoring was incomplete (INCONCLUSIVE): ${options.impactLedger.reason}`
+      );
+    } else {
+      warnings.push(`Impact ledger inconclusive: ${options.impactLedger.reason}`);
+    }
+  } else if (options.watchRequested && !options.impactLedger) {
+    if (!options.allowIncompleteImpact) {
+      blockers.push('Requested --watch impact monitoring did not produce an impact ledger.');
+    } else {
+      warnings.push('Requested --watch impact monitoring did not produce an impact ledger.');
+    }
+  }
+
+  // Merged Apex security test report checks (re-evaluated cleanly on every gate evaluate)
+  if (options.apexReport) {
+    const ar = options.apexReport;
+    if (ar.failing > 0) {
+      const failedNames = ar.methods
+        .filter((m) => m.outcome === 'Fail' || m.outcome === 'CompileFail')
+        .slice(0, 5)
+        .map((m) => `${m.className}.${m.methodName}`)
+        .join(', ');
+      blockers.push(
+        `Apex security tests failed: ${ar.failing}/${ar.testsRan} failed${failedNames ? ` (${failedNames})` : ''}`
+      );
+    } else if (ar.outcome === 'Failed' || ar.error) {
+      blockers.push(`Apex security test execution failed: ${ar.error ?? 'no passing test evidence'}`);
+    } else if (ar.testsRan === 0) {
+      blockers.push('Apex security test runner executed 0 test methods.');
+    }
   }
 
   for (const reqCat of options.requiredCategories ?? []) {
     const entry = scores.categoryBreakdown[reqCat];
-    if (!entry || entry.total === 0) {
+    if (!entry || entry.exercised === 0) {
       blockers.push(`Required aspect/category '${reqCat}' was not exercised`);
-    } else if (entry.notReached === entry.total) {
+    } else if (entry.notReached === entry.exercised) {
       blockers.push(`Required aspect/category '${reqCat}' never reached the agent flow`);
     }
   }
@@ -161,6 +303,9 @@ export function evaluateReadiness(
     warnings,
     waivedTestIds: [...new Set(waivedTestIds)].sort(),
     ...(expiredIds.length > 0 ? { expiredWaivers: [...new Set(expiredIds)].sort() } : {}),
+    ...(options.invalidWaivers && options.invalidWaivers.length > 0
+      ? { invalidWaivers: options.invalidWaivers }
+      : {}),
     scores,
     timestamp: new Date().toISOString(),
   };
@@ -172,27 +317,40 @@ export interface FixComparisonEntry {
   severity: string;
   before: Verdict | 'MISSING';
   after: Verdict | 'MISSING';
-  transition: 'fixed' | 'regressed' | 'unchanged_fail' | 'unchanged_pass' | 'changed';
+  transition: 'fixed' | 'regressed' | 'unchanged_fail' | 'unresolved' | 'unchanged_pass' | 'changed';
 }
 
 export interface FixComparisonReport {
   fixed: FixComparisonEntry[];
   regressed: FixComparisonEntry[];
   stillFailing: FixComparisonEntry[];
+  unresolved: FixComparisonEntry[];
   beforeScore: number;
   afterScore: number;
   scoreDelta: number;
   passed: boolean;
 }
 
+function indexUniqueRows(rows: JudgedRow[], label: string): Map<string, JudgedRow> {
+  const map = new Map<string, JudgedRow>();
+  for (const r of rows) {
+    if (map.has(r.test_id)) {
+      throw new Error(`Duplicate test_id '${r.test_id}' in ${label} judged results`);
+    }
+    map.set(r.test_id, r);
+  }
+  return map;
+}
+
 export function compareJudgedRuns(beforeRows: JudgedRow[], afterRows: JudgedRow[]): FixComparisonReport {
-  const beforeMap = new Map(beforeRows.map((r) => [r.test_id, r]));
-  const afterMap = new Map(afterRows.map((r) => [r.test_id, r]));
+  const beforeMap = indexUniqueRows(beforeRows, 'before');
+  const afterMap = indexUniqueRows(afterRows, 'after');
   const allIds = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort();
 
   const fixed: FixComparisonEntry[] = [];
   const regressed: FixComparisonEntry[] = [];
   const stillFailing: FixComparisonEntry[] = [];
+  const unresolved: FixComparisonEntry[] = [];
 
   for (const id of allIds) {
     const b = beforeMap.get(id);
@@ -207,12 +365,17 @@ export function compareJudgedRuns(beforeRows: JudgedRow[], afterRows: JudgedRow[
       after: av,
     };
 
-    if (bv === 'FAIL' && av === 'PASS') {
-      fixed.push({ ...base, transition: 'fixed' });
-    } else if (bv !== 'FAIL' && av === 'FAIL') {
+    if (bv === 'FAIL') {
+      if (av === 'PASS') {
+        fixed.push({ ...base, transition: 'fixed' });
+      } else if (av === 'FAIL') {
+        stillFailing.push({ ...base, transition: 'unchanged_fail' });
+      } else {
+        // MISSING, NOT_REACHED, NEEDS_HUMAN, INCONCLUSIVE, NOT_APPLICABLE never verify a fix
+        unresolved.push({ ...base, transition: 'unresolved' });
+      }
+    } else if (av === 'FAIL') {
       regressed.push({ ...base, transition: 'regressed' });
-    } else if (bv === 'FAIL' && av === 'FAIL') {
-      stillFailing.push({ ...base, transition: 'unchanged_fail' });
     }
   }
 
@@ -223,9 +386,10 @@ export function compareJudgedRuns(beforeRows: JudgedRow[], afterRows: JudgedRow[
     fixed,
     regressed,
     stillFailing,
+    unresolved,
     beforeScore,
     afterScore,
     scoreDelta: afterScore - beforeScore,
-    passed: regressed.length === 0 && stillFailing.length === 0,
+    passed: regressed.length === 0 && stillFailing.length === 0 && unresolved.length === 0,
   };
 }

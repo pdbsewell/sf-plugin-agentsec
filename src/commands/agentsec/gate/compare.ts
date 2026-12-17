@@ -38,9 +38,14 @@ export default class AgentsecGateCompare extends SfCommand<FixComparisonReport> 
           report.scoreDelta
         }) | Fixed: ${report.fixed.length} | Regressed: ${report.regressed.length} | Still Failing: ${
           report.stillFailing.length
-        }`
+        } | Unresolved: ${report.unresolved.length}`
       );
-      const notable = [...report.regressed, ...report.stillFailing, ...report.fixed];
+      const notable = [
+        ...report.regressed,
+        ...report.stillFailing,
+        ...report.unresolved,
+        ...report.fixed,
+      ];
       if (notable.length > 0) {
         this.table({
           data: notable.map((e) => ({

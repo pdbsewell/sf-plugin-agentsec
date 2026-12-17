@@ -116,6 +116,10 @@ Maximum allowed FAIL count for RELEASE decision (default: 0).
 
 Allow NEEDS_HUMAN rows without blocking the release gate.
 
+# flags.allow-incomplete-impact.summary
+
+Do not block live release gates when requested --watch impact monitoring returns INCONCLUSIVE.
+
 # flags.fail-on-unreached.summary
 
 Block the release gate when the grade is withheld due to low flow reachability.

@@ -139,7 +139,7 @@ export default class AgentsecTestApex extends SfCommand<ApexSecurityTestReport> 
       }
     }
 
-    if (report.outcome === 'Failed') {
+    if (report.outcome !== 'Passed') {
       process.exitCode = 1;
     }
 
