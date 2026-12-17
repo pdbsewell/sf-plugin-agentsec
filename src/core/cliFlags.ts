@@ -2,6 +2,8 @@
  * Shared CLI flag definitions and usage-error helper (exit code 2).
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import { SfError } from '@salesforce/core';
 import { Flags } from '@salesforce/sf-plugins-core';
 
@@ -14,6 +16,48 @@ export function projectDirFlag(summary: string) {
     noCacheDefault: true,
     summary,
   });
+}
+
+/**
+ * Shared `--no-prompt` / `-y` / `--yes` flag for suppressing interactive
+ * confirmation prompts in headless/CI invocations.
+ */
+export function noPromptFlag(summary: string) {
+  return Flags.boolean({
+    char: 'y',
+    aliases: ['yes'],
+    default: false,
+    summary,
+  });
+}
+
+/**
+ * Opt-in `--risk-report <path>` flag to emit a plain-English Markdown risk report.
+ */
+export function riskReportFlag(summary: string) {
+  return Flags.string({
+    summary,
+  });
+}
+
+/**
+ * Opt-in `--remediation-prompt <path>` flag to emit a coding-agent remediation prompt (.md).
+ */
+export function remediationPromptFlag(summary: string) {
+  return Flags.string({
+    summary,
+  });
+}
+
+/**
+ * Writes a Markdown file to `targetPath`, creating parent directories automatically,
+ * and returns the resolved absolute path.
+ */
+export function writeMarkdownOutput(targetPath: string, content: string): string {
+  const resolved = path.resolve(targetPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  fs.writeFileSync(resolved, content, 'utf8');
+  return resolved;
 }
 
 /**
