@@ -4,15 +4,30 @@ import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import { auditChannelInventory } from '../../auditors/channelInventory.js';
 import { auditCrossAgentPermissions } from '../../auditors/crossAgentPermissions.js';
+import {
+  auditDataCloudAdminPermissions,
+  auditDataSpaceBoundaries,
+  DataCloudAdminCapability,
+} from '../../auditors/dataCloudAccess.js';
+import { auditFlowAccessInDir } from '../../auditors/flowAccess.js';
 import { checkFsm } from '../../auditors/fsmChecker.js';
 import { auditOrgPosture } from '../../auditors/orgPosture.js';
+import { auditSensitiveFieldAccess } from '../../auditors/sensitiveFieldAccess.js';
 import { auditAgentScriptFile } from '../../auditors/staticAgentScript.js';
 import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram } from '../../core/agentProgram.js';
-import { projectDirFlag } from '../../core/cliFlags.js';
+import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
+import {
+  projectDirFlag,
+  remediationPromptFlag,
+  riskReportFlag,
+  writeMarkdownOutput,
+} from '../../core/cliFlags.js';
 import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
+import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
+import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { toSarif } from '../../formatters/sarif.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
 import {
@@ -42,6 +57,8 @@ export interface SweepResult {
   timestamp: string;
   heatmap: HeatmapRow[];
   audit: AuditResult;
+  riskReportPath?: string;
+  remediationPromptPath?: string;
 }
 
 export default class AgentsecSweep extends SfCommand<SweepResult> {
@@ -76,6 +93,10 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
     'output-dir': Flags.string({
       summary: messages.getMessage('flags.output-dir.summary'),
     }),
+    'risk-report': riskReportFlag(messages.getMessage('flags.risk-report.summary')),
+    'remediation-prompt': remediationPromptFlag(
+      messages.getMessage('flags.remediation-prompt.summary')
+    ),
   };
 
   public async run(): Promise<SweepResult> {
@@ -157,9 +178,15 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       // 2. Shared Apex & Flow audit
       setProgress('Scanning Apex classes & Flows...');
       const apexRes = auditApexAndFlowsInDir(projectDir, { includeTests });
+      const flowAccess = auditFlowAccessInDir(projectDir);
+      gaps.push(...flowAccess.gaps);
       if (apexRes.classesScanned > 0 || apexRes.flowsScanned > 0) inspectedAnything = true;
       totalSuppressed += apexRes.suppressedCount;
-      const apexFiltered = applyConfigFilters(apexRes.findings, projectCfg, projectDir);
+      const apexFiltered = applyConfigFilters(
+        [...apexRes.findings, ...flowAccess.findings],
+        projectCfg,
+        projectDir
+      );
       const apexFindings = apexFiltered.findings;
       totalSuppressed += apexFiltered.suppressedCount;
       findings.push(...apexFindings);
@@ -180,13 +207,40 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         inspectedAnything = true;
         orgClient = new SfOrgClient(org.getConnection(), orgUsername ?? 'unknown');
         setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
+        const secCtx = await buildAgentSecurityContext(orgClient);
+        const agentSec = projectCfg.agentSecurity;
         const orgRes = await auditOrgPosture(orgClient);
         const xaRes = await auditCrossAgentPermissions(orgClient);
-        const orgFiltered = applyConfigFilters([...orgRes.findings, ...xaRes.findings], projectCfg, projectDir);
+        const dcRes = await auditDataCloudAdminPermissions(orgClient, {
+          context: secCtx,
+          allowedAdminCapabilities: agentSec?.allowedAdminCapabilities as
+            | DataCloudAdminCapability[]
+            | undefined,
+        });
+        const dsRes = await auditDataSpaceBoundaries(orgClient, {
+          context: secCtx,
+          allowedDataSpaces: agentSec?.allowedDataSpaces,
+        });
+        const sfaRes = await auditSensitiveFieldAccess(orgClient, {
+          context: secCtx,
+          sensitiveClassifications: agentSec?.sensitiveClassifications,
+          allowedSensitiveFields: agentSec?.allowedSensitiveFields,
+        });
+        const orgFiltered = applyConfigFilters(
+          [
+            ...orgRes.findings,
+            ...xaRes.findings,
+            ...dcRes.findings,
+            ...dsRes.findings,
+            ...sfaRes.findings,
+          ],
+          projectCfg,
+          projectDir
+        );
         const orgFindings = orgFiltered.findings;
         totalSuppressed += orgFiltered.suppressedCount;
         findings.push(...orgFindings);
-        gaps.push(...orgRes.gaps, ...xaRes.gaps);
+        gaps.push(...orgRes.gaps, ...xaRes.gaps, ...dcRes.gaps, ...dsRes.gaps, ...sfaRes.gaps);
         const orgSum = summarizeFindings(orgFindings, [], failOn);
         heatmap.push({
           scope: `org+permissions (${orgClient.username})`,
@@ -202,7 +256,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       }
 
       setProgress('Auditing channels...');
-      const chRes = await auditChannelInventory(projectDir, targetNames, orgClient);
+      const chRes = await auditChannelInventory(projectDir, targetNames, orgClient, {
+        publicActions: projectCfg.agentSecurity?.publicActions,
+      });
       const chFiltered = applyConfigFilters(chRes.findings, projectCfg, projectDir);
       const chFindings = chFiltered.findings;
       totalSuppressed += chFiltered.suppressedCount;
@@ -247,6 +303,19 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       fs.writeFileSync(path.join(outDir, 'sweep.sarif'), JSON.stringify(toSarif(audit, projectDir), null, 2));
     }
 
+    const riskReportPath = flags['risk-report']
+      ? writeMarkdownOutput(flags['risk-report'], toPlainEnglishRiskReport(audit, projectDir))
+      : undefined;
+    const remediationPromptPath = flags['remediation-prompt']
+      ? writeMarkdownOutput(
+          flags['remediation-prompt'],
+          toAuditRemediationPrompt(audit, {
+            projectDir,
+            verifyCommand: `sf agentsec sweep --project-dir .${orgUsername ? ` -o ${orgUsername}` : ''} --fail-on ${failOn}`,
+          })
+        )
+      : undefined;
+
     if (!this.jsonEnabled()) {
       this.styledHeader(`Agentforce Security Posture Sweep: ${path.basename(projectDir)}`);
       this.table({
@@ -270,6 +339,12 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
           ` | gate=${totalSummary.status} (fail-on=${failOn})`
       );
+      if (riskReportPath) {
+        this.log(`Plain-English risk report written to: ${riskReportPath}`);
+      }
+      if (remediationPromptPath) {
+        this.log(`Coding-agent remediation prompt written to: ${remediationPromptPath}`);
+      }
       if (skippedBundles.length > 0) {
         this.log(
           `Skipped ${skippedBundles.length} older versioned bundle(s): ${skippedBundles.slice(0, 6).join(', ')}${
@@ -289,6 +364,8 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       timestamp: audit.timestamp,
       heatmap,
       audit,
+      ...(riskReportPath ? { riskReportPath } : {}),
+      ...(remediationPromptPath ? { remediationPromptPath } : {}),
     };
   }
 }

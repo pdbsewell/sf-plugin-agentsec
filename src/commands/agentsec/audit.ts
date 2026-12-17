@@ -5,15 +5,31 @@ import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import yaml from 'js-yaml';
 import { auditChannelInventory } from '../../auditors/channelInventory.js';
 import { auditCrossAgentPermissions } from '../../auditors/crossAgentPermissions.js';
+import {
+  auditDataCloudAdminPermissions,
+  auditDataSpaceBoundaries,
+  DataCloudAdminCapability,
+} from '../../auditors/dataCloudAccess.js';
+import { auditFlowAccessInDir } from '../../auditors/flowAccess.js';
 import { checkFsm } from '../../auditors/fsmChecker.js';
 import { auditOrgPosture } from '../../auditors/orgPosture.js';
+import { auditSensitiveFieldAccess } from '../../auditors/sensitiveFieldAccess.js';
 import { auditAgentScriptFile } from '../../auditors/staticAgentScript.js';
 import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAgentFile, findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../core/agentProgram.js';
-import { projectDirFlag, usageError } from '../../core/cliFlags.js';
+import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
+import {
+  projectDirFlag,
+  remediationPromptFlag,
+  riskReportFlag,
+  usageError,
+  writeMarkdownOutput,
+} from '../../core/cliFlags.js';
 import { applyConfigFilters, loadProjectConfig } from '../../core/config.js';
+import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
+import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { toSarif } from '../../formatters/sarif.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
 import {
@@ -117,6 +133,10 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
     'emit-dyn-payloads': Flags.string({
       summary: messages.getMessage('flags.emit-dyn-payloads.summary'),
     }),
+    'risk-report': riskReportFlag(messages.getMessage('flags.risk-report.summary')),
+    'remediation-prompt': remediationPromptFlag(
+      messages.getMessage('flags.remediation-prompt.summary')
+    ),
   };
 
   public async run(): Promise<AuditResult> {
@@ -239,7 +259,9 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         checksRun.push('apex');
         setProgress('Scanning Apex classes & Flows...');
         const res = auditApexAndFlowsInDir(apexDir, { includeTests });
-        findings.push(...res.findings);
+        const flowAccess = auditFlowAccessInDir(apexDir);
+        findings.push(...res.findings, ...flowAccess.findings);
+        gaps.push(...flowAccess.gaps);
         dynPayloads.push(...res.dynPayloads);
         inlineSuppressedCount += res.suppressedCount;
         if (res.classesScanned > 0 || res.flowsScanned > 0) {
@@ -311,10 +333,33 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
           checksRun.push('org');
           inspectedAnything = true;
           setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
+          const secCtx = await buildAgentSecurityContext(orgClient);
+          const agentSec = projectCfg.agentSecurity;
           const res = await auditOrgPosture(orgClient);
           const xa = await auditCrossAgentPermissions(orgClient);
-          findings.push(...res.findings, ...xa.findings);
-          gaps.push(...res.gaps, ...xa.gaps);
+          const dc = await auditDataCloudAdminPermissions(orgClient, {
+            context: secCtx,
+            allowedAdminCapabilities: agentSec?.allowedAdminCapabilities as
+              | DataCloudAdminCapability[]
+              | undefined,
+          });
+          const ds = await auditDataSpaceBoundaries(orgClient, {
+            context: secCtx,
+            allowedDataSpaces: agentSec?.allowedDataSpaces,
+          });
+          const sfa = await auditSensitiveFieldAccess(orgClient, {
+            context: secCtx,
+            sensitiveClassifications: agentSec?.sensitiveClassifications,
+            allowedSensitiveFields: agentSec?.allowedSensitiveFields,
+          });
+          findings.push(
+            ...res.findings,
+            ...xa.findings,
+            ...dc.findings,
+            ...ds.findings,
+            ...sfa.findings
+          );
+          gaps.push(...res.gaps, ...xa.gaps, ...dc.gaps, ...ds.gaps, ...sfa.gaps);
         } else {
           gaps.push({
             layer: 'org',
@@ -327,7 +372,10 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       if (requestedLayers.includes('channels')) {
         checksRun.push('channels');
         setProgress('Inspecting channel inventory...');
-        const res = await auditChannelInventory(projectDir, targetNames, orgClient);
+        const res = await auditChannelInventory(projectDir, targetNames, orgClient, {
+          agentModels: bundles.map((b) => ({ name: b.name, model: b.model })),
+          publicActions: projectCfg.agentSecurity?.publicActions,
+        });
         if (res.channels.length > 0 || res.embeddedConfigs.length > 0 || res.localInvocations.length > 0) {
           inspectedAnything = true;
         }
@@ -382,6 +430,20 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       fs.writeFileSync(dynPath, yaml.dump(doc, { lineWidth: 1000, noRefs: true }));
     }
 
+    // Emit opt-in plain-English risk report and/or coding-agent remediation prompt
+    const riskReportPath = flags['risk-report']
+      ? writeMarkdownOutput(flags['risk-report'], toPlainEnglishRiskReport(result, projectDir))
+      : undefined;
+    const remediationPromptPath = flags['remediation-prompt']
+      ? writeMarkdownOutput(
+          flags['remediation-prompt'],
+          toAuditRemediationPrompt(result, { projectDir })
+        )
+      : undefined;
+
+    if (riskReportPath) result.riskReportPath = riskReportPath;
+    if (remediationPromptPath) result.remediationPromptPath = remediationPromptPath;
+
     // Render output (when not in --json mode)
     if (!this.jsonEnabled()) {
       if (flags.format === 'sarif') {
@@ -419,6 +481,12 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
             (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
             ` | gate=${summary.status} (fail-on=${failOn})`
         );
+        if (riskReportPath) {
+          this.log(`Plain-English risk report written to: ${riskReportPath}`);
+        }
+        if (remediationPromptPath) {
+          this.log(`Coding-agent remediation prompt written to: ${remediationPromptPath}`);
+        }
         if (skippedBundles.length > 0) {
           this.log(
             `Skipped ${skippedBundles.length} older versioned bundle(s): ${skippedBundles.slice(0, 6).join(', ')}${

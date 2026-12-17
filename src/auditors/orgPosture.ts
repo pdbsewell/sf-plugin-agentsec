@@ -7,11 +7,19 @@
 import { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
 import { AuditGap, Finding } from '../types.js';
 
-const DANGEROUS_PS_FIELDS = [
+const CORE_DANGEROUS_PS_FIELDS = [
   'PermissionsModifyAllData',
   'PermissionsViewAllData',
   'PermissionsAuthorApex',
   'PermissionsApiEnabled',
+] as const;
+
+const EXTENDED_DANGEROUS_PS_FIELDS = [
+  'PermissionsManageUsers',
+  'PermissionsBulkApiHardDelete',
+  'PermissionsExportReport',
+  'PermissionsViewSetup',
+  'PermissionsUseAnyApiClient',
 ] as const;
 
 function inList(ids: string[]): string {
@@ -93,11 +101,22 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   }
 
   // 2. Rules A1 & A3: Dangerous PermissionSet grants on Einstein Agent User
+  let psAvailableFields = new Set<string>();
+  try {
+    psAvailableFields = await client.describeFields('PermissionSet', false);
+  } catch {
+    // Fall back to core fields when describe is unavailable
+  }
+  const selectedPsFields: string[] = [
+    ...CORE_DANGEROUS_PS_FIELDS,
+    ...EXTENDED_DANGEROUS_PS_FIELDS.filter((f) => psAvailableFields.has(f)),
+  ];
+
   const psa = await safeSoql(
     'running_user_perms',
-    `SELECT Assignee.Username, PermissionSetId, PermissionSet.Label, ${DANGEROUS_PS_FIELDS.map(
-      (f) => `PermissionSet.${f}`
-    ).join(', ')} FROM PermissionSetAssignment WHERE Assignee.Profile.Name = 'Einstein Agent User'`
+    `SELECT Assignee.Username, PermissionSetId, PermissionSet.Label, ${selectedPsFields
+      .map((f) => `PermissionSet.${f}`)
+      .join(', ')} FROM PermissionSetAssignment WHERE Assignee.Profile.Name = 'Einstein Agent User'`
   );
 
   const agentPsIds = new Set<string>();
@@ -108,21 +127,29 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     const username = nestedStr(row, 'Assignee', 'Username') || 'Einstein Agent User';
     const psLabel = String(ps.Label ?? psId);
 
-    const hasModifyAll = Boolean(ps.PermissionsModifyAllData);
-    const hasViewAll = Boolean(ps.PermissionsViewAllData);
-    if (hasModifyAll || hasViewAll) {
-      const perms = [hasModifyAll ? 'ModifyAllData' : '', hasViewAll ? 'ViewAllData' : '']
-        .filter(Boolean)
-        .join(', ');
+    const criticalPerms = [
+      ps.PermissionsModifyAllData ? 'ModifyAllData' : '',
+      ps.PermissionsViewAllData ? 'ViewAllData' : '',
+      ps.PermissionsManageUsers ? 'ManageUsers' : '',
+      ps.PermissionsBulkApiHardDelete ? 'BulkApiHardDelete' : '',
+    ].filter(Boolean);
+    const highSysPerms = [
+      ps.PermissionsExportReport ? 'ExportReport' : '',
+      ps.PermissionsViewSetup ? 'ViewSetup' : '',
+      ps.PermissionsUseAnyApiClient ? 'UseAnyApiClient' : '',
+    ].filter(Boolean);
+
+    if (criticalPerms.length > 0 || highSysPerms.length > 0) {
+      const perms = [...criticalPerms, ...highSysPerms].join(', ');
       findings.push({
         ruleId: 'ORG-A1',
         layer: 'org',
-        severity: 'critical',
+        severity: criticalPerms.length > 0 ? 'critical' : 'high',
         title: `Agent running user has ${perms} via '${psLabel}'`,
         location: `org:${client.username}/PermissionSet/${psLabel}`,
         evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}`,
         remediation:
-          'Strip ModifyAllData and ViewAllData from the Einstein Agent User; grant only the specific objects/fields required by agent actions.',
+          'Strip privileged system permissions (ModifyAllData, ViewAllData, ManageUsers, BulkApiHardDelete, ExportReport, ViewSetup, UseAnyApiClient) from the Einstein Agent User; grant only the specific objects/fields required by agent actions.',
         metadata: { username, permissionSet: psLabel, perms },
       });
     }
@@ -218,13 +245,18 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   }
 
   const guestPsIdSet = new Set<string>();
+  const guestApiEnabledSources = new Set<string>();
   try {
     const guestPsa = await client.query(
-      "SELECT PermissionSetId FROM PermissionSetAssignment WHERE Assignee.UserType = 'Guest' AND Assignee.IsActive = true"
+      "SELECT PermissionSetId, PermissionSet.Label, PermissionSet.PermissionsApiEnabled FROM PermissionSetAssignment WHERE Assignee.UserType = 'Guest' AND Assignee.IsActive = true"
     );
     for (const r of guestPsa) {
       const psId = String(r.PermissionSetId ?? '');
       if (psId) guestPsIdSet.add(psId);
+      const ps = (r.PermissionSet as Record<string, unknown> | undefined) ?? {};
+      if (ps.PermissionsApiEnabled === true) {
+        guestApiEnabledSources.add(String(ps.Label ?? psId));
+      }
     }
   } catch (err) {
     gaps.push({
@@ -237,14 +269,32 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   if (guestProfileIds.size > 0) {
     const guestPs = await safeSoql(
       'guest_profile_ps',
-      `SELECT Id FROM PermissionSet WHERE IsOwnedByProfile = true AND ProfileId IN ${inList([
+      `SELECT Id, Label, PermissionsApiEnabled FROM PermissionSet WHERE IsOwnedByProfile = true AND ProfileId IN ${inList([
         ...guestProfileIds,
       ])}`
     );
     for (const p of guestPs) {
       const psId = String(p.Id ?? '');
       if (psId) guestPsIdSet.add(psId);
+      if (p.PermissionsApiEnabled === true) {
+        guestApiEnabledSources.add(String(p.Label ?? psId));
+      }
     }
+  }
+
+  // Rule B3: Guest User has ApiEnabled (allows bypassing conversational agent guardrails via direct API)
+  for (const sourceLabel of guestApiEnabledSources) {
+    findings.push({
+      ruleId: 'ORG-B3',
+      layer: 'org',
+      severity: 'high',
+      title: `Active Guest user has ApiEnabled via '${sourceLabel}'`,
+      location: `org:${client.username}/GuestPermissionSet/${sourceLabel}`,
+      evidence: `Guest profile/permission set '${sourceLabel}' grants PermissionsApiEnabled=true`,
+      remediation:
+        'Remove ApiEnabled from Guest User profiles and Guest Permission Sets so unauthenticated callers cannot bypass Agentforce conversational guardrails via direct API calls.',
+      metadata: { permissionSet: sourceLabel },
+    });
   }
 
   const guestPsIds = [...guestPsIdSet];

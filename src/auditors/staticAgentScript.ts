@@ -351,6 +351,39 @@ export function auditAgentScriptText(
     }
   }
 
+  // AGS-CRED-1: Hardcoded API keys, bearer tokens, or secrets embedded in AgentScript
+  const AGENT_SECRET_PATTERNS: Array<{ label: string; re: RegExp }> = [
+    { label: 'Bearer/Basic auth token', re: /\b(?:Bearer|Basic)\s+[A-Za-z0-9._\-+/=]{16,}\b/ },
+    { label: 'Provider API key', re: /\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/ },
+    {
+      label: 'Inline secret/api_key value',
+      re: /\b(?:api_?key|client_?secret|access_?token|auth_?token)\s*[:=]\s*["']?(?!test|dummy|example|placeholder|changeme|\{)[A-Za-z0-9._\-]{16,}["']?/i,
+    },
+  ];
+  const rawLines = rawText.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineText = rawLines[i];
+    if (lineText.trim().startsWith('#')) continue;
+    for (const pat of AGENT_SECRET_PATTERNS) {
+      if (pat.re.test(lineText)) {
+        findings.push({
+          ruleId: 'AGS-CRED-1',
+          layer: 'agent',
+          severity: 'critical',
+          title: `Hardcoded credential (${pat.label}) in AgentScript`,
+          location: `${fileLabel}:${i + 1}`,
+          file: fileLabel,
+          line: i + 1,
+          evidence: `Line ${i + 1} appears to embed a hardcoded ${pat.label} directly in AgentScript (value redacted)`,
+          remediation:
+            'Never place API keys, tokens, or secrets inside .agent instructions or variables; authenticate external calls in Apex/Flow via Salesforce Named Credentials.',
+          metadata: { kind: pat.label },
+        });
+        break;
+      }
+    }
+  }
+
   return {
     file: fileLabel,
     startAgent,

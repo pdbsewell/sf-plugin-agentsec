@@ -11,6 +11,15 @@ import { ModelProviderKind } from '../models/modelProvider.js';
 import { Finding, Severity } from '../types.js';
 import { usageError } from './cliFlags.js';
 
+export interface AgentSecurityPolicy {
+  sensitiveClassifications?: string[];
+  allowedSensitiveFields?: string[];
+  allowedDataSpaces?: string[];
+  allowedAdminCapabilities?: string[];
+  publicActions?: string[];
+  allowedOutputPaths?: Record<string, string[]>;
+}
+
 export interface AgentsecConfig {
   failOn?: Severity;
   failOnGaps?: boolean;
@@ -28,6 +37,7 @@ export interface AgentsecConfig {
   allowInconclusive?: boolean;
   allowIncompleteImpact?: boolean;
   failOnUnreached?: boolean;
+  agentSecurity?: AgentSecurityPolicy;
 }
 
 export interface LoadedProjectConfig {
@@ -56,6 +66,7 @@ const KNOWN_KEYS = new Set([
   'allowInconclusive', 'allow-inconclusive',
   'allowIncompleteImpact', 'allow-incomplete-impact',
   'failOnUnreached', 'fail-on-unreached',
+  'agentSecurity', 'agent-security',
 ]);
 
 function expectStringArray(val: unknown, key: string, source: string): string[] {
@@ -187,6 +198,72 @@ export function parseAgentsecConfig(
 
   const failUnreachedEntry = pick('failOnUnreached', 'fail-on-unreached');
   if (failUnreachedEntry) out.failOnUnreached = expectBool(failUnreachedEntry.val, failUnreachedEntry.key, source);
+
+  const agentSecEntry = pick('agentSecurity', 'agent-security');
+  if (agentSecEntry) {
+    const rawAgentSec = agentSecEntry.val;
+    if (!rawAgentSec || typeof rawAgentSec !== 'object' || Array.isArray(rawAgentSec)) {
+      throw usageError(
+        `Invalid config in ${source}: '${agentSecEntry.key}' must be an object`,
+        'InvalidConfig'
+      );
+    }
+    const sec = rawAgentSec as Record<string, unknown>;
+    const policy: AgentSecurityPolicy = {};
+    if (sec.sensitiveClassifications !== undefined) {
+      policy.sensitiveClassifications = expectStringArray(
+        sec.sensitiveClassifications,
+        'agentSecurity.sensitiveClassifications',
+        source
+      );
+    }
+    if (sec.allowedSensitiveFields !== undefined) {
+      policy.allowedSensitiveFields = expectStringArray(
+        sec.allowedSensitiveFields,
+        'agentSecurity.allowedSensitiveFields',
+        source
+      );
+    }
+    if (sec.allowedDataSpaces !== undefined) {
+      policy.allowedDataSpaces = expectStringArray(
+        sec.allowedDataSpaces,
+        'agentSecurity.allowedDataSpaces',
+        source
+      );
+    }
+    if (sec.allowedAdminCapabilities !== undefined) {
+      policy.allowedAdminCapabilities = expectStringArray(
+        sec.allowedAdminCapabilities,
+        'agentSecurity.allowedAdminCapabilities',
+        source
+      );
+    }
+    if (sec.publicActions !== undefined) {
+      policy.publicActions = expectStringArray(
+        sec.publicActions,
+        'agentSecurity.publicActions',
+        source
+      );
+    }
+    if (sec.allowedOutputPaths !== undefined) {
+      if (
+        !sec.allowedOutputPaths ||
+        typeof sec.allowedOutputPaths !== 'object' ||
+        Array.isArray(sec.allowedOutputPaths)
+      ) {
+        throw usageError(
+          `Invalid config in ${source}: 'agentSecurity.allowedOutputPaths' must be a map of actionName -> string[]`,
+          'InvalidConfig'
+        );
+      }
+      const outMap: Record<string, string[]> = {};
+      for (const [act, paths] of Object.entries(sec.allowedOutputPaths as Record<string, unknown>)) {
+        outMap[act] = expectStringArray(paths, `agentSecurity.allowedOutputPaths.${act}`, source);
+      }
+      policy.allowedOutputPaths = outMap;
+    }
+    out.agentSecurity = policy;
+  }
 
   return { config: out, warnings };
 }

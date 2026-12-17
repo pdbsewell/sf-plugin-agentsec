@@ -631,7 +631,71 @@ export function scanApexClass(
         remediation: 'Use Named Credentials (callout:) and allow-list destination hosts; never construct endpoints from user input.',
         metadata: { className: name },
       });
+    } else if (/^'http:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(arg)) {
+      const line = lineOf(code, em.index);
+      findings.push({
+        ruleId: 'AXJ-CRED-1',
+        layer: 'apex',
+        severity: 'high',
+        title: `Cleartext HTTP (non-HTTPS) callout endpoint in ${name}`,
+        location: `${source}:${line}`,
+        file: source,
+        line,
+        evidence: `setEndpoint uses cleartext HTTP instead of HTTPS or a Named Credential: ${clip(arg, 60)}`,
+        remediation:
+          'Migrate outbound callouts to HTTPS via Salesforce Named Credentials with External Credentials.',
+        metadata: { className: name, kind: 'cleartext_http' },
+      });
     }
+  }
+
+  // AXJ-CRED-1: Hardcoded credentials, auth headers, or API keys in Apex
+  const PLACEHOLDER_SECRET_RE =
+    /^(?:test|dummy|fake|mock|sample|example|changeme|placeholder|your[_-]|xxx+|\*+|<[^>]+>|\{!\$Credential\.)/i;
+  const authHeaderRe =
+    /setHeader\s*\(\s*'(Authorization|x-api-key|api-key|x-auth-token)'\s*,\s*'([^']{6,})'\s*\)/gi;
+  let ah: RegExpExecArray | null;
+  while ((ah = authHeaderRe.exec(code)) !== null) {
+    const headerName = ah[1];
+    const rawVal = ah[2].trim();
+    if (PLACEHOLDER_SECRET_RE.test(rawVal) || /\{!\$Credential\./i.test(rawVal)) continue;
+    const line = lineOf(code, ah.index);
+    findings.push({
+      ruleId: 'AXJ-CRED-1',
+      layer: 'apex',
+      severity: 'critical',
+      title: `Hardcoded '${headerName}' credential header in ${name}`,
+      location: `${source}:${line}`,
+      file: source,
+      line,
+      evidence: `setHeader('${headerName}', '<redacted literal>') embeds static authentication material directly in Apex`,
+      remediation:
+        'Remove hardcoded credentials from Apex and configure a Salesforce Named Credential with an External Credential instead.',
+      metadata: { className: name, kind: 'hardcoded_auth_header', header: headerName },
+    });
+  }
+
+  const secretVarRe =
+    /\b(\w*(?:api_?key|secret_?key|client_?secret|access_?token|bearer_?token|auth_?token|password|private_?key)\w*)\s*=\s*'([^']{8,})'/gi;
+  let sv: RegExpExecArray | null;
+  while ((sv = secretVarRe.exec(code)) !== null) {
+    const varName = sv[1];
+    const rawVal = sv[2].trim();
+    if (PLACEHOLDER_SECRET_RE.test(rawVal) || /\{!\$Credential\./i.test(rawVal)) continue;
+    const line = lineOf(code, sv.index);
+    findings.push({
+      ruleId: 'AXJ-CRED-1',
+      layer: 'apex',
+      severity: 'critical',
+      title: `Hardcoded credential/secret assigned to '${varName}' in ${name}`,
+      location: `${source}:${line}`,
+      file: source,
+      line,
+      evidence: `Variable '${varName}' is assigned a hardcoded string literal in Apex (value redacted)`,
+      remediation:
+        'Move API keys, tokens, and secrets out of Apex code into Salesforce Named Credentials / External Credentials.',
+      metadata: { className: name, kind: 'hardcoded_secret_var', variable: varName },
+    });
   }
 
   // AXJ-G1: global class exposing invocable surface without sharing
@@ -864,6 +928,23 @@ export function scanFlowXml(text: string, source: string): Finding[] {
       evidence: `Flow performs ${hasRecordCreate ? 'recordCreates' : ''}${hasRecordCreate && hasRecordUpdate ? ' & ' : ''}${hasRecordUpdate ? 'recordUpdates' : ''} without any <recordLookups> deduplication or state verification step`,
       remediation:
         'Add a Get Records lookup before creating or updating to verify record ownership, eligible status, and prevent duplicate records on retry.',
+    });
+  }
+  if (
+    /<stringValue>\s*(?:Bearer\s+[A-Za-z0-9._\-]{12,}|Basic\s+[A-Za-z0-9+/=]{12,})\s*<\/stringValue>/i.test(
+      text
+    )
+  ) {
+    findings.push({
+      ruleId: 'AXJ-CRED-1',
+      layer: 'apex',
+      severity: 'critical',
+      title: `Hardcoded Bearer/Basic auth token in Flow ${path.basename(source)}`,
+      location: source,
+      file: source,
+      evidence: 'Flow XML contains a hardcoded Bearer/Basic Authorization credential literal (value redacted)',
+      remediation:
+        'Remove hardcoded credentials from Flow XML and use an HTTP Callout backed by a Salesforce Named Credential & External Credential.',
     });
   }
   return findings;

@@ -6,6 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { ProgramModel, writeLikeName } from '../core/agentProgram.js';
 import { OrgClient } from '../salesforce/orgClient.js';
 import { AuditGap, Finding } from '../types.js';
 
@@ -142,10 +143,68 @@ export function scanAgentConnections(
   });
 }
 
+export interface ChannelAuditOptions {
+  /** Parsed local agent models to correlate public channels with pre-verification actions (ORG-CH-001). */
+  agentModels?: Array<{ name: string; model: ProgramModel }>;
+  /** Explicitly allowed public/unauthenticated action names (e.g. `['PublicFAQ']`). */
+  publicActions?: string[];
+}
+
+const RISKY_EXFIL_HOST_RE =
+  /(?:^\*\.|ngrok|localtunnel|webhook\.site|requestbin|pipedream|burpcollaborator|interact\.sh|oast\.)/i;
+
+function scanCspAndRemoteSites(projectDir: string): Finding[] {
+  const findings: Finding[] = [];
+  const files = walkFiles(projectDir, (full) =>
+    full.endsWith('.cspTrustedSite-meta.xml') || full.endsWith('.remoteSite-meta.xml')
+  );
+  for (const filePath of files) {
+    let xml = '';
+    try {
+      xml = fs.readFileSync(filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    const isActive = (extractXmlTag(xml, 'isActive') ?? 'true').toLowerCase() !== 'false';
+    if (!isActive) continue;
+
+    const isCsp = filePath.endsWith('.cspTrustedSite-meta.xml');
+    const url = (extractXmlTag(xml, 'endpointUrl') ?? extractXmlTag(xml, 'url') ?? '').trim();
+    if (!url) continue;
+    const label = path.basename(filePath).replace(/\.(?:cspTrustedSite|remoteSite)-meta\.xml$/, '');
+    const imgSrc = (extractXmlTag(xml, 'isApplicableToImgSrc') ?? '').toLowerCase() === 'true';
+
+    const isCleartextHttp = /^http:\/\/(?!localhost\b|127\.0\.0\.1\b)/i.test(url);
+    const host = url.replace(/^https?:\/\//i, '').split('/')[0] ?? '';
+    const isRiskyHost =
+      url === '*' ||
+      host === '*' ||
+      host.startsWith('*.') && imgSrc ||
+      RISKY_EXFIL_HOST_RE.test(host);
+
+    if (isCleartextHttp || isRiskyHost) {
+      findings.push({
+        ruleId: 'CH-CSP1',
+        layer: 'channels',
+        severity: isCleartextHttp ? 'high' : 'medium',
+        title: `${isCsp ? 'CspTrustedSite' : 'RemoteSiteSetting'} '${label}' allows ${isCleartextHttp ? 'cleartext HTTP' : 'overbroad/high-risk external host'} (${url})`,
+        location: filePath,
+        file: filePath,
+        evidence: `${isCsp ? 'CspTrustedSite' : 'RemoteSiteSetting'} '${label}' permits '${url}'${imgSrc ? ' with isApplicableToImgSrc=true (enables markdown image exfiltration)' : ''}`,
+        remediation:
+          'Restrict Remote Site Settings and CSP Trusted Sites to specific, trusted HTTPS hosts required by the application; disable img-src for unnecessary external domains.',
+        metadata: { kind: isCsp ? 'csp' : 'remoteSite', label, url, imgSrc },
+      });
+    }
+  }
+  return findings;
+}
+
 export async function auditChannelInventory(
   projectDir: string,
   agentNames: string | string[],
-  client?: OrgClient
+  client?: OrgClient,
+  options: ChannelAuditOptions = {}
 ): Promise<ChannelInventoryResult> {
   const names = normalizeAgentNames(agentNames);
   const channels: ChannelPathRow[] = [];
@@ -155,6 +214,65 @@ export async function auditChannelInventory(
   const embeddedConfigs = scanEmbeddedConfigs(projectDir);
   const localInvocations = scanLocalInvocations(projectDir, names);
   const agentConnections = scanAgentConnections(projectDir, names);
+  findings.push(...scanCspAndRemoteSites(projectDir));
+
+  const enabledPublicConfigs = embeddedConfigs.filter(
+    (c) =>
+      (c.isEnabled ?? 'true').toLowerCase() === 'true' &&
+      (c.areGuestUsersAllowed ?? '').toLowerCase() === 'true'
+  );
+
+  // ORG-CH-001: Join enabled public guest channels to active agent pre-verification actions
+  if (enabledPublicConfigs.length > 0 && (options.agentModels?.length ?? 0) > 0) {
+    const publicAllowSet = new Set((options.publicActions ?? []).map((a) => a.toLowerCase()));
+    const READ_ONLY_FAQ_RE =
+      /(?:^|[\s_\-/])(faq|knowledge|article|help|public|search_?kb|answer_?question)(?:$|[\s_\-/])/i;
+
+    for (const cfg of enabledPublicConfigs) {
+      for (const { name: agentName, model } of options.agentModels ?? []) {
+        const concreteActions = Object.values(model.actions).filter(
+          (a) =>
+            a.type !== 'transition' &&
+            a.type !== 'delegate' &&
+            a.type !== 'use' &&
+            a.type !== 'action_ref' &&
+            !a.name.startsWith('go_')
+        );
+        const ungatedSensitive = concreteActions.filter((a) => {
+          if (publicAllowSet.has(a.name.toLowerCase())) return false;
+          if (a.gate || a.requireConfirmation) return false;
+          const isMutating = writeLikeName(a.name) || writeLikeName(a.target);
+          const isPublicFaq = !isMutating && READ_ONLY_FAQ_RE.test(`${a.name} ${a.target}`);
+          return !isPublicFaq;
+        });
+
+        if (ungatedSensitive.length > 0) {
+          const actionNames = ungatedSensitive.map((a) => a.name);
+          const hasMutating = ungatedSensitive.some(
+            (a) => writeLikeName(a.name) || writeLikeName(a.target)
+          );
+          findings.push({
+            ruleId: 'ORG-CH-001',
+            layer: 'channels',
+            severity: hasMutating ? 'high' : 'medium',
+            title: `Public guest channel '${cfg.developerName}' exposes ${ungatedSensitive.length} unverified action(s) on agent '${agentName}'`,
+            location: cfg.path,
+            file: cfg.path,
+            agent: agentName,
+            evidence: `Enabled guest-allowed EmbeddedServiceConfig '${cfg.developerName}' can reach ungated action(s) [${actionNames.join(', ')}] on '${agentName}' without a deterministic verification precondition`,
+            remediation:
+              'Require authentication on the channel, gate sensitive actions with deterministic `available when` verification preconditions, or explicitly allow-list safe public actions in `agentSecurity.publicActions`.',
+            metadata: {
+              channel: cfg.developerName,
+              agent: agentName,
+              actions: actionNames,
+              hasMutating,
+            },
+          });
+        }
+      }
+    }
+  }
 
   // Flag local EmbeddedServiceConfig allowing guest users
   for (const cfg of embeddedConfigs) {
