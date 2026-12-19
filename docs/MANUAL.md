@@ -16,6 +16,7 @@
 8. [CI/CD Integration](#8-cicd-integration)
 9. [Safety Guarantees, Redaction & Exit Codes](#9-safety-guarantees-redaction--exit-codes)
 10. [Troubleshooting](#10-troubleshooting)
+11. [Planned Enhancements (v0.2.0 Roadmap)](#11-planned-enhancements-v020-roadmap)
 
 ---
 
@@ -459,7 +460,7 @@ Compares `--before` and `--after` `judged.json` files to verify fixes and detect
 
 ### Project Configuration (`.agentsecrc.yaml`)
 
-Place `.agentsecrc.yaml` (or `.agentsecrc.yml` / `.agentsecrc.json`) in your Salesforce DX project root. Explicit CLI flags override local config defaults. See [templates/.agentsecrc.yaml](file:///Users/peter/code/breaking-agentforce-sf/templates/.agentsecrc.yaml) for a full annotated template.
+Place `.agentsecrc.yaml` (or `.agentsecrc.yml` / `.agentsecrc.json`) in your Salesforce DX project root. Explicit CLI flags override local config defaults. See [templates/.agentsecrc.yaml](../templates/.agentsecrc.yaml) for a full annotated template.
 
 Key sections:
 - **Gate & discovery defaults:** `failOn`, `failOnGaps`, `ignoreRules`, `ignorePaths`, `includeTests`, `allVersions`
@@ -538,8 +539,8 @@ Expired or malformed waivers are automatically surfaced in `readiness.warnings` 
 
 Ready-to-use pipeline templates are bundled in the repository:
 
-- **GitHub Actions:** [templates/ci/github-actions-agentsec.yml](file:///Users/peter/code/breaking-agentforce-sf/templates/ci/github-actions-agentsec.yml)
-- **GitLab CI:** [templates/ci/gitlab-ci-agentsec.yml](file:///Users/peter/code/breaking-agentforce-sf/templates/ci/gitlab-ci-agentsec.yml)
+- **GitHub Actions:** [templates/ci/github-actions-agentsec.yml](../templates/ci/github-actions-agentsec.yml)
+- **GitLab CI:** [templates/ci/gitlab-ci-agentsec.yml](../templates/ci/gitlab-ci-agentsec.yml)
 
 Recommended two-tier CI setup:
 1. **On every PR:** Run `sf agentsec audit --format sarif --output-dir .agentsec/audit` with `AGENTSEC_POLICY_FILE` set. Upload `agentsec.sarif` to Code Scanning.
@@ -574,3 +575,10 @@ Recommended two-tier CI setup:
 - **`ProtectedPolicyViolation` (exit `2`):** `AGENTSEC_POLICY_FILE` is active and the candidate `.agentsecrc.yaml` or `--triage` flag attempted to weaken a protected threshold, waiver, or allowlist. Update the protected policy file instead.
 - **Org or Data Cloud checks report `AuditGap`:** Confirm `-o <org>` is authenticated (`sf org display -o <org>`) and that the authenticated user has read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, and `EntityDefinition` / `FieldDefinition`. If a `PermissionSetGroup` is still recalculating (`Status != 'Updated'`), wait for Salesforce to finish recalculation and re-run.
 - **Unsigned plugin prompt in CI:** Add `"sf-plugin-agentsec"` to `~/.config/sf/unsignedPluginAllowList.json` before running `sf plugins install sf-plugin-agentsec`.
+
+---
+
+## 11. Planned Enhancements (`v0.2.0` Roadmap)
+
+- **Frontier-Model Test Orchestration Prompt (`sf agentsec test prompt`):** A read-only command that generates a hardened, project-tailored prompt you can hand to a frontier coding agent to orchestrate an end-to-end assessment (static audit, org sweep, permission overlap check, custom domain-specific `--extra-payloads` generation, simulated preview testing, and human-approved live sandbox verification) — complementing the existing `--remediation-prompt` workflow.
+- **Digital Plugin Signing:** Signed npm releases so Salesforce CLI installs without prompting about unsigned plugins.
