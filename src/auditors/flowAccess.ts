@@ -170,7 +170,13 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
   const inputVarSet = new Set(inputVars.map((v) => v.toLowerCase()));
 
   const lookups: FlowLookupNode[] = [];
-  const lookupByRef = new Map<string, FlowLookupNode>();
+  const lookupsByRef = new Map<string, FlowLookupNode[]>();
+  const registerLookupRef = (key: string, node: FlowLookupNode): void => {
+    const norm = key.toLowerCase();
+    const list = lookupsByRef.get(norm) ?? [];
+    list.push(node);
+    lookupsByRef.set(norm, list);
+  };
   for (const lBlock of extractBlocks(xml, 'recordLookups')) {
     const lName = extractFirstTag(lBlock, 'name') ?? 'lookup';
     const obj = extractFirstTag(lBlock, 'object') ?? 'UnknownObject';
@@ -195,8 +201,27 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
       hasOwnershipFilter,
     };
     lookups.push(node);
-    lookupByRef.set(lName.toLowerCase(), node);
-    if (outputReference) lookupByRef.set(outputReference.toLowerCase(), node);
+    registerLookupRef(lName, node);
+    if (outputReference) registerLookupRef(outputReference, node);
+  }
+
+  // Fix 08: Track variables whose record reference or Id is reassigned in <assignments>
+  const reassignedIdentityRefs = new Set<string>();
+  for (const aBlock of extractBlocks(xml, 'assignments')) {
+    for (const itemBlock of extractBlocks(aBlock, 'assignmentItems')) {
+      const targetRef = extractFirstTag(itemBlock, 'assignToReference');
+      if (!targetRef) continue;
+      const normTarget = targetRef.trim().toLowerCase();
+      if (!normTarget.includes('.')) {
+        // Whole record variable overwritten
+        reassignedIdentityRefs.add(normTarget);
+      } else {
+        const [baseVar, fieldName] = normTarget.split('.', 2);
+        if (fieldName === 'id') {
+          reassignedIdentityRefs.add(baseVar);
+        }
+      }
+    }
   }
 
   const writes: FlowWriteNode[] = [];
@@ -209,17 +234,25 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
     for (const wBlock of extractBlocks(xml, tag)) {
       const wName = extractFirstTag(wBlock, 'name') ?? tag;
       const inputReference = extractFirstTag(wBlock, 'inputReference');
-      const resolvedLookup = inputReference
-        ? lookupByRef.get(inputReference.toLowerCase())
-        : undefined;
-      const obj = extractFirstTag(wBlock, 'object') ?? resolvedLookup?.object ?? 'UnknownObject';
+      const refKey = inputReference?.trim().toLowerCase();
+      const candidateLookups = refKey ? (lookupsByRef.get(refKey) ?? []) : [];
+      // Separate object resolution from ownership proof
+      const distinctObjects = [...new Set(candidateLookups.map((c) => c.object).filter(Boolean))];
+      const resolvedObject = distinctObjects.length === 1 ? distinctObjects[0] : candidateLookups[0]?.object;
+      const obj = extractFirstTag(wBlock, 'object') ?? resolvedObject ?? 'UnknownObject';
       const filterLogic = extractFirstTag(wBlock, 'filterLogic') ?? 'and';
       const filters = parseFilters(wBlock);
       const filterFields = filters.map((f) => f.field);
       const directOwnership = hasTrustworthyOwnershipPredicate(filters, filterLogic, inputVarSet);
-      // FLOW-2: Inherit ownership proof from a prior lookup ONLY when write uses inputReference from that scoped lookup
-      const hasOwnershipFilter =
-        directOwnership || Boolean(resolvedLookup && resolvedLookup.hasOwnershipFilter);
+      // Fix 08: Inherit ownership from lookup ONLY when ALL candidate lookups for inputReference
+      // are ownership-scoped, the variable is not an input variable, and its record/Id is not reassigned.
+      const inheritedOwnership =
+        Boolean(refKey) &&
+        candidateLookups.length > 0 &&
+        candidateLookups.every((c) => c.hasOwnershipFilter) &&
+        !inputVarSet.has(refKey!) &&
+        !reassignedIdentityRefs.has(refKey!);
+      const hasOwnershipFilter = directOwnership || inheritedOwnership;
 
       writes.push({
         kind,

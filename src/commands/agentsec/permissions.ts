@@ -9,7 +9,11 @@ import {
   riskReportFlag,
   writeMarkdownOutput,
 } from '../../core/cliFlags.js';
-import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
+import {
+  formatSafeOrgFlag,
+  isSafeOrgIdentifier,
+  toAuditRemediationPrompt,
+} from '../../formatters/remediationPrompt.js';
 import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
 import { AuditResult, Severity, summarizeFindings } from '../../types.js';
@@ -84,7 +88,9 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
       ? writeMarkdownOutput(
           flags['remediation-prompt'],
           toAuditRemediationPrompt(auditView, {
-            verifyCommand: `sf agentsec permissions -o ${username} --fail-on ${failOn}`,
+            ...(isSafeOrgIdentifier(username)
+              ? { verifyCommand: `sf agentsec permissions${formatSafeOrgFlag(username)} --fail-on ${failOn}` }
+              : {}),
           })
         )
       : undefined;

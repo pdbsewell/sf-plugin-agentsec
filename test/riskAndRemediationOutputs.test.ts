@@ -113,8 +113,9 @@ test('toAuditRemediationPrompt generates actionable coding-agent prompt with fil
   const md = toAuditRemediationPrompt(makeSampleAudit(), { projectDir: '/repo' });
   assert.match(md, /# Agentforce Security Remediation Prompt: Order_Helper/);
   assert.match(md, /do NOT suppress findings.*agentsec-ignore/i);
-  assert.match(md, /### File: `force-app\/main\/default\/classes\/OrderLookup\.cls`/);
+  assert.match(md, /### File Group `FILE-001`/);
   assert.match(md, /- \[ \] \*\*\[CRITICAL\] `AXJ-D3` \(line 42\)/);
+  assert.match(md, /"file": "force-app\/main\/default\/classes\/OrderLookup\.cls"/);
   assert.match(md, /## Salesforce Org & Permission Configuration Findings \(1\)/);
   assert.match(md, /## Verification/);
   assert.match(md, /sf agentsec audit --project-dir \. -o my-sandbox@example\.com --fail-on high/);
@@ -229,7 +230,7 @@ test('toBehavioralRiskReport and toBehavioralRemediationPrompt render failing te
   });
   assert.match(promptMd, /# Agentforce Behavioral Security Remediation Prompt: Order_Helper/);
   assert.match(promptMd, /- \[ \] \*\*\[CRITICAL\] `PI-001` \(`prompt_injection`\)/);
-  assert.match(promptMd, /`Cancel_Order`/);
+  assert.match(promptMd, /"Cancel_Order"/);
   assert.match(promptMd, /--categories prompt_injection\b/);
   assert.ok(!promptMd.includes('--categories prompt_injection --execute'), 'T20: verification command must default to dry-run');
 });

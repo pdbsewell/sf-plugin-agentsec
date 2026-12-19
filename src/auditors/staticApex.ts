@@ -749,20 +749,68 @@ export function scanApexClass(
   const NON_SECRET_LITERAL_RE =
     /^(?:[A-Za-z_]\w*__(?:c|r|mdt|e|pc)|\/[A-Za-z0-9/_-]+|https?:\/\/[^\s@]+|(?:enter|please|invalid|reset|forgot|change|update|confirm)\s+)/i;
 
-  const authHeaderRe =
-    /setHeader\s*\(\s*'(Authorization|x-api-key|api-key|x-auth-token)'\s*,\s*([^)]+)\)/gi;
-  let ah: RegExpExecArray | null;
-  while ((ah = authHeaderRe.exec(code)) !== null) {
-    const headerName = ah[1];
-    const expr = ah[2].trim();
+  const SUPPORTED_AUTH_HEADER_RE = /^(Authorization|x-api-key|api-key|x-auth-token)$/i;
+  const extractConcatenatedStringLiteral = (rawExpr: string): string | null => {
+    let idx = 0;
+    const len = rawExpr.length;
+    const parts: string[] = [];
+    const skipWs = (): void => {
+      while (idx < len && /\s/.test(rawExpr[idx])) idx += 1;
+    };
+    while (idx < len) {
+      skipWs();
+      if (idx >= len || rawExpr[idx] !== "'") return null;
+      idx += 1; // opening quote
+      let buf = '';
+      let closed = false;
+      while (idx < len) {
+        const ch = rawExpr[idx];
+        if (ch === '\\' && idx + 1 < len) {
+          buf += rawExpr[idx + 1];
+          idx += 2;
+          continue;
+        }
+        if (ch === "'") {
+          idx += 1;
+          closed = true;
+          break;
+        }
+        buf += ch;
+        idx += 1;
+      }
+      if (!closed) return null;
+      parts.push(buf);
+      skipWs();
+      if (idx >= len) break;
+      if (rawExpr[idx] !== '+') return null;
+      idx += 1;
+      skipWs();
+      if (idx >= len) return null; // trailing '+'
+    }
+    return parts.length > 0 ? parts.join('') : null;
+  };
+
+  const maskedForHeaders = maskStrings(code);
+  const setHeaderCallRe = /\bsetHeader\s*\(/gi;
+  let sh: RegExpExecArray | null;
+  while ((sh = setHeaderCallRe.exec(maskedForHeaders)) !== null) {
+    const openParenIdx = sh.index + sh[0].length - 1;
+    const balanced = extractBalancedParenContent(code, openParenIdx);
+    if (!balanced) continue;
+    const args = splitTopLevelCommas(balanced.content);
+    if (args.length < 2) continue;
+    const headerArg = args[0].trim();
+    if (!isPureStringLiteral(headerArg)) continue;
+    const headerLit = extractConcatenatedStringLiteral(headerArg);
+    if (!headerLit || !SUPPORTED_AUTH_HEADER_RE.test(headerLit)) continue;
+    const headerName = headerLit;
+    const expr = args[1].trim();
     if (/\{!\$Credential\./i.test(expr)) continue;
-    // Match pure literal OR literal-composed header like `'Bearer ' + 'secret_123456'`
-    const litParts = [...expr.matchAll(/'([^']*)'/g)].map((m) => m[1]);
-    const hasNonLitToken = expr.replace(/'[^']*'/g, '').replace(/[+\s]/g, '').length > 0;
-    if (litParts.length === 0 || hasNonLitToken) continue;
-    const composed = litParts.join('').trim();
+    const composedRaw = extractConcatenatedStringLiteral(expr);
+    if (composedRaw === null) continue;
+    const composed = composedRaw.trim();
     if (composed.length < 6 || PLACEHOLDER_SECRET_RE.test(composed)) continue;
-    const line = lineOf(code, ah.index);
+    const line = lineOf(code, sh.index);
     findings.push({
       ruleId: 'AXJ-CRED-1',
       layer: 'apex',

@@ -369,7 +369,14 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
             ...ds.findings,
             ...sfa.findings
           );
-          gaps.push(...res.gaps, ...xa.gaps, ...dc.gaps, ...ds.gaps, ...sfa.gaps);
+          const seenOrgGaps = new Set<string>();
+          for (const g of [...res.gaps, ...xa.gaps, ...dc.gaps, ...ds.gaps, ...sfa.gaps]) {
+            const gKey = `${g.layer}:${g.reason}:${g.detail ?? ''}`;
+            if (!seenOrgGaps.has(gKey)) {
+              seenOrgGaps.add(gKey);
+              gaps.push(g);
+            }
+          }
         } else {
           gaps.push({
             layer: 'org',

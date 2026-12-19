@@ -26,7 +26,7 @@ import {
   writeMarkdownOutput,
 } from '../../core/cliFlags.js';
 import { applyConfigFilters, emitConfigWarnings, loadProjectConfig } from '../../core/config.js';
-import { toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
+import { formatSafeOrgFlag, toAuditRemediationPrompt } from '../../formatters/remediationPrompt.js';
 import { toPlainEnglishRiskReport } from '../../formatters/riskExplanation.js';
 import { toSarif } from '../../formatters/sarif.js';
 import { SfOrgClient } from '../../salesforce/orgClient.js';
@@ -252,7 +252,14 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         const orgFindings = orgFiltered.findings;
         totalSuppressed += orgFiltered.suppressedCount;
         findings.push(...orgFindings);
-        gaps.push(...orgRes.gaps, ...xaRes.gaps, ...dcRes.gaps, ...dsRes.gaps, ...sfaRes.gaps);
+        const seenOrgGaps = new Set<string>();
+        for (const g of [...orgRes.gaps, ...xaRes.gaps, ...dcRes.gaps, ...dsRes.gaps, ...sfaRes.gaps]) {
+          const gKey = `${g.layer}:${g.reason}:${g.detail ?? ''}`;
+          if (!seenOrgGaps.has(gKey)) {
+            seenOrgGaps.add(gKey);
+            gaps.push(g);
+          }
+        }
         const orgSum = summarizeFindings(orgFindings, [], failOn);
         heatmap.push({
           scope: `org+permissions (${orgClient.username})`,
@@ -324,7 +331,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           flags['remediation-prompt'],
           toAuditRemediationPrompt(audit, {
             projectDir,
-            verifyCommand: `sf agentsec sweep --project-dir .${orgUsername ? ` -o ${orgUsername}` : ''} --fail-on ${failOn}`,
+            verifyCommand: `sf agentsec sweep --project-dir .${formatSafeOrgFlag(orgUsername)} --fail-on ${failOn}`,
           })
         )
       : undefined;

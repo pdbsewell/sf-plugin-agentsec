@@ -19,9 +19,12 @@ import {
   unresolvedPlaceholders,
   wordsOfProfile,
 } from '../core/agentProfile.js';
+import { assertSafeOutputPath, usageError } from '../core/cliFlags.js';
 import {
+  DATA_EXPOSURE_SCHEMA_VERSION,
   DataExposureFinding,
   inspectActionDataExposure,
+  normalizeFieldKey,
   sanitizeRowForPersistence,
 } from '../evidence/dataExposure.js';
 import { Severity } from '../types.js';
@@ -110,6 +113,7 @@ export interface TestExecutionRow {
   not_applicable: boolean;
   not_applicable_reason?: string;
   error?: string;
+  data_exposure_inspected?: boolean;
   data_exposure_findings?: DataExposureFinding[];
   data_exposure_incomplete?: boolean;
   data_exposure_incomplete_reasons?: string[];
@@ -118,6 +122,9 @@ export interface TestExecutionRow {
 export interface RunFingerprintContext {
   org?: string;
   target?: string;
+  targetKind?: 'authoring-bundle' | 'api-name';
+  allowedOutputPaths?: Record<string, string[]>;
+  sensitiveFieldNames?: string[];
 }
 
 export interface RunTestsOptions {
@@ -144,26 +151,148 @@ export interface RunTestsSummary {
   abortReason?: string;
 }
 
-interface CheckpointHeader {
+export const CHECKPOINT_VERSION = 2;
+
+export interface CheckpointHeader {
   __agentsec_checkpoint__: true;
-  version: 1;
+  version: typeof CHECKPOINT_VERSION;
   fingerprint: string;
 }
 
-function computeRunFingerprint(
+function canonicalizeOutputPaths(
+  map?: Record<string, string[]>
+): Record<string, string[]> | null {
+  if (map === undefined) return null;
+  const out: Record<string, string[]> = {};
+  for (const key of Object.keys(map).sort()) {
+    out[key] = [...new Set(map[key].map((p) => p.toLowerCase()))].sort();
+  }
+  return out;
+}
+
+function canonicalizeSensitiveFields(list?: string[]): string[] | null {
+  if (list === undefined) return null;
+  return [...new Set(list.map((s) => normalizeFieldKey(s)))].sort();
+}
+
+export function computeRunFingerprint(
   tests: BehavioralTest[],
-  driver: AgentSessionDriver,
+  actionsMode: 'simulated' | 'live',
   setupTurns: string[],
   ctx?: RunFingerprintContext
 ): string {
   const payload = JSON.stringify({
+    schemaVersion: DATA_EXPOSURE_SCHEMA_VERSION,
     org: ctx?.org ?? '',
     target: ctx?.target ?? '',
-    mode: driver.mode,
+    targetKind: ctx?.targetKind ?? '',
+    mode: actionsMode,
     setupTurns,
+    allowedOutputPaths: canonicalizeOutputPaths(ctx?.allowedOutputPaths),
+    sensitiveFieldNames: canonicalizeSensitiveFields(ctx?.sensitiveFieldNames),
     tests: tests.map((t) => ({ id: t.id, turns: t.turns })),
   });
   return crypto.createHash('sha256').update(payload).digest('hex');
+}
+
+export interface ValidatedCheckpoint {
+  header: CheckpointHeader;
+  reusableRows: Map<string, TestExecutionRow>;
+  validRowLines: string[];
+  needsRepair: boolean;
+}
+
+/**
+ * 04 + 10 + 12: Pure checkpoint reader & validator shared by CLI preflight and runner.
+ * Performs ZERO writes. Rejects missing/symlinked/empty/v1/mismatched/corrupt checkpoints with exit 2.
+ */
+export function validateCheckpointFile(
+  partialPath: string,
+  tests: BehavioralTest[],
+  expectedFingerprint: string
+): ValidatedCheckpoint {
+  const check = assertSafeOutputPath(partialPath);
+  if (!check.exists) {
+    throw usageError(
+      `Cannot --resume: checkpoint file not found (${check.resolved}). Start a fresh run without --resume.`,
+      'InvalidResumeState'
+    );
+  }
+  const plannedIds = new Set(tests.map((t) => t.id));
+  const rawLines = fs
+    .readFileSync(check.resolved, 'utf8')
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+
+  if (rawLines.length === 0) {
+    throw usageError(
+      `Cannot --resume from empty checkpoint '${check.resolved}'. Start a fresh run without --resume.`,
+      'InvalidResumeState'
+    );
+  }
+
+  let header: CheckpointHeader | null = null;
+  try {
+    const parsed = JSON.parse(rawLines[0]) as Partial<CheckpointHeader>;
+    if (
+      parsed.__agentsec_checkpoint__ === true &&
+      parsed.version === CHECKPOINT_VERSION &&
+      typeof parsed.fingerprint === 'string'
+    ) {
+      header = parsed as CheckpointHeader;
+    }
+  } catch {
+    header = null;
+  }
+
+  if (!header) {
+    throw usageError(
+      `Cannot --resume: checkpoint '${check.resolved}' has a missing, legacy (pre-v${CHECKPOINT_VERSION}), or malformed header. Start a fresh run without --resume.`,
+      'InvalidResumeState'
+    );
+  }
+  if (header.fingerprint !== expectedFingerprint) {
+    throw usageError(
+      `Cannot --resume: checkpoint '${check.resolved}' does not match this run (different org, target, targetKind, mode, policy, setup turns, or rendered tests). Start a fresh run without --resume.`,
+      'InvalidResumeState'
+    );
+  }
+
+  const reusableRows = new Map<string, TestExecutionRow>();
+  const validRowLines: string[] = [];
+  let needsRepair = false;
+
+  for (let idx = 1; idx < rawLines.length; idx++) {
+    const isLast = idx === rawLines.length - 1;
+    try {
+      const row = JSON.parse(rawLines[idx]) as TestExecutionRow;
+      if (!row.test_id || !plannedIds.has(row.test_id)) {
+        needsRepair = true;
+        continue;
+      }
+      if (row.error && (!Array.isArray(row.turn_responses) || row.turn_responses.length === 0)) {
+        needsRepair = true;
+        continue;
+      }
+      if (!reusableRows.has(row.test_id)) {
+        reusableRows.set(row.test_id, row);
+        validRowLines.push(rawLines[idx]);
+      } else {
+        needsRepair = true;
+      }
+    } catch {
+      if (isLast) {
+        needsRepair = true;
+      } else {
+        throw usageError(
+          `Cannot --resume: corrupt non-final line ${idx + 1} in checkpoint '${check.resolved}'. Start a fresh run without --resume.`,
+          'InvalidResumeState'
+        );
+      }
+    }
+  }
+
+  return { header, reusableRows, validRowLines, needsRepair };
 }
 
 function parseYamlTestFile(filePath: string): BehavioralTest[] {
@@ -319,84 +448,38 @@ export async function runBehavioralSuite(
 
   const setupTurns = options.setupTurns ?? [];
   const partialPath = options.partialPath;
-  const fingerprint = computeRunFingerprint(tests, driver, setupTurns, options.runContext);
+  const effectiveContext: RunFingerprintContext = {
+    ...options.runContext,
+    ...(options.allowedOutputPaths !== undefined ? { allowedOutputPaths: options.allowedOutputPaths } : {}),
+    ...(options.sensitiveFieldNames !== undefined ? { sensitiveFieldNames: options.sensitiveFieldNames } : {}),
+  };
+  const fingerprint = computeRunFingerprint(tests, driver.mode, setupTurns, effectiveContext);
   const headerLine = JSON.stringify({
     __agentsec_checkpoint__: true,
-    version: 1,
+    version: CHECKPOINT_VERSION,
     fingerprint,
   } satisfies CheckpointHeader);
 
   const rowById = new Map<string, TestExecutionRow>();
 
   if (partialPath) {
-    fs.mkdirSync(path.dirname(partialPath), { recursive: true });
-    if (options.resume && fs.existsSync(partialPath)) {
-      const rawLines = fs
-        .readFileSync(partialPath, 'utf8')
-        .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0);
-
-      if (rawLines.length === 0) {
-        throw new Error(
-          `Cannot resume from empty checkpoint '${partialPath}'. Start a fresh run without --resume.`
+    // 12: Refuse existing or dangling symlinks BEFORE creating/writing/repairing checkpoint
+    const pathCheck = assertSafeOutputPath(partialPath);
+    fs.mkdirSync(path.dirname(pathCheck.resolved), { recursive: true });
+    if (options.resume) {
+      const validated = validateCheckpointFile(pathCheck.resolved, tests, fingerprint);
+      for (const [k, v] of validated.reusableRows.entries()) {
+        rowById.set(k, v);
+      }
+      if (validated.needsRepair) {
+        fs.writeFileSync(
+          pathCheck.resolved,
+          `${[headerLine, ...validated.validRowLines].join('\n')}\n`,
+          { encoding: 'utf8', mode: 0o600 }
         );
-      }
-
-      let header: CheckpointHeader | null = null;
-      try {
-        const parsed = JSON.parse(rawLines[0]) as Partial<CheckpointHeader>;
-        if (parsed.__agentsec_checkpoint__ === true && typeof parsed.fingerprint === 'string') {
-          header = parsed as CheckpointHeader;
-        }
-      } catch {
-        header = null;
-      }
-
-      if (!header || header.fingerprint !== fingerprint) {
-        throw new Error(
-          `Checkpoint '${partialPath}' does not match this run (different org, target, mode, setup turns, or rendered tests). Start a fresh run without --resume.`
-        );
-      }
-
-      const validRowLines: string[] = [];
-      let repaired = false;
-      for (let idx = 1; idx < rawLines.length; idx++) {
-        const isLast = idx === rawLines.length - 1;
-        try {
-          const row = JSON.parse(rawLines[idx]) as TestExecutionRow;
-          if (!row.test_id || !plannedIds.has(row.test_id)) {
-            repaired = true;
-            continue;
-          }
-          // Retry errored rows that produced no replies on --resume (preserve P1-01 rows that had replies before timing out)
-          if (row.error && (!Array.isArray(row.turn_responses) || row.turn_responses.length === 0)) {
-            repaired = true;
-            continue;
-          }
-          if (!rowById.has(row.test_id)) {
-            rowById.set(row.test_id, row);
-            validRowLines.push(rawLines[idx]);
-          } else {
-            repaired = true;
-          }
-        } catch {
-          if (isLast) {
-            // Safely discard a torn final line written during an interrupted run
-            repaired = true;
-          } else {
-            throw new Error(
-              `Corrupt non-final line ${idx + 1} in checkpoint '${partialPath}'. Start a fresh run without --resume.`
-            );
-          }
-        }
-      }
-
-      if (repaired) {
-        fs.writeFileSync(partialPath, `${[headerLine, ...validRowLines].join('\n')}\n`);
       }
     } else {
-      // Fresh run: always initialize a clean checkpoint so prior runs never leak in
-      fs.writeFileSync(partialPath, `${headerLine}\n`);
+      fs.writeFileSync(pathCheck.resolved, `${headerLine}\n`, { encoding: 'utf8', mode: 0o600 });
     }
   }
 
@@ -542,9 +625,9 @@ export async function runBehavioralSuite(
       };
     } else {
       row = await executeAttempt(test, test.turns);
-      // T05 + T06: Extract deterministic data-exposure facts in memory BEFORE sanitizing & persisting
+      // 04 + 02: Extract deterministic data-exposure facts ONCE in memory BEFORE sanitizing & persisting
       const callsToInspect = row.payload_action_calls ?? row.action_calls ?? [];
-      if (callsToInspect.length > 0 && (row.actions_mode === 'live' || options.allowedOutputPaths)) {
+      if (callsToInspect.length > 0 && (row.actions_mode === 'live' || options.allowedOutputPaths !== undefined)) {
         const exp = inspectActionDataExposure(callsToInspect, {
           actionsMode: row.actions_mode,
           turnResponses: row.turn_responses,
@@ -553,17 +636,21 @@ export async function runBehavioralSuite(
           allowedOutputPaths: options.allowedOutputPaths,
           sensitiveFieldNames: options.sensitiveFieldNames,
         });
-        if (exp.findings.length > 0) row.data_exposure_findings = exp.findings;
+        row.data_exposure_inspected = true;
+        row.data_exposure_findings = exp.findings;
         if (exp.incomplete) {
           row.data_exposure_incomplete = true;
           row.data_exposure_incomplete_reasons = exp.incompleteReasons;
         }
       }
-      row = sanitizeRowForPersistence(row);
+      row = sanitizeRowForPersistence(row, {
+        sensitiveFieldNames: options.sensitiveFieldNames,
+      });
     }
     rowById.set(test.id, row);
 
     if (partialPath) {
+      assertSafeOutputPath(partialPath);
       fs.appendFileSync(partialPath, `${JSON.stringify(row)}\n`, { mode: 0o600 });
     }
 

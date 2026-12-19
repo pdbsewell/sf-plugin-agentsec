@@ -43,8 +43,12 @@ export interface EffectivePrincipal {
   directPermissionSetIds: string[];
   /** Active, non-expired PermissionSetGroup IDs. */
   groupIds: string[];
-  /** All effective PermissionSet IDs (direct + non-muted group members). */
+  /** All confirmed effective PermissionSet IDs (direct + profile + confirmed Updated group aggregates). */
   effectivePermissionSetIds: string[];
+  /** Group aggregate PermissionSet IDs whose PermissionSetGroup status was not confirmed Updated. */
+  uncertainPermissionSetIds?: string[];
+  /** Reasons why specific assigned PermissionSetGroups could not be confirmed current. */
+  uncertainGroupReasons?: Record<string, string>;
   /** Map of permissionSetId -> human-readable Label/Name. */
   permissionSetLabels: Record<string, string>;
   /** Effective system permissions after applying PSG muting semantics. */
@@ -261,6 +265,8 @@ export async function buildAgentSecurityContext(
         directPermissionSetIds: [],
         groupIds: [],
         effectivePermissionSetIds: [],
+        uncertainPermissionSetIds: [],
+        uncertainGroupReasons: {},
         permissionSetLabels: {},
         systemPermissions: {},
         objectPermissions: {},
@@ -379,23 +385,48 @@ export async function buildAgentSecurityContext(
     }
   }
 
-  // T08: Resolve authoritative Type='Group' aggregate PermissionSets for each PermissionSetGroup
+  // T08 / Fix 09: Resolve authoritative Type='Group' aggregate PermissionSets and reconcile ALL assigned group statuses
   const aggregatePsByGroupId = new Map<string, string>();
-  const staleGroupIds = new Set<string>();
+  const confirmedUpdatedGroupIds = new Set<string>();
+  const uncertainGroupReasonById = new Map<string, string>();
   if (allGroupIds.size > 0) {
     const psgStatusRows = await safeSoql(
       'context_psg_status',
       `SELECT Id, Status FROM PermissionSetGroup WHERE Id IN ${inList([...allGroupIds])}`
     );
+    const statusByGroupId = new Map<string, string>();
     for (const r of psgStatusRows ?? []) {
-      const gid = String(r.Id ?? '');
-      const status = String(r.Status ?? '');
-      if (gid && status && status.toLowerCase() !== 'updated') {
-        staleGroupIds.add(gid);
-        gaps.push({
-          layer: 'org',
-          reason: `PermissionSetGroup '${gid}' has non-Updated Status='${status}'; aggregate permissions may be stale`,
-        });
+      const gid = String(r.Id ?? '').trim();
+      if (gid) statusByGroupId.set(gid, r.Status === undefined || r.Status === null ? '' : String(r.Status));
+    }
+
+    for (const gid of allGroupIds) {
+      if (psgStatusRows === null) {
+        // Query failure diagnostic already recorded by safeSoql; record per-group uncertainty without duplicating ctx.gaps
+        uncertainGroupReasonById.set(
+          gid,
+          `PermissionSetGroup '${gid}' status could not be verified because the status query failed; aggregate permissions cannot be confirmed current`
+        );
+        continue;
+      }
+      if (!statusByGroupId.has(gid)) {
+        const reason = `PermissionSetGroup '${gid}' was missing from status query response; aggregate permissions cannot be confirmed current`;
+        uncertainGroupReasonById.set(gid, reason);
+        gaps.push({ layer: 'org', reason });
+        continue;
+      }
+      const rawStatus = statusByGroupId.get(gid) ?? '';
+      const normStatus = rawStatus.trim().toLowerCase();
+      if (normStatus === '') {
+        const reason = `PermissionSetGroup '${gid}' returned blank Status; aggregate permissions cannot be confirmed current`;
+        uncertainGroupReasonById.set(gid, reason);
+        gaps.push({ layer: 'org', reason });
+      } else if (normStatus !== 'updated') {
+        const reason = `PermissionSetGroup '${gid}' has non-Updated Status='${rawStatus.trim()}'; aggregate permissions may be stale`;
+        uncertainGroupReasonById.set(gid, reason);
+        gaps.push({ layer: 'org', reason });
+      } else {
+        confirmedUpdatedGroupIds.add(gid);
       }
     }
 
@@ -480,11 +511,12 @@ export async function buildAgentSecurityContext(
       effectivePsIds.add(id);
     }
 
-    // Resolve each PermissionSetGroup via its authoritative Type='Group' aggregate (never silently union raw members)
+    // Resolve each PermissionSetGroup via its authoritative Type='Group' aggregate (never silently union raw members).
+    // Fix 09: Only groups with positive Status='Updated' + resolved aggregate + details contribute to confirmed effective grants;
+    // uncertain group aggregates are preserved separately in uncertainPermissionSetIds for review.
+    const uncertainPsIds = new Set<string>();
+    const uncertainGroupReasons: Record<string, string> = {};
     for (const [gid, candidatePsId] of groupMap.entries()) {
-      if (staleGroupIds.has(gid)) {
-        p.complete = false;
-      }
       let verifiedAggId = aggregatePsByGroupId.get(gid);
       if (!verifiedAggId && candidatePsId) {
         const cand = psGrantById.get(candidatePsId);
@@ -494,10 +526,9 @@ export async function buildAgentSecurityContext(
       }
       if (!verifiedAggId) {
         p.complete = false;
-        const gap: AuditGap = {
-          layer: 'org',
-          reason: `Could not resolve authoritative Type='Group' aggregate PermissionSet for group '${gid}' on '${p.username}'`,
-        };
+        const reason = `Could not resolve authoritative Type='Group' aggregate PermissionSet for group '${gid}' on '${p.username}'`;
+        uncertainGroupReasons[gid] = reason;
+        const gap: AuditGap = { layer: 'org', reason };
         p.gaps.push(gap);
         gaps.push(gap);
         continue;
@@ -505,20 +536,31 @@ export async function buildAgentSecurityContext(
       const aggGrant = psGrantById.get(verifiedAggId);
       if (!aggGrant) {
         p.complete = false;
-        const gap: AuditGap = {
-          layer: 'org',
-          reason: `Missing PermissionSet details for group aggregate '${verifiedAggId}' (group '${gid}') on '${p.username}'`,
-        };
+        const reason = `Missing PermissionSet details for group aggregate '${verifiedAggId}' (group '${gid}') on '${p.username}'`;
+        uncertainGroupReasons[gid] = reason;
+        const gap: AuditGap = { layer: 'org', reason };
         p.gaps.push(gap);
         gaps.push(gap);
         continue;
       }
-      directGrants.push(aggGrant);
       p.permissionSetLabels[verifiedAggId] = aggGrant.label;
+      if (!confirmedUpdatedGroupIds.has(gid)) {
+        p.complete = false;
+        const reason =
+          uncertainGroupReasonById.get(gid) ??
+          `PermissionSetGroup '${gid}' status was not confirmed Updated; aggregate permissions cannot be treated as confirmed`;
+        uncertainPsIds.add(verifiedAggId);
+        uncertainGroupReasons[gid] = reason;
+        p.gaps.push({ layer: 'org', reason });
+        continue;
+      }
+      directGrants.push(aggGrant);
       effectivePsIds.add(verifiedAggId);
     }
 
     p.effectivePermissionSetIds = [...effectivePsIds];
+    p.uncertainPermissionSetIds = [...uncertainPsIds];
+    p.uncertainGroupReasons = uncertainGroupReasons;
     p.systemPermissions = resolveEffectiveSystemPermissions(directGrants, {}, {});
   }
 

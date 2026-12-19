@@ -110,11 +110,32 @@ const SAFE_CHILD_ENV_EXACT = new Set([
   'no_proxy',
 ]);
 
-const SENSITIVE_SF_ENV_RE = /(?:SECRET|TOKEN|AUTH_URL|PASSWORD|KEY)$/i;
+const SAFE_SF_CHILD_ENV_EXACT = new Set([
+  'SF_TARGET_ORG',
+  'SF_TARGET_DEV_HUB',
+  'SF_API_VERSION',
+  'SF_LOG_LEVEL',
+  'SF_AUTOUPDATE_DISABLE',
+  'SF_DISABLE_AUTOUPDATE',
+  'SF_SKIP_NEW_VERSION_CHECK',
+  'SF_USE_GENERIC_UNIX_KEYCHAIN',
+  'SF_CONTAINER_MODE',
+  'SF_NO_COLOR',
+  'SF_CONFIG_DIR',
+  'SF_DATA_DIR',
+  'SF_CACHE_DIR',
+  'SF_DISABLE_LOG_FILE',
+  'SFDX_DEFAULTUSERNAME',
+  'SFDX_API_VERSION',
+  'SFDX_DISABLE_AUTOUPDATE',
+  'SFDX_USE_GENERIC_UNIX_KEYCHAIN',
+  'SFDX_CONTAINER_MODE',
+]);
 
 /**
  * Builds a minimal, sanitized child-process environment so unrelated parent secrets
- * are never inherited by `sf` subprocesses.
+ * (including suffixed SF_/SFDX_ credentials like SFDX_AUTH_URL_STAGING) are never
+ * inherited by `sf` subprocesses.
  */
 export function buildMinimalChildEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env
@@ -124,9 +145,9 @@ export function buildMinimalChildEnv(
     if (v === undefined) continue;
     if (
       SAFE_CHILD_ENV_EXACT.has(k) ||
+      SAFE_SF_CHILD_ENV_EXACT.has(k) ||
       k.startsWith('LC_') ||
-      k.startsWith('XDG_') ||
-      ((k.startsWith('SF_') || k.startsWith('SFDX_')) && !SENSITIVE_SF_ENV_RE.test(k))
+      k.startsWith('XDG_')
     ) {
       out[k] = v;
     }

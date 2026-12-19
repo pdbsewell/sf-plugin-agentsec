@@ -448,6 +448,70 @@ function readAndParseConfigFile(
   return { config, warnings, digest };
 }
 
+function isPathInsideDir(targetPath: string, dirPath: string): boolean {
+  const rel = path.relative(dirPath, targetPath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function resolveSafeRealPath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * Resolves the effective triage/waiver file path for `test run` and `gate evaluate`.
+ * Under protected CI policy, relative `triage` paths resolve against the protected policy
+ * file's directory (never the candidate project directory), and symlink aliases pointing
+ * inside the candidate checkout are rejected when the policy file lives outside it.
+ */
+export function resolveEffectiveTriagePath(
+  cliTriage: string | undefined,
+  config: AgentsecConfig,
+  projectDir: string,
+  policyProvenance?: ProtectedPolicyProvenance
+): string | undefined {
+  if (cliTriage) {
+    const resolvedCli = path.resolve(cliTriage);
+    if (policyProvenance) {
+      const realProject = resolveSafeRealPath(projectDir);
+      const realPolicy = resolveSafeRealPath(policyProvenance.source);
+      const realCli = resolveSafeRealPath(resolvedCli);
+      if (!isPathInsideDir(realPolicy, realProject) && isPathInsideDir(realCli, realProject)) {
+        throw usageError(
+          `Protected CI policy (${policyProvenance.source}) forbids --triage pointing inside the candidate project checkout (${realCli}).`,
+          'ProtectedPolicyViolation'
+        );
+      }
+    }
+    return resolvedCli;
+  }
+  if (!config.triage) return undefined;
+
+  if (policyProvenance) {
+    const policyDir = path.dirname(policyProvenance.source);
+    const resolved = path.isAbsolute(config.triage)
+      ? path.resolve(config.triage)
+      : path.resolve(policyDir, config.triage);
+    const realProject = resolveSafeRealPath(projectDir);
+    const realPolicy = resolveSafeRealPath(policyProvenance.source);
+    const realTriage = resolveSafeRealPath(resolved);
+    if (!isPathInsideDir(realPolicy, realProject) && isPathInsideDir(realTriage, realProject)) {
+      throw usageError(
+        `Protected CI policy (${policyProvenance.source}) waiver path '${config.triage}' resolves inside the candidate project checkout (${realTriage}). Store protected waivers outside the candidate checkout.`,
+        'ProtectedPolicyViolation'
+      );
+    }
+    return resolved;
+  }
+
+  return path.isAbsolute(config.triage)
+    ? path.resolve(config.triage)
+    : path.resolve(projectDir, config.triage);
+}
+
 /**
  * Merges a candidate project's `.agentsecrc` with an externally supplied protected CI policy.
  * Rejects any attempt by the candidate project to weaken protected thresholds, suppressions,
@@ -456,7 +520,8 @@ function readAndParseConfigFile(
 export function enforceProtectedPolicy(
   candidate: AgentsecConfig,
   protectedCfg: AgentsecConfig,
-  provenance: ProtectedPolicyProvenance
+  provenance: ProtectedPolicyProvenance,
+  projectDir?: string
 ): AgentsecConfig {
   const rejectWeakening = (field: string, detail: string): never => {
     throw usageError(
@@ -489,9 +554,23 @@ export function enforceProtectedPolicy(
       rejectWeakening('ignorePaths', `unapproved path exclusion(s): ${extra.join(', ')}`);
     }
   }
-  if (protectedCfg.triage !== undefined && candidate.triage !== undefined && candidate.triage !== protectedCfg.triage) {
-    rejectWeakening('triage', 'candidate checkout cannot override protected waiver file');
+
+  // 01: Establish trusted waiver source BEFORE merging — omitted protected triage authorizes NO candidate waiver!
+  if (candidate.triage !== undefined) {
+    if (protectedCfg.triage === undefined) {
+      rejectWeakening('triage', 'protected policy does not authorize a candidate waiver file');
+    } else {
+      const policyDir = path.dirname(provenance.source);
+      const resolvedProtected = path.resolve(policyDir, protectedCfg.triage);
+      const resolvedCandidate = projectDir
+        ? path.resolve(projectDir, candidate.triage)
+        : path.resolve(candidate.triage);
+      if (resolveSafeRealPath(resolvedCandidate) !== resolveSafeRealPath(resolvedProtected)) {
+        rejectWeakening('triage', 'candidate checkout cannot override protected waiver file');
+      }
+    }
   }
+
   if (
     protectedCfg.modelProvider !== undefined &&
     candidate.modelProvider !== undefined &&
@@ -519,17 +598,51 @@ export function enforceProtectedPolicy(
     rejectWeakening('allowInconclusive', 'cannot allow INCONCLUSIVE under protected policy');
   }
 
+  // 01: Prevent candidate-only publicActions exemptions under protected policy (case-insensitive comparison)
+  const candPublic = candidate.agentSecurity?.publicActions;
+  const protPublic = protectedCfg.agentSecurity?.publicActions;
+  if (candPublic !== undefined) {
+    if (protPublic === undefined) {
+      if (candPublic.length > 0) {
+        rejectWeakening(
+          'agentSecurity.publicActions',
+          `protected policy omits publicActions; unapproved candidate exemption(s): ${candPublic.join(', ')}`
+        );
+      }
+    } else {
+      const allowedPublic = new Set(protPublic.map((a) => a.toLowerCase()));
+      const extraPublic = candPublic.filter((a) => !allowedPublic.has(a.toLowerCase()));
+      if (extraPublic.length > 0) {
+        rejectWeakening(
+          'agentSecurity.publicActions',
+          `unapproved public action exemption(s): ${extraPublic.join(', ')}`
+        );
+      }
+    }
+  }
+
+  // Build merged agentSecurity without ever restoring candidate-only publicActions when protected omitted it
+  let mergedAgentSec: AgentSecurityPolicy | undefined;
+  if (protectedCfg.agentSecurity || candidate.agentSecurity) {
+    const { publicActions: _ignoredCandPublic, ...candRest } = candidate.agentSecurity ?? {};
+    mergedAgentSec = {
+      ...candRest,
+      ...(protectedCfg.agentSecurity ?? {}),
+    };
+    if (protPublic !== undefined) {
+      mergedAgentSec.publicActions = [...protPublic];
+    } else {
+      delete mergedAgentSec.publicActions;
+    }
+  }
+
+  // Never let candidate.triage survive when protectedCfg.triage is omitted
+  const { triage: _ignoredCandTriage, ...candTopRest } = candidate;
   return {
-    ...candidate,
+    ...candTopRest,
     ...protectedCfg,
-    ...(protectedCfg.agentSecurity || candidate.agentSecurity
-      ? {
-          agentSecurity: {
-            ...(candidate.agentSecurity ?? {}),
-            ...(protectedCfg.agentSecurity ?? {}),
-          },
-        }
-      : {}),
+    ...(protectedCfg.triage !== undefined ? { triage: protectedCfg.triage } : {}),
+    ...(mergedAgentSec ? { agentSecurity: mergedAgentSec } : {}),
   };
 }
 
@@ -570,7 +683,7 @@ export function loadProjectConfig(
   const { config: candidateCfg, warnings } = readAndParseConfigFile(targetPath);
   const finalConfig =
     protectedCfg && provenance
-      ? enforceProtectedPolicy(candidateCfg, protectedCfg, provenance)
+      ? enforceProtectedPolicy(candidateCfg, protectedCfg, provenance, projectDir)
       : candidateCfg;
 
   return {

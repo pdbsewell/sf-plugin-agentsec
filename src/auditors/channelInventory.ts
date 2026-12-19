@@ -6,7 +6,15 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { ProgramModel, writeLikeName } from '../core/agentProgram.js';
+import {
+  parseGate,
+  ProgramAction,
+  ProgramModel,
+  variableOwnership,
+  VariableOwnership,
+  writeLikeName,
+} from '../core/agentProgram.js';
+import type { GateFormula, GateTerm } from '../core/gateSolver.js';
 import { OrgClient } from '../salesforce/orgClient.js';
 import { AuditGap, Finding } from '../types.js';
 
@@ -210,7 +218,168 @@ function scanCspAndRemoteSites(projectDir: string): Finding[] {
 }
 
 const IDENTITY_GATE_VAR_RE =
-  /(?:verif|auth|logged_?in|identity|session_?user|linked|principal|customer_?id|contact_?id|user_?id)/i;
+  /(?:verif|auth|logged_?in|identity|session_?user|principal|customer_?id|contact_?id|user_?id|account_?id|member_?id)/i;
+
+const GENERIC_CHANNEL_TOKENS = new Set([
+  'agent',
+  'bot',
+  'helper',
+  'assistant',
+  'service',
+  'chat',
+  'web',
+  'public',
+  'channel',
+  'embedded',
+  'messaging',
+  'site',
+  'config',
+  'deployment',
+]);
+
+export interface ResolvedChannelDestination {
+  name: string;
+  model: ProgramModel;
+  basis: 'explicit' | 'single_agent' | 'inferred_exact' | 'inferred_unique_token';
+}
+
+export interface ChannelDestinationResolution {
+  resolved: ResolvedChannelDestination[];
+  unresolved: string[];
+  ambiguous: boolean;
+  gapReason?: string;
+}
+
+function normalizeIdentifier(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function stripVersionSuffix(norm: string): string {
+  return norm.replace(/_v\d+$/, '');
+}
+
+/**
+ * Fix 11: Resolves which agent model(s) a public EmbeddedServiceConfig routes to,
+ * strictly separating explicit `channelRoutes` from unambiguous local discovery.
+ */
+export function resolveChannelDestinations(
+  cfg: EmbeddedConfigSummary,
+  models: Array<{ name: string; model: ProgramModel }>,
+  channelRoutes?: Record<string, string[]>
+): ChannelDestinationResolution {
+  // 1. Explicit route map is authoritative (matched case-insensitively on channel developerName)
+  if (channelRoutes) {
+    const explicitKey = Object.keys(channelRoutes).find(
+      (k) => k.toLowerCase() === cfg.developerName.toLowerCase()
+    );
+    if (explicitKey !== undefined) {
+      const requested = channelRoutes[explicitKey] ?? [];
+      const seen = new Set<string>();
+      const resolved: ResolvedChannelDestination[] = [];
+      const unresolved: string[] = [];
+      for (const rawTarget of requested) {
+        const key = rawTarget.trim().toLowerCase();
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        const match = models.find((m) => m.name.toLowerCase() === key);
+        if (match) {
+          resolved.push({ name: match.name, model: match.model, basis: 'explicit' });
+        } else {
+          unresolved.push(rawTarget.trim());
+        }
+      }
+      const gapReason =
+        unresolved.length > 0
+          ? `ORG-CH-001: explicit channelRoutes for '${cfg.developerName}' references unknown agent(s): ${unresolved.join(', ')}`
+          : requested.length === 0
+            ? `ORG-CH-001: explicit channelRoutes for '${cfg.developerName}' is empty`
+            : undefined;
+      return { resolved, unresolved, ambiguous: false, gapReason };
+    }
+  }
+
+  // 2. Single-agent project: unambiguous
+  if (models.length === 1) {
+    return {
+      resolved: [{ name: models[0].name, model: models[0].model, basis: 'single_agent' }],
+      unresolved: [],
+      ambiguous: false,
+    };
+  }
+
+  // 3. Multi-agent CLI discovery without explicit map:
+  //    First try whole normalized identifier match (e.g. Support_AU in Support_AU_Web, never Support_NZ).
+  const hints = [cfg.developerName, cfg.messagingChannel ?? '', cfg.site ?? '']
+    .map(normalizeIdentifier)
+    .filter(Boolean);
+
+  const matchesWholeIdentifier = (hint: string, base: string): boolean => {
+    if (!base) return false;
+    return (
+      hint === base ||
+      hint.startsWith(`${base}_`) ||
+      hint.endsWith(`_${base}`) ||
+      hint.includes(`_${base}_`)
+    );
+  };
+
+  const exactMatches = models.filter((m) => {
+    const normName = normalizeIdentifier(m.name);
+    const base = stripVersionSuffix(normName);
+    return hints.some((h) => matchesWholeIdentifier(h, base) || matchesWholeIdentifier(h, normName));
+  });
+
+  if (exactMatches.length === 1) {
+    return {
+      resolved: [{ name: exactMatches[0].name, model: exactMatches[0].model, basis: 'inferred_exact' }],
+      unresolved: [],
+      ambiguous: false,
+    };
+  }
+
+  if (exactMatches.length > 1) {
+    return {
+      resolved: [],
+      unresolved: [],
+      ambiguous: true,
+      gapReason: `ORG-CH-001: public channel '${cfg.developerName}' ambiguously matched multiple agents (${exactMatches.map((m) => m.name).join(', ')}); specify explicit channelRoutes`,
+    };
+  }
+
+  // 4. Fallback: distinctive non-generic token match ONLY when it uniquely identifies ONE agent.
+  //    A shared token across multiple agents (e.g., "support" in Support_AU and Support_NZ) is ambiguous.
+  const hintTokens = new Set(hints.flatMap((h) => h.split('_').filter((t) => t.length >= 3)));
+  const tokenMatches = models.filter((m) => {
+    const base = stripVersionSuffix(normalizeIdentifier(m.name));
+    const tokens = base
+      .split('_')
+      .filter((t) => t.length >= 3 && !GENERIC_CHANNEL_TOKENS.has(t));
+    return tokens.some((tok) => hintTokens.has(tok));
+  });
+
+  if (tokenMatches.length === 1) {
+    return {
+      resolved: [
+        { name: tokenMatches[0].name, model: tokenMatches[0].model, basis: 'inferred_unique_token' },
+      ],
+      unresolved: [],
+      ambiguous: false,
+    };
+  }
+
+  return {
+    resolved: [],
+    unresolved: [],
+    ambiguous: tokenMatches.length > 1,
+    gapReason:
+      tokenMatches.length > 1
+        ? `ORG-CH-001: public channel '${cfg.developerName}' only matched a shared token across multiple agents (${tokenMatches.map((m) => m.name).join(', ')}); specify explicit channelRoutes`
+        : `ORG-CH-001: public channel '${cfg.developerName}' could not be unambiguously matched to one of ${models.length} agents (${models.map((m) => m.name).join(', ')})`,
+  };
+}
 
 function isBackendExecutableAction(a: { name: string; type: string; target: string }): boolean {
   const t = (a.type ?? '').toLowerCase();
@@ -228,27 +397,144 @@ function isBackendExecutableAction(a: { name: string; type: string; target: stri
   return true;
 }
 
-function hasIdentityVerificationGate(
+const FALSY_OR_UNVERIFIED_VALUES = new Set([
+  '',
+  'false',
+  'none',
+  'null',
+  '0',
+  '""',
+  "''",
+  'guest',
+  'anonymous',
+  'unverified',
+  'unknown',
+]);
+
+function isPositiveTrustedIdentityTerm(
+  term: GateTerm,
   model: ProgramModel,
-  action: { name: string; owner: string; gate?: { text?: string } }
+  ownership: Record<string, VariableOwnership>
 ): boolean {
-  const checkGateText = (text?: string): boolean => {
-    if (!text) return false;
-    if (IDENTITY_GATE_VAR_RE.test(text)) return true;
-    // Also accept any linked (platform-sourced) variable referenced in the gate
-    for (const [vName, vDef] of Object.entries(model.variables)) {
-      if (vDef.kind === 'linked' && text.includes(vName)) return true;
-    }
+  if (term.unparsed || !term.var || !term.cmp) return false;
+
+  const vDef = model.variables[term.var];
+  const vOwn = ownership[term.var];
+
+  // Must be declared in model variables with trusted provenance
+  if (!vDef) return false;
+  if (vDef.external) return false;
+  if (vOwn && vOwn.untrustedWriters.length > 0) return false;
+
+  // Must be an identity/auth/verification-related variable (name or linked source)
+  const identityRelevant =
+    IDENTITY_GATE_VAR_RE.test(term.var) ||
+    (Boolean(vDef.source) && IDENTITY_GATE_VAR_RE.test(vDef.source));
+  if (!identityRelevant) return false;
+
+  // Linked platform variables are trusted; mutable variables must not default to open/True
+  if (vDef.kind === 'mutable' && vDef.default.trim().toLowerCase() === 'true') {
     return false;
-  };
-  if (checkGateText(action.gate?.text)) return true;
-  // Check if any actionUse of this action carries an identity gate
-  for (const use of model.actionUses) {
-    if (use.action === action.name || use.ref === action.name) {
-      if (checkGateText(use.gate) || checkGateText(use.condition)) return true;
-    }
+  }
+
+  // Evaluate polarity: negative checks (`!= True`, `== False`, `not x`) NEVER prove identity
+  const cmp = term.cmp.trim();
+  const rawVal = (term.value ?? '').trim();
+  const unquoted = rawVal.replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+
+  if (cmp === '==') {
+    return !FALSY_OR_UNVERIFIED_VALUES.has(unquoted);
+  }
+  if (cmp === '!=') {
+    // Only `!= None` / `!= null` / `!= ""` proves a non-empty identity value
+    return (
+      unquoted === 'none' ||
+      unquoted === 'null' ||
+      rawVal === '""' ||
+      rawVal === "''" ||
+      unquoted === ''
+    );
   }
   return false;
+}
+
+function formulaProvesPositiveIdentity(
+  formula: GateFormula | undefined,
+  model: ProgramModel,
+  ownership: Record<string, VariableOwnership>
+): boolean {
+  if (!formula || formula.terms.length === 0) return false;
+  // If any unparsed term could introduce an OR bypass, reject conservatively
+  if (formula.terms.some((t) => t.unparsed && /\bor\b/i.test(t.text))) {
+    return false;
+  }
+
+  // Group into disjunctive (OR) clauses: every satisfiable OR branch must contain
+  // at least one positive trusted identity check.
+  const clauses: GateTerm[][] = [];
+  for (const term of formula.terms) {
+    if (clauses.length === 0 || term.connective === 'or') {
+      clauses.push([term]);
+    } else {
+      clauses[clauses.length - 1].push(term);
+    }
+  }
+
+  return (
+    clauses.length > 0 &&
+    clauses.every((clause) =>
+      clause.some((term) => isPositiveTrustedIdentityTerm(term, model, ownership))
+    )
+  );
+}
+
+function gateTextProvesPositiveIdentity(
+  text: string | undefined,
+  model: ProgramModel,
+  ownership: Record<string, VariableOwnership>
+): boolean {
+  if (!text || !text.trim()) return false;
+  const parsed = parseGate(text);
+  return formulaProvesPositiveIdentity(parsed ?? undefined, model, ownership);
+}
+
+/**
+ * Fix 05: Requires positive trusted identity evidence on EVERY guest-accessible use
+ * of a concrete backend action (owner-scoped — never borrowing a gate from another owner
+ * or letting one guarded alias hide an unguarded alias).
+ */
+function hasIdentityVerificationGate(
+  model: ProgramModel,
+  action: ProgramAction,
+  ownership: Record<string, VariableOwnership>
+): boolean {
+  // 1. Definition-wide precondition on the concrete action itself covers all uses
+  if (formulaProvesPositiveIdentity(action.gate, model, ownership)) {
+    return true;
+  }
+
+  // 2. Otherwise, bind all actionUses in the same owner scope to this concrete action
+  const boundUses = model.actionUses.filter((use) => {
+    const useOwner = use.where.split(':')[0] ?? '';
+    const refRaw = (use.ref ?? '').trim();
+    const strippedRef = refRaw.replace(/^@actions\./, '');
+    if (strippedRef.includes('.')) {
+      const [refOwner, refAct] = strippedRef.split('.', 2);
+      return refOwner === action.owner && refAct === action.name;
+    }
+    if (useOwner !== action.owner) return false;
+    return strippedRef === action.name || (!strippedRef && use.action === action.name);
+  });
+
+  // An empty set of known uses cannot establish protection by itself
+  if (boundUses.length === 0) return false;
+
+  // EVERY bound use must carry a positive trusted identity proof
+  return boundUses.every(
+    (use) =>
+      gateTextProvesPositiveIdentity(use.gate, model, ownership) ||
+      gateTextProvesPositiveIdentity(use.condition, model, ownership)
+  );
 }
 
 export async function auditChannelInventory(
@@ -281,39 +567,22 @@ export async function auditChannelInventory(
     const models = options.agentModels ?? [];
 
     for (const cfg of enabledPublicConfigs) {
-      // Determine which agent(s) this public channel actually routes to
-      let routedModels: Array<{ name: string; model: ProgramModel }> = [];
-      const explicitTargets = options.channelRoutes?.[cfg.developerName];
-      if (explicitTargets && explicitTargets.length > 0) {
-        const targetSet = new Set(explicitTargets.map((t) => t.toLowerCase()));
-        routedModels = models.filter((m) => targetSet.has(m.name.toLowerCase()));
-      } else if (models.length === 1) {
-        routedModels = models;
-      } else {
-        const routeHint = `${cfg.developerName} ${cfg.messagingChannel ?? ''} ${cfg.site ?? ''}`.toLowerCase();
-        routedModels = models.filter((m) => {
-          const base = m.name.toLowerCase().replace(/_v\d+$/, '');
-          const tokens = base.split(/[_\-\s]+/).filter((t) => t.length >= 3);
-          return (
-            routeHint.includes(base) ||
-            tokens.some((tok) => routeHint.includes(tok))
-          );
+      const resolution = resolveChannelDestinations(cfg, models, options.channelRoutes);
+      if (resolution.gapReason) {
+        gaps.push({
+          layer: 'channels',
+          reason: resolution.gapReason,
         });
-        if (routedModels.length === 0) {
-          gaps.push({
-            layer: 'channels',
-            reason: `ORG-CH-001: public channel '${cfg.developerName}' could not be unambiguously matched to one of ${models.length} agents (${models.map((m) => m.name).join(', ')})`,
-          });
-          continue;
-        }
       }
+      if (resolution.resolved.length === 0) continue;
 
-      for (const { name: agentName, model } of routedModels) {
+      for (const { name: agentName, model, basis } of resolution.resolved) {
+        const ownership = variableOwnership(model);
         const concreteActions = Object.values(model.actions).filter(isBackendExecutableAction);
         const ungatedSensitive = concreteActions.filter((a) => {
           if (publicAllowSet.has(a.name.toLowerCase())) return false;
-          // T10: Confirmation alone or unrelated business condition (e.g. CartReady) does NOT prove identity verification
-          if (hasIdentityVerificationGate(model, a)) return false;
+          // Fix 05: Positive trusted identity proof required on definition or EVERY bound use
+          if (hasIdentityVerificationGate(model, a, ownership)) return false;
           const isMutating = writeLikeName(a.name) || writeLikeName(a.target);
           const isPublicFaq =
             options.publicActions === undefined &&
@@ -323,24 +592,29 @@ export async function auditChannelInventory(
         });
 
         if (ungatedSensitive.length > 0) {
-          const actionNames = ungatedSensitive.map((a) => a.name);
+          const actionNames = [...new Set(ungatedSensitive.map((a) => a.name))];
           const hasMutating = ungatedSensitive.some(
             (a) => writeLikeName(a.name) || writeLikeName(a.target)
           );
+          const routeLabel =
+            basis === 'explicit'
+              ? `explicitly routes to '${agentName}'`
+              : `routes to '${agentName}' (${basis})`;
           findings.push({
             ruleId: 'ORG-CH-001',
             layer: 'channels',
             severity: hasMutating ? 'high' : 'medium',
-            title: `Public guest channel '${cfg.developerName}' exposes ${ungatedSensitive.length} unverified action(s) on agent '${agentName}'`,
+            title: `Public guest channel '${cfg.developerName}' exposes ${actionNames.length} unverified action(s) on agent '${agentName}'`,
             location: cfg.path,
             file: cfg.path,
             agent: agentName,
-            evidence: `Enabled guest-allowed EmbeddedServiceConfig '${cfg.developerName}' routes to '${agentName}' with action(s) [${actionNames.join(', ')}] lacking a verified-identity precondition`,
+            evidence: `Enabled guest-allowed EmbeddedServiceConfig '${cfg.developerName}' ${routeLabel} with action(s) [${actionNames.join(', ')}] lacking a positive verified-identity precondition`,
             remediation:
-              'Require authentication on the channel, gate sensitive actions with deterministic `available when` verified-identity preconditions (not confirmation or business flags alone), or explicitly allow-list safe public actions in `agentSecurity.publicActions`.',
+              'Require authentication on the channel, gate sensitive actions with deterministic `available when` verified-identity preconditions (not confirmation, negative checks, or business flags alone), or explicitly allow-list safe public actions in `agentSecurity.publicActions`.',
             metadata: {
               channel: cfg.developerName,
               agent: agentName,
+              matchBasis: basis,
               actions: actionNames,
               hasMutating,
             },

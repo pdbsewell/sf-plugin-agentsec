@@ -48,7 +48,11 @@ failOnUnreached: true
 
 # Optional Agentforce-specific security policy (all checks work out-of-the-box without this block)
 # For protected CI enforcement, pass an external baseline via AGENTSEC_POLICY_FILE=<path>
-# so candidate PRs cannot weaken thresholds, suppressions, or allowlists.
+# so candidate PRs cannot weaken thresholds, suppressions, waivers, or publicActions allowlists.
+# Under protected policy:
+#   - Relative `triage` paths resolve against the protected policy file's directory (outside the candidate checkout).
+#   - Omitting `agentSecurity.publicActions` preserves the built-in read-only FAQ default while forbidding candidate exemptions;
+#     setting `publicActions: []` explicitly disables all public-action exemptions.
 # agentSecurity:
 #   sensitiveClassifications: [Restricted, Confidential, MissionCritical]
 #   allowedSensitiveFields:

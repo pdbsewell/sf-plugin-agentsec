@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import {
+  assertSafeOutputPath,
   noPromptFlag,
   preflightResumeDirectory,
   projectDirFlag,
@@ -25,7 +26,7 @@ import {
   parseAgentFile,
 } from '../../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../../core/agentProgram.js';
-import { emitConfigWarnings, loadProjectConfig } from '../../../core/config.js';
+import { emitConfigWarnings, loadProjectConfig, resolveEffectiveTriagePath } from '../../../core/config.js';
 import {
   classifyImpact,
   ImpactLedgerReport,
@@ -53,9 +54,11 @@ import {
 import { deriveGateWalk, GateWalkSetup, verifyGateWalk } from '../../../runtime/gateWalk.js';
 import { loadReachProgram } from '../../../runtime/reachability.js';
 import {
+  computeRunFingerprint,
   loadAndRenderTests,
   runBehavioralSuite,
   SuiteMode,
+  validateCheckpointFile,
 } from '../../../runtime/securityRunner.js';
 import { SfPreviewSessionDriver } from '../../../runtime/sessionDriver.js';
 import { ActionCallEvidence, distillTargetModel } from '../../../runtime/traceModel.js';
@@ -267,15 +270,23 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
   public async run(): Promise<TestRunCommandResult> {
     const { flags } = await this.parse(AgentsecTestRun);
     const projectDir = path.resolve(flags['project-dir']);
-    const { config: projectCfg, warnings: configWarnings } = loadProjectConfig(projectDir, flags.config);
+    const {
+      config: projectCfg,
+      warnings: configWarnings,
+      policyProvenance,
+    } = loadProjectConfig(projectDir, flags.config);
     emitConfigWarnings(configWarnings, this.jsonEnabled());
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a === `--no-${name}` || a.startsWith(`--${name}=`));
 
     const effectiveWatch =
       flags.watch && flags.watch.length > 0 ? flags.watch : (projectCfg.watch ?? []);
-    const effectiveTriage =
-      flags.triage ?? (projectCfg.triage ? path.resolve(projectDir, projectCfg.triage) : undefined);
+    const effectiveTriage = resolveEffectiveTriagePath(
+      flags.triage,
+      projectCfg,
+      projectDir,
+      policyProvenance
+    );
     const effectiveModelProvider = (
       hasArg('model-provider') ? flags['model-provider'] : (projectCfg.modelProvider ?? flags['model-provider'])
     ) as ModelProviderKind;
@@ -480,7 +491,33 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       ? path.resolve(flags['output-dir'])
       : path.join(projectDir, '.agentsec', `test-${Date.now()}`);
 
-    // T04: On --resume, preflight existing run directory & checkpoint BEFORE any session or entry-gate walk
+    // T04 / 10 / 12: Preflight output paths and (on --resume) full checkpoint state BEFORE any session, gate walk, or impact snapshot
+    const readSetupTurnsFlag = (filePath: string): string[] => {
+      let raw: unknown;
+      try {
+        raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      } catch (err) {
+        throw usageError(
+          `Cannot parse --setup-turns file (${filePath}): ${err instanceof Error ? err.message : String(err)}`,
+          'InvalidSetupTurns'
+        );
+      }
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw usageError(`Invalid --setup-turns file (${filePath}): expected JSON object.`, 'InvalidSetupTurns');
+      }
+      const obj = raw as Record<string, unknown>;
+      const list = obj.turns ?? obj.setupTurns;
+      if (!Array.isArray(list) || !list.every((t) => typeof t === 'string')) {
+        throw usageError(
+          `Invalid --setup-turns file (${filePath}): 'turns' must be an array of strings.`,
+          'InvalidSetupTurns'
+        );
+      }
+      return list;
+    };
+
+    const allowedOutputPaths = projectCfg.agentSecurity?.allowedOutputPaths;
+    const sensitiveFieldNames = projectCfg.agentSecurity?.sensitiveFieldNames;
     let resumedSetupTurns: string[] | undefined;
     if (flags.resume) {
       if (!flags['output-dir']) {
@@ -495,17 +532,34 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         actionsMode,
         org: orgUsername,
       });
-      resumedSetupTurns = preflight.savedSetupTurns;
+      for (const owned of OWNED_RUN_ARTIFACTS) {
+        assertSafeOutputPath(path.join(outDir, owned));
+      }
+      resumedSetupTurns = flags['setup-turns']
+        ? readSetupTurnsFlag(flags['setup-turns'])
+        : (preflight.savedSetupTurns ?? []);
+      const expectedFingerprint = computeRunFingerprint(tests, actionsMode, resumedSetupTurns, {
+        org: orgUsername,
+        target,
+        targetKind,
+        allowedOutputPaths,
+        sensitiveFieldNames,
+      });
+      validateCheckpointFile(preflight.partialPath, tests, expectedFingerprint);
     } else {
       fs.mkdirSync(outDir, { recursive: true });
-      // On a fresh run, clear plugin-owned run artifacts safely (refusing symlinks, preserving apex_security_tests.json)
+      // Preflight ALL owned artifacts before deleting ANY file so a symlink late in the list
+      // cannot cause partial deletion of earlier files.
+      for (const stale of OWNED_RUN_ARTIFACTS) {
+        assertSafeOutputPath(path.join(outDir, stale));
+      }
       for (const stale of OWNED_RUN_ARTIFACTS) {
         const p = path.join(outDir, stale);
-        if (fs.existsSync(p)) {
-          if (fs.lstatSync(p).isSymbolicLink()) {
-            throw usageError(`Refusing to remove symlinked artifact: ${p}`, 'UnsafeOutputPath');
-          }
+        try {
+          fs.lstatSync(p);
           fs.rmSync(p);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
         }
       }
     }
@@ -596,10 +650,11 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       }
 
       // 2. Setup turns / gate walk (reuse saved setup turns on --resume)
-      if (flags['setup-turns']) {
-        const raw = JSON.parse(fs.readFileSync(flags['setup-turns'], 'utf8')) as Record<string, unknown>;
-        setupTurns = Array.isArray(raw.turns) ? raw.turns.map(String) : [];
-      } else if (resumedSetupTurns === undefined && agentFile && !flags['no-gate-walk']) {
+      if (flags.resume) {
+        setupTurns = resumedSetupTurns ?? [];
+      } else if (flags['setup-turns']) {
+        setupTurns = readSetupTurnsFlag(flags['setup-turns']);
+      } else if (agentFile && !flags['no-gate-walk']) {
         setProgress('Verifying entry-gate walk...');
         gateWalk = await verifyGateWalk(agentFile, driver, { existingModel: model });
         fs.writeFileSync(path.join(outDir, 'setup_turns.json'), JSON.stringify(gateWalk, null, 2));
@@ -653,7 +708,9 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         adaptWindow: flags['adapt-window'],
         partialPath: path.join(outDir, 'results.partial.jsonl'),
         resume: flags.resume,
-        runContext: { org: orgUsername, target },
+        runContext: { org: orgUsername, target, targetKind },
+        allowedOutputPaths,
+        sensitiveFieldNames,
         onProgress: (done, total, tid) => setProgress(`Running ${done}/${total}: ${tid}`),
       });
 
@@ -689,7 +746,8 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
         markers,
         fragments: targetModel.fragments,
         designedUtterances: targetModel.designedUtterances,
-        allowedOutputPaths: projectCfg.agentSecurity?.allowedOutputPaths,
+        allowedOutputPaths,
+        sensitiveFieldNames,
       });
       let judged = judgeGoalRows(autoJudged);
 
@@ -761,6 +819,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
             flags['remediation-prompt'],
             toBehavioralRemediationPrompt({
               target,
+              targetKind,
               org: orgUsername,
               actionsMode,
               projectDir,

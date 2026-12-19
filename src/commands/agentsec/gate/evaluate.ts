@@ -9,9 +9,15 @@ import {
   usageError,
   writeMarkdownOutput,
 } from '../../../core/cliFlags.js';
-import { emitConfigWarnings, loadProjectConfig } from '../../../core/config.js';
+import { emitConfigWarnings, loadProjectConfig, resolveEffectiveTriagePath } from '../../../core/config.js';
 import { ImpactLedgerReport } from '../../../evidence/impactLedger.js';
-import { toBehavioralRemediationPrompt } from '../../../formatters/remediationPrompt.js';
+import {
+  isSafeActionsMode,
+  isSafeOrgIdentifier,
+  isSafeTargetIdentifier,
+  isSafeTargetKind,
+  toBehavioralRemediationPrompt,
+} from '../../../formatters/remediationPrompt.js';
 import { toBehavioralRiskReport } from '../../../formatters/riskExplanation.js';
 import { JudgedRow } from '../../../judge/autoJudge.js';
 import { runSemanticJudgeOnRows } from '../../../judge/semanticJudge.js';
@@ -100,15 +106,19 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
     const { flags } = await this.parse(AgentsecGateEvaluate);
     const runDir = path.resolve(flags['run-dir']);
     const projectDir = path.resolve(flags['project-dir']);
-    const { config: projectCfg, warnings: configWarnings } = loadProjectConfig(projectDir, flags.config);
+    const {
+      config: projectCfg,
+      warnings: configWarnings,
+      policyProvenance,
+    } = loadProjectConfig(projectDir, flags.config);
     emitConfigWarnings(configWarnings, this.jsonEnabled());
     const hasArg = (name: string): boolean =>
       this.argv.some((a) => a === `--${name}` || a === `--no-${name}` || a.startsWith(`--${name}=`));
 
     // Load persisted run metadata (entry-gate / breaker abort, target identity & watch state) before judged.json
     const runMetaPath = path.join(runDir, 'run_meta.json');
-    const runMeta = fs.existsSync(runMetaPath)
-      ? (JSON.parse(fs.readFileSync(runMetaPath, 'utf8')) as {
+    let runMeta:
+      | {
           target?: string;
           targetKind?: 'authoring-bundle' | 'api-name';
           org?: string;
@@ -117,8 +127,30 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
           abortedAtEntryGateReason?: string;
           abortedByReachBreaker?: boolean;
           watchRequested?: boolean;
-        })
-      : undefined;
+        }
+      | undefined;
+    if (fs.existsSync(runMetaPath)) {
+      const parsedMeta: unknown = JSON.parse(fs.readFileSync(runMetaPath, 'utf8'));
+      if (parsedMeta && typeof parsedMeta === 'object' && !Array.isArray(parsedMeta)) {
+        const m = parsedMeta as Record<string, unknown>;
+        runMeta = {
+          ...(isSafeTargetIdentifier(m.target) ? { target: m.target } : {}),
+          ...(isSafeTargetKind(m.targetKind) ? { targetKind: m.targetKind } : {}),
+          ...(isSafeOrgIdentifier(m.org) ? { org: m.org } : {}),
+          ...(isSafeActionsMode(m.actionsMode) ? { actionsMode: m.actionsMode } : {}),
+          ...(typeof m.abortedAtEntryGate === 'boolean'
+            ? { abortedAtEntryGate: m.abortedAtEntryGate }
+            : {}),
+          ...(typeof m.abortedAtEntryGateReason === 'string'
+            ? { abortedAtEntryGateReason: m.abortedAtEntryGateReason }
+            : {}),
+          ...(typeof m.abortedByReachBreaker === 'boolean'
+            ? { abortedByReachBreaker: m.abortedByReachBreaker }
+            : {}),
+          ...(typeof m.watchRequested === 'boolean' ? { watchRequested: m.watchRequested } : {}),
+        };
+      }
+    }
 
     const judgedPath = path.join(runDir, 'judged.json');
     let rows: JudgedRow[];
@@ -173,8 +205,12 @@ export default class AgentsecGateEvaluate extends SfCommand<ReadinessDecision> {
       }
     }
 
-    const triagePath =
-      flags.triage ?? (projectCfg.triage ? path.resolve(projectDir, projectCfg.triage) : undefined);
+    const triagePath = resolveEffectiveTriagePath(
+      flags.triage,
+      projectCfg,
+      projectDir,
+      policyProvenance
+    );
     const {
       active: waivers,
       expired: expiredWaivers,
