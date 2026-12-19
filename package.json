@@ -16,6 +16,7 @@
   "files": [
     "/assets",
     "/bin",
+    "/docs",
     "/lib",
     "/messages",
     "/templates",

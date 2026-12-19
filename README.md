@@ -2,6 +2,8 @@
 
 Salesforce CLI (`sf`) plugin for deterministic defensive security auditing, behavioral verification, and CI/CD release gating of **Salesforce Agentforce** implementations. Built in native TypeScript using `@salesforce/sf-plugins-core` and `@salesforce/core` with zero external LLM API keys.
 
+> **Full Documentation:** See the complete [User Manual](docs/MANUAL.md) for what the plugin does, npm installation, every command and flag, all 46 security rules, protected CI policy (`AGENTSEC_POLICY_FILE`), outputs, and troubleshooting.
+
 ## Commands
 
 | Command | Purpose |

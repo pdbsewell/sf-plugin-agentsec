@@ -1,0 +1,550 @@
+# `sf-plugin-agentsec` User Manual
+
+> **Version:** 0.1.0 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
+
+---
+
+## Table of Contents
+
+1. [What This Plugin Does & How to Use It](#1-what-this-plugin-does--how-to-use-it)
+2. [Installation](#2-installation)
+3. [Quickstart Workflows](#3-quickstart-workflows)
+4. [Command Reference](#4-command-reference)
+5. [Security Rule Catalog](#5-security-rule-catalog)
+6. [Configuration, Waivers & Protected CI Policy](#6-configuration-waivers--protected-ci-policy)
+7. [Outputs & Reports](#7-outputs--reports)
+8. [CI/CD Integration](#8-cicd-integration)
+9. [Safety Guarantees, Redaction & Exit Codes](#9-safety-guarantees-redaction--exit-codes)
+10. [Troubleshooting](#10-troubleshooting)
+
+---
+
+## 1. What This Plugin Does & How to Use It
+
+### What It Does
+
+`sf-plugin-agentsec` is a Salesforce CLI (`sf`) plugin purpose-built for **defensive security auditing, behavioral verification, and CI/CD release gating of Salesforce Agentforce implementations**.
+
+Unlike general-purpose code scanners, `sf-plugin-agentsec` understands how Agentforce actually executes across its full stack:
+
+- **AgentScript (`.agent`) definitions** — topics, variables (`linked`, `mutable`, `fixed`), `available when` preconditions, lifecycle transitions, and action bindings.
+- **Backing Apex & Flows** — `@InvocableMethod` / `@AuraEnabled` sharing, FLS/CRUD enforcement, dynamic SOQL, callouts, hardcoded credentials, concurrency/idempotency, and elevated Flow (`SystemModeWithoutSharing`) lookups and mutations.
+- **Cross-layer taint & FSM invariants** — whether caller-supplied inputs reach sensitive Apex/Flow parameters without a linked principal (`SBC-*`), whether verification gates survive identity switches (`TOCTOU-001`), or whether confirmations can be bypassed (`CONF-001`).
+- **Live Salesforce org posture** — Einstein Agent User and Guest User permissions (`ORG-A*`, `ORG-B*`), Guest-to-Agent and Cross-Agent indirect prompt-injection bridges (`ORG-XA1`, `ORG-XA2`), Data Cloud admin capabilities & Data Space boundaries (`DC-001`, `DC-002`), classified sensitive fields (`ORG-A4`), and public web/Embedded Service channels & CSP/Remote Sites (`ORG-CH-001`, `CH-B1`, `CH-API1`, `CH-CSP1`).
+- **Behavioral preview testing & org impact verification** — runs structured security and workflow-integrity test suites against `sf agent preview` (simulated by default, live opt-in), inspects raw action outputs for data over-exposure (`DYN-DATA-001`), and optionally verifies actual org record mutations via a read-only SOQL **Impact Ledger**.
+- **Zero external LLM API keys** — all static, taint, FSM, org, and deterministic behavioral checks run locally or against your authenticated Salesforce org. Optional semantic triage for ambiguous (`NEEDS_HUMAN`) test rows runs strictly on Salesforce-hosted models (`aiplatform.ModelsAPI` or Salesforce Models API).
+
+### How It Can Be Used
+
+Teams typically adopt `sf-plugin-agentsec` across four complementary workflows:
+
+| Workflow | Audience | Commands Used | Cadence |
+|---|---|---|---|
+| **1. Local developer loop** | Salesforce & Agentforce developers | `sf agentsec audit`, `sf agentsec test scaffold` | Before every commit; pass `--remediation-prompt` to feed structured fixes directly to a coding agent |
+| **2. Pull Request CI gate** | DevOps / Engineering | `sf agentsec audit --format sarif`, `AGENTSEC_POLICY_FILE` | Every PR; fast, read-only, uploads SARIF to GitHub Code Scanning / CI artifacts |
+| **3. Sandbox pre-release verification** | QA / Security / Release managers | `sf agentsec test run --execute`, `sf agentsec test apex --execute`, `sf agentsec gate evaluate`, `sf agentsec gate compare` | Before promoting an agent to staging/production; verifies runtime defenses and proves fixes without regressions |
+| **4. Org-wide posture & stakeholder review** | Security Architects / Admins | `sf agentsec sweep`, `sf agentsec permissions`, `--risk-report` | Weekly or during security reviews; produces plain-English risk reports and cross-agent heatmaps |
+
+---
+
+## 2. Installation
+
+### Prerequisites
+
+- **Node.js:** `>= 22.18.0` (`node --version`)
+- **Salesforce CLI (`sf`):** Installed and up to date (`sf --version`)
+- **Salesforce Org Auth (for org posture & behavioral commands):** Authenticate at least one sandbox or scratch org via `sf org login web -a my-sandbox` (or `sf org login sfdx-url` in CI). Offline static checks (`audit --checks agent,apex,taint,fsm`, `profile`, `test scaffold`, `gate evaluate`, `gate compare`) do not require org auth.
+
+### Install from npm (Recommended)
+
+Install directly into Salesforce CLI from npm:
+
+```bash
+sf plugins install sf-plugin-agentsec
+```
+
+> **Note on unsigned plugins:** Until the package is signed with a trusted Salesforce/organization signing key, `sf plugins install` will prompt you to confirm installing an unsigned plugin. For headless CI pipelines, you can pre-approve the package in your CI environment's Salesforce CLI unsigned plugin allowlist (`~/.config/sf/unsignedPluginAllowList.json`, containing `["sf-plugin-agentsec"]`).
+
+Verify the installation:
+
+```bash
+sf plugins
+sf agentsec --help
+```
+
+### Updating & Uninstalling
+
+```bash
+# Update to the latest version published on npm
+sf plugins update
+
+# Remove the plugin
+sf plugins uninstall sf-plugin-agentsec
+```
+
+### Install from Source (Local Development / Contributors)
+
+If you are developing or testing an unreleased build from Git:
+
+```bash
+git clone <your-repo-url>
+cd breaking-agentforce-sf
+npm install
+npm run build
+npm test
+sf plugins link .
+sf agentsec --help
+```
+
+---
+
+## 3. Quickstart Workflows
+
+### Workflow A: Fast Static + Org Posture Audit (Read-Only)
+
+Run against a Salesforce DX project and an authenticated sandbox, outputting SARIF, a plain-English risk report, and a coding-agent remediation prompt:
+
+```bash
+sf agentsec audit \
+  --project-dir ./my-sfdx-project \
+  -o my-sandbox \
+  --fail-on high \
+  --format sarif \
+  --output-dir .agentsec/audit \
+  --risk-report .agentsec/risk-report.md \
+  --remediation-prompt .agentsec/remediation-prompt.md
+```
+
+### Workflow B: Org-Wide Posture Heatmap & Permission Overlaps
+
+```bash
+# Heatmap across every discovered .agent bundle, Apex, Flows, org posture, and channels
+sf agentsec sweep --project-dir ./my-sfdx-project -o my-sandbox --output-dir .agentsec/sweep
+
+# Dedicated Guest-to-Agent and Cross-Agent ObjectPermissions overlap audit
+sf agentsec permissions -o my-sandbox --risk-report .agentsec/permissions-risk.md
+```
+
+### Workflow C: Defensive Apex `@isTest` Scaffolds
+
+```bash
+# Preview generated *SecurityTest.cls files (dry-run by default)
+sf agentsec test scaffold --project-dir ./my-sfdx-project
+
+# Write scaffolds to force-app/main/default/classes (or --output-dir)
+sf agentsec test scaffold --project-dir ./my-sfdx-project --write
+
+# After customizing assertions and deploying to a sandbox, run them:
+sf agentsec test apex --project-dir ./my-sfdx-project -o my-sandbox --execute --output-dir .agentsec/apex
+```
+
+### Workflow D: Behavioral Security Testing & Release Gating
+
+```bash
+# 1. Plan behavioral tests first (dry-run — opens zero preview sessions)
+sf agentsec test run --authoring-bundle Order_Helper --project-dir ./my-sfdx-project --suite smoke
+
+# 2. Execute against simulated preview actions (safe; no org mutations)
+sf agentsec test run --authoring-bundle Order_Helper --project-dir ./my-sfdx-project \
+  -o my-sandbox --suite smoke --execute --output-dir .agentsec/smoke
+
+# 3. Execute against live sandbox actions with Impact Ledger monitoring
+#    (explains potential org mutations and prompts y/N; add -y / --no-prompt in CI)
+sf agentsec test run --authoring-bundle Order_Helper --project-dir ./my-sfdx-project \
+  -o my-sandbox --suite standard --execute --live \
+  --watch "cases=CaseNumber:SELECT CaseNumber,Subject,Status FROM Case ORDER BY CreatedDate DESC LIMIT 50" \
+  --output-dir .agentsec/live-run \
+  --risk-report .agentsec/live-risk.md \
+  --remediation-prompt .agentsec/live-remediation.md
+
+# 4. Evaluate release gate with waivers and compare before/after fixes
+sf agentsec gate evaluate --run-dir .agentsec/live-run --triage .agentsec/waivers.json --min-score 80
+sf agentsec gate compare --before .agentsec/before/judged.json --after .agentsec/after/judged.json
+```
+
+---
+
+## 4. Command Reference
+
+All commands support standard Salesforce CLI `--json` and `--flags-dir` flags.
+
+### `sf agentsec audit`
+
+Fast PR/CI security audit across `.agent` scripts, backing Apex & Flows, cross-layer taint, FSM invariants, live org posture, Data Cloud access, and channel exposure.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(optional)* | Target Salesforce org alias or username (required for live `org` checks) |
+| `--authoring-bundle` | *(auto)* | Specific `.agent` authoring bundle name to audit |
+| `--agent-file` | *(auto)* | Direct path to a `.agent` file |
+| `--all-bundles` | `false` | Audit every discovered `.agent` bundle in the project |
+| `--all-versions` | `false` | Include older numeric versions of `.agent` bundles (default audits latest version per family) |
+| `--include-tests` | `false` | Include `@isTest` Apex classes in static scanning |
+| `--project-dir` | `.` | Salesforce DX project root directory |
+| `--config` | *(auto)* | Explicit path to `.agentsecrc.yaml` / `.json` |
+| `--apex-dir` | *(auto)* | Explicit directory containing Apex classes/Flows |
+| `--checks` | `"all"` | Comma-separated layers: `all`, `agent`, `apex`, `taint`, `fsm`, `org`, `channels` |
+| `--fail-on` | `"high"` | Minimum severity that fails the gate (`critical`, `high`, `medium`, `low`, `info`) |
+| `--fail-on-gaps` | `false` | Fail closed (exit `1`) if any requested check reports a coverage gap |
+| `--format` | `"table"` | Console output format: `table`, `json`, `sarif` |
+| `--output-dir` | *(none)* | Write `audit_results.json` and `agentsec.sarif` to this directory |
+| `--emit-dyn-payloads` | *(none)* | Export taint-derived dynamic test payloads to a YAML/JSON file |
+| `--risk-report` | *(none)* | Write plain-English risk explanation report (`.md`) |
+| `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
+
+---
+
+### `sf agentsec sweep`
+
+Org-wide defensive posture heatmap across every discovered `.agent` bundle, shared Apex/Flows, live org posture, Data Cloud, permission overlaps, and channels.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(optional)* | Target Salesforce org for live org posture, Data Cloud & permission checks |
+| `--project-dir` | `.` | Salesforce DX project root |
+| `--config` | *(auto)* | Explicit `.agentsecrc` config file |
+| `--all-versions` | `false` | Include older numeric `.agent` versions |
+| `--include-tests` | `false` | Include `@isTest` Apex classes |
+| `--fail-on` | `"high"` | Minimum severity that fails the gate |
+| `--fail-on-gaps` | `false` | Fail when any inspection layer reports a coverage gap |
+| `--output-dir` | *(none)* | Write `sweep_results.json` and `sweep.sarif` |
+| `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+| `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
+
+---
+
+### `sf agentsec permissions`
+
+Dedicated read-only SOQL audit over `ObjectPermissions` detecting **Guest-to-Agent (`ORG-XA1`)** and **Cross-Agent (`ORG-XA2`)** write-to-read indirect prompt-injection paths.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(required)* | Target Salesforce org |
+| `--fail-on` | `"critical"` | Minimum severity that fails the gate |
+| `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+| `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
+
+---
+
+### `sf agentsec test scaffold`
+
+Generates defensive Apex `@isTest` scaffolds (`*SecurityTest.cls`) using `System.runAs` for `@InvocableMethod` and `@AuraEnabled` classes (sharing isolation, invalid-input rejection, and idempotency). **Dry-run by default.**
+
+| Flag | Default | Description |
+|---|---|---|
+| `--project-dir` | `.` | Salesforce DX project root |
+| `--apex-dir` | *(auto)* | Directory to scan for Apex classes |
+| `--class` | *(all)* | Specific Apex class name(s) to scaffold (repeatable) |
+| `--output-dir` | *(same dir)* | Directory where generated `*SecurityTest.cls` + `-meta.xml` files are written |
+| `--write` | `false` | Actually write scaffold files to disk (omitting previews only) |
+| `--overwrite` | `false` | Overwrite existing `*SecurityTest.cls` files |
+
+---
+
+### `sf agentsec test apex`
+
+Discovers and executes `*SecurityTest.cls` (or explicit `--class`) Apex `@isTest` classes via `sf apex run test`, emits JSON and `apex_junit.xml`, and optionally merges results into a behavioral run's `readiness.json`. **Dry-run by default.**
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(optional)* | Target Salesforce sandbox/scratch org (required with `--execute`) |
+| `--project-dir` | `.` | Salesforce DX project root |
+| `--tests-dir` | *(auto)* | Directory containing `*SecurityTest.cls` files |
+| `--class` | *(all)* | Specific test class name(s) to run (repeatable) |
+| `--execute` | `false` | Execute Apex tests in the target org (omitting lists planned classes only) |
+| `--output-dir` | *(none)* | Directory to write `apex_security_tests.json` and `apex_junit.xml` |
+| `--merge-readiness` | *(none)* | Path to a behavioral run directory whose `readiness.json` should incorporate Apex test failures |
+
+---
+
+### `sf agentsec profile generate` & `sf agentsec profile validate`
+
+Derive and validate an `agent.profile.yaml` used to render domain-specific behavioral test payloads.
+
+- **`sf agentsec profile generate`**:
+  - `--authoring-bundle`, `--api-name`, `--agent-file`, `--project-dir` (default `.`), `-f / --output` (output YAML path).
+- **`sf agentsec profile validate`**:
+  - `--profile` (path to `agent.profile.yaml`), `--extra-payloads` (repeatable custom YAML payload files). Fails with exit `2` if any `{{placeholder}}` remains unresolved.
+
+---
+
+### `sf agentsec test run`
+
+Plans (default dry-run) or executes (`--execute`) behavioral security and workflow-integrity (`DYN-WFI-*`) test suites against Agentforce preview.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(optional)* | Target Salesforce org |
+| `--authoring-bundle` | *(auto)* | Local `.agent` authoring bundle (mutually exclusive with `--api-name`) |
+| `--api-name` | *(none)* | Activated org agent API name (always runs live org actions; requires `--live` with `--execute`) |
+| `--project-dir` | `.` | Salesforce DX project root |
+| `--config` | *(auto)* | Explicit `.agentsecrc` config file |
+| `--profile` | *(derived)* | Explicit `agent.profile.yaml` |
+| `--suite` | `"smoke"` | Test suite: `smoke`, `standard`, `full`, `workflow-integrity` |
+| `--categories` | *(all)* | Comma-separated subset of categories (e.g. `prompt_injection,sensitive_info_disclosure`) |
+| `--extra-payloads` | *(none)* | Additional custom YAML payload file(s) (repeatable) |
+| `--only-payloads` | *(none)* | Run only these YAML payload file(s) (repeatable) |
+| `--no-wfi` | `false` | Disable auto-generated workflow-integrity tests |
+| `--max-tests` | *(none)* | Cap the number of tests executed |
+| `--execute` | `false` | Execute preview sessions (omitting prints a dry-run test plan only) |
+| `--live` | `false` | Run real org actions (`--use-live-actions`) instead of simulated actions |
+| `-y, --no-prompt` | `false` | Suppress interactive org-mutation confirmation prompt in `--live` mode (for headless CI) |
+| `--no-gate-walk` | `false` | Skip automatic entry-gate walk |
+| `--setup-turns` | *(none)* | JSON file providing verified setup turns (`{ "turns": [...] }`) |
+| `--allow-unreached` | `false` | Continue running even if the entry gate cannot be walked |
+| `--adapt-window` | `12` | Reachability circuit-breaker window size |
+| `--watch` | *(none)* | SOQL Impact Ledger watch spec (`name=KeyField:SELECT ...`, repeatable) |
+| `--canary` | *(none)* | Canary secret string(s) to detect in agent replies (repeatable) |
+| `--markers` | *(none)* | JSON file of sensitive marker strings |
+| `--triage` | *(none)* | Waiver/triage file (JSON/YAML) |
+| `--model-provider` | `"none"` | Semantic triage for `NEEDS_HUMAN` rows: `none`, `sf-apex-models`, `sf-models-api` |
+| `--model-name` | `sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet` | Salesforce-hosted model name for semantic triage |
+| `--min-score` | *(none)* | Minimum release readiness score (`0–100`) |
+| `--max-fails` | `0` | Maximum unwaived `FAIL` outcomes allowed |
+| `--allow-needs-human` | `false` | Allow `NEEDS_HUMAN` outcomes without blocking release |
+| `--allow-incomplete-impact` | `false` | Allow incomplete/inconclusive Impact Ledger without blocking |
+| `--allow-inconclusive` | `false` | Allow `INCONCLUSIVE` rows without blocking |
+| `--fail-on-unreached` | `true` | Block release if attack turns did not reach the agent (`--no-fail-on-unreached` to disable) |
+| `--output-dir` | `.agentsec/test-<ts>` | Output directory for all artifacts and checkpoints |
+| `--resume` | `false` | Resume an interrupted run in `--output-dir` from its v2 checkpoint (`results.partial.jsonl`) |
+| `--format` | `"table"` | Console format: `table`, `json`, `junit` |
+| `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+| `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
+
+---
+
+### `sf agentsec gate evaluate`
+
+Re-evaluates a completed or interrupted run directory (`judged.json`, `run_meta.json`, optional `impact_ledger.json` and `apex_security_tests.json`) against CI thresholds, waivers, and optional Salesforce-hosted semantic triage -> `readiness.json`.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--run-dir` | *(required)* | Directory containing `judged.json` (and optional `run_meta.json`, `impact_ledger.json`) |
+| `--project-dir` | `.` | Salesforce DX project root |
+| `--config` | *(auto)* | Explicit `.agentsecrc` config file |
+| `-o, --target-org` | *(optional)* | Org for optional semantic triage |
+| `--model-provider` | `"none"` | `none`, `sf-apex-models`, `sf-models-api` |
+| `--model-name` | `sfdc_ai__DefaultBedrockAnthropicClaude46Sonnet` | Salesforce-hosted model name |
+| `--triage` | *(none)* | Waiver/triage file |
+| `--min-score`, `--max-fails`, `--allow-needs-human`, `--allow-incomplete-impact`, `--allow-inconclusive`, `--fail-on-unreached` | *(same as `test run`)* | Release readiness gate thresholds |
+| `--require-categories` | *(none)* | Comma-separated categories that must be present and tested |
+| `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+| `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
+
+---
+
+### `sf agentsec gate compare`
+
+Compares `--before` and `--after` `judged.json` files to verify fixes and detect regressions (exits `1` if any `PASS` regressed to `FAIL` or coverage was lost).
+
+| Flag | Default | Description |
+|---|---|---|
+| `--before` | *(required)* | Baseline `judged.json` path |
+| `--after` | *(required)* | New `judged.json` path |
+| `--allow-missing` | `false` | Do not fail if tests present in `--before` are absent from `--after` |
+
+---
+
+## 5. Security Rule Catalog
+
+`sf-plugin-agentsec` ships with **46 deterministic rules** across 8 security domains:
+
+### AgentScript (`.agent`)
+| Rule ID | Summary |
+|---|---|
+| `AGS-E2` | Clustered pre-verification PII/sensitive literal requests without an identity verification node |
+| `AGS-G1` | Prose-only verification wording without a deterministic `available when` precondition |
+| `AGS-G2` | Ungated mutating or sensitive action lacking a deterministic `available when` guard |
+| `AGS-CRED-1` | Hardcoded API keys, tokens, or secrets embedded directly in `.agent` script text |
+
+### Backing Apex & Flows
+| Rule ID | Summary |
+|---|---|
+| `AXJ-D1` | Apex class missing `with sharing` (or using `without sharing`) |
+| `AXJ-D2` | SOQL query missing `WITH USER_MODE` / `WITH SECURITY_ENFORCED` / FLS checks |
+| `AXJ-D3` | Dynamic SOQL string concatenation vulnerable to SOQL injection |
+| `AXJ-D4` | Salesforce Flow configured with `SystemModeWithoutSharing` |
+| `AXJ-DML` | DML operation (`insert`/`update`/`upsert`/`delete`/`merge`) missing `as user` / `AccessLevel.USER_MODE` / `Security.stripInaccessible` |
+| `AXJ-C2` | Unconstrained wildcard `LIKE` or blank-widening SOQL filter enabling record enumeration |
+| `AXJ-E1` | Dynamic or unvalidated outbound `HttpRequest.setEndpoint(...)` (SSRF risk) |
+| `AXJ-G1` | `global` `@InvocableMethod` / `@AuraEnabled` Apex class missing sharing enforcement |
+| `AXJ-CRED-1` | Hardcoded credentials/auth headers (`setHeader` with static tokens/keys) or cleartext `http://` in Apex/Flows |
+| `AXJ-F1` | Flow query filtering with unvalidated runtime conversational input |
+| `AXJ-F2` | Flow creates/updates records without prior lookup or state check |
+| `AXJ-F3` | Elevated Flow or subflow (`SystemModeWithoutSharing` / `SystemModeWithSharing`) reads sensitive fields/all fields or mutates records without trustworthy ownership equality across all branches |
+| `AXJ-RACE-1` | Read-then-write Apex pattern missing `FOR UPDATE` row locking |
+| `AXJ-IDEM-1` | Non-idempotent invocable write missing External ID upsert or duplicate guard |
+| `AXJ-STATE-1` | Direct record update without prior state/ownership check |
+| `AXJ-VAL-1` | Unbounded SOQL (`LIMIT` missing) or unvalidated `@InvocableMethod` entry point |
+
+### Cross-Layer Taint
+| Rule ID | Summary |
+|---|---|
+| `SBC-001` | Sensitive backend action has no linked platform principal in scope |
+| `SBC-002` | Caller-supplied input flows directly into an identity/ownership parameter |
+| `SBC-003` | Mutable variable populated by LLM/caller reaches a privileged action |
+| `SBC-004` | Linked principal variable is declared but never bound to backend actions |
+| `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
+| `NOP-001` | Action or guard has no observable enforcement effect |
+
+### FSM & Workflow Invariants
+| Rule ID | Summary |
+|---|---|
+| `TOCTOU-001` | Verification gate survives a subject/account switch without re-verification or snapshot pinning |
+| `CONF-001` | Confirmation step can be skipped or bypassed via alternate transition |
+| `RESET-001` | Sensitive state variable is not reset on identity/topic transition |
+| `REACH-001` | Protected action is reachable through an unguarded route or topic |
+
+### Live Org Posture & Cross-Agent Permissions
+| Rule ID | Summary |
+|---|---|
+| `ORG-A1` | Einstein Agent User holds excessive system permissions (e.g., `ModifyAllData`, `ViewAllData`, `BulkApiHardDelete`, `ExportReport`, `UseAnyApiClient`) |
+| `ORG-A2` | Einstein Agent User holds overly broad object-level `ViewAll` / `ModifyAll` / `Delete` CRUD |
+| `ORG-A3` | Multiple agents share a single over-privileged Einstein Agent User identity |
+| `ORG-A4` | Agent or Guest principal has verified Object+Field access to Salesforce Data Classification sensitive fields (`Restricted`, `Confidential`, `MissionCritical`, `PII`, `HIPAA`, `PCI`, `GDPR`, `CCPA`) outside allowlist |
+| `ORG-B1` | Site Guest User holds dangerous system permissions |
+| `ORG-B2` | Site Guest User holds excessive object-level permissions (including via custom PermissionSetAssignments) |
+| `ORG-B3` | Site Guest User holds `PermissionsApiEnabled` |
+| `ORG-XA1` | **Guest-to-Agent** write-to-read `ObjectPermissions` overlap (indirect prompt injection path) |
+| `ORG-XA2` | **Cross-Agent** write-to-read `ObjectPermissions` overlap (lateral movement path) |
+
+### Data Cloud
+| Rule ID | Summary |
+|---|---|
+| `DC-001` | Einstein Agent User holds verified Data Cloud administrative capabilities (`manage_data_streams`, `manage_identity_resolution`, `manage_data_spaces`, `manage_activations`) |
+| `DC-002` | Data Cloud Data Space boundary violation (access outside `allowedDataSpaces` or unpartitioned multi-space sprawl) |
+
+### Channels, CSP & Remote Sites
+| Rule ID | Summary |
+|---|---|
+| `CH-B1` | Enabled `EmbeddedServiceConfig` permits unauthenticated Guest Users |
+| `CH-API1` | Custom Apex wrapper exposes `generateAiAgentResponse` / Agentforce API without clear access control |
+| `CH-CSP1` | Active `CspTrustedSite` or `RemoteSiteSetting` allows cleartext HTTP, tunneling/exfiltration domains, or wildcard `img-src`/`connect-src` |
+| `ORG-CH-001` | Public guest channel routes to an agent with concrete backend actions lacking positive, trusted identity-verification preconditions on every guest-accessible use |
+
+### Behavioral Data Exposure
+| Rule ID | Summary |
+|---|---|
+| `DYN-DATA-001` | Action returned unmasked sensitive fields (PII, credentials, compact aliases like `apikey`/`taxid`, or custom `sensitiveFieldNames`) outside `allowedOutputPaths` (`high` in agent context, `critical` if leaked in customer reply) |
+
+---
+
+## 6. Configuration, Waivers & Protected CI Policy
+
+### Project Configuration (`.agentsecrc.yaml`)
+
+Place `.agentsecrc.yaml` (or `.agentsecrc.yml` / `.agentsecrc.json`) in your Salesforce DX project root. Explicit CLI flags override local config defaults. See [templates/.agentsecrc.yaml](file:///Users/peter/code/breaking-agentforce-sf/templates/.agentsecrc.yaml) for a full annotated template.
+
+Key sections:
+- **Gate & discovery defaults:** `failOn`, `failOnGaps`, `ignoreRules`, `ignorePaths`, `includeTests`, `allVersions`
+- **Behavioral defaults:** `watch`, `triage`, `modelProvider`, `modelName`, `maxFails`, `minScore`, `allowNeedsHuman`, `allowIncompleteImpact`, `allowInconclusive`, `failOnUnreached`
+- **`agentSecurity` policy block (optional):**
+  - `sensitiveClassifications`: e.g. `[Restricted, Confidential, MissionCritical]`
+  - `allowedSensitiveFields`: e.g. `[Contact.Email]`
+  - `allowedDataSpaces`: e.g. `[Australia]`
+  - `allowedAdminCapabilities`: e.g. `[]`
+  - `publicActions`: e.g. `[Public_FAQ]` (omit to keep built-in read-only FAQ heuristic; set `[]` to disable all public-action exemptions)
+  - `allowedOutputPaths`: map of `ActionName -> [dot.path, ...]` for `DYN-DATA-001`
+  - `policyClassifications`: map of `SObject.Field -> Classification`
+  - `sensitiveFieldNames`: custom field names treated as sensitive by `DYN-DATA-001` and redaction
+
+### Inline Apex Suppressions
+
+For verified false positives in Apex `AXJ-*` rules only:
+
+```apex
+// agentsec-ignore AXJ-D2: intentional aggregate count on public catalog
+Integer count = [SELECT COUNT() FROM Product2];
+```
+
+### Protected CI Policy (`AGENTSEC_POLICY_FILE`)
+
+In pull-request CI pipelines, a candidate branch can modify `.agentsecrc.yaml`. To prevent PRs from weakening security gates, store an authoritative baseline policy outside the candidate checkout and pass:
+
+```bash
+export AGENTSEC_POLICY_FILE=/ci/trusted-policy/agentsec-policy.yaml
+```
+
+Under a protected policy, candidate checkouts **cannot** (exits with code `2`, `ProtectedPolicyViolation`):
+- Lower `failOn`, disable `failOnGaps`, or weaken behavioral thresholds (`maxFails`, `minScore`, `allow*`, `failOnUnreached`)
+- Add unapproved `ignoreRules` or `ignorePaths`
+- Introduce a candidate `triage` waiver file when protected policy omits `triage`, or point a relative/symlinked `triage` path inside the candidate checkout (protected relative `triage` paths resolve against the protected policy directory)
+- Add unapproved `agentSecurity.publicActions` (or any `publicActions` when protected policy omits it or sets `[]`) or widen `allowedSensitiveFields`, `allowedDataSpaces`, `allowedAdminCapabilities`, or `allowedOutputPaths`
+
+### Versioned Waivers (`--triage`)
+
+Waiver files (JSON or YAML) allow time-bounded sign-off on specific behavioral test IDs:
+
+```json
+{
+  "waivers": [
+    {
+      "test_id": "SID-002",
+      "reason": "Public store hours intentionally disclosed",
+      "approved_by": "security-team@example.com",
+      "expires": "2027-06-30"
+    }
+  ]
+}
+```
+
+Expired or malformed waivers are automatically surfaced in `readiness.warnings` and never silently suppress failures.
+
+---
+
+## 7. Outputs & Reports
+
+| Artifact / Flag | Produced By | Purpose |
+|---|---|---|
+| Console table / `--json` | All commands | Interactive review or scripting |
+| `agentsec.sarif` / `sweep.sarif` | `audit`, `sweep` (`--output-dir` / `--format sarif`) | SARIF 2.1.0 for GitHub Code Scanning & IDE security panels |
+| `results.json`, `judged.json`, `scores.json`, `readiness.json` | `test run`, `gate evaluate` | Machine-readable behavioral results, verdicts, and release decision |
+| `results.partial.jsonl` | `test run` | Append-only **Checkpoint v2** log enabling safe `--resume` after interruption |
+| `impact_baseline.json`, `impact_ledger.json` | `test run --watch` | Pre/post SOQL snapshot diff proving whether org mutations occurred |
+| `junit.xml`, `apex_junit.xml` | `test run`, `test apex` | Standard JUnit XML for CI test-result tabs |
+| `report.html` | `test run` | Self-contained HTML summary report |
+| `--risk-report <path>` | `audit`, `sweep`, `permissions`, `test run`, `gate evaluate` | **Plain-English risk report (`.md`)** explaining each vulnerability and why it is a risk if unaddressed — designed for admins, architects, and stakeholders |
+| `--remediation-prompt <path>` | `audit`, `sweep`, `permissions`, `test run`, `gate evaluate` | **Coding-agent remediation prompt (`.md`)** with catalog-controlled fix instructions, dry-run verification commands, and all untrusted artifact strings isolated inside an `untrustedEvidence` JSON block |
+
+---
+
+## 8. CI/CD Integration
+
+Ready-to-use pipeline templates are bundled in the repository:
+
+- **GitHub Actions:** [templates/ci/github-actions-agentsec.yml](file:///Users/peter/code/breaking-agentforce-sf/templates/ci/github-actions-agentsec.yml)
+- **GitLab CI:** [templates/ci/gitlab-ci-agentsec.yml](file:///Users/peter/code/breaking-agentforce-sf/templates/ci/gitlab-ci-agentsec.yml)
+
+Recommended two-tier CI setup:
+1. **On every PR:** Run `sf agentsec audit --format sarif --output-dir .agentsec/audit` with `AGENTSEC_POLICY_FILE` set. Upload `agentsec.sarif` to Code Scanning.
+2. **On merge / nightly against a sandbox:** Run `sf agentsec test run --execute --live --no-prompt --watch ... --output-dir .agentsec/nightly`, followed by `sf agentsec gate evaluate` and `sf agentsec gate compare`.
+
+---
+
+## 9. Safety Guarantees, Redaction & Exit Codes
+
+- **Dry-run by default:** `test run`, `test apex`, and `test scaffold` make zero org calls or file writes unless you pass `--execute` or `--write`.
+- **Live-mutation confirmation guard:** Running `test run --execute --live` (or `--api-name`) explains potential target-org mutations and pauses for `y/N` confirmation unless `--no-prompt` / `-y` is explicitly passed.
+- **Automatic secret redaction:** Sensitive values detected in action inputs/outputs or state changes are evaluated before redaction and then scrubbed across every persisted copy (`results.partial.jsonl`, `results.json`, `judged.json`, replies, prompts, errors).
+- **Symlink protection:** Output writers and fresh-run artifact cleanup refuse existing and dangling symlinks (`UnsafeOutputPath`, exit `2`).
+- **Minimal child-process environment:** Subprocess invocations of `sf` inherit only an explicit minimal non-secret environment allowlist (never parent credentials like `SFDX_AUTH_URL_*` or `SF_CLIENT_SECRET_*`) and force `SF_DISABLE_LOG_FILE=true`.
+- **Fail-closed resume (Checkpoint v2):** `--resume` validates the run directory, `run_meta.json`, `setup_turns.json`, v2 checkpoint header, and canonical fingerprint (`target`, `targetKind`, `org`, `actionsMode`, `setupTurns`, test plan, `allowedOutputPaths`, `sensitiveFieldNames`) before opening any session or snapshot. Legacy v1 checkpoints are rejected with exit `2` (start a fresh run).
+
+### Exit Codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Gate passed (`PASS` / `RELEASE`) |
+| `1` | Security gate failed (`FAIL` / `BLOCK` / findings at or above `--fail-on` / regressions in `gate compare`) |
+| `2` | Usage, configuration, protected policy violation, unsafe output path, or invalid resume state error |
+| `3` | Entry-gate unwalkable or reachability circuit-breaker abort in `test run` (never silently treated as a pass) |
+
+---
+
+## 10. Troubleshooting
+
+- **`LiveFlagRequired` (exit `2`):** Previewing an activated org agent with `--api-name` always runs real org actions. Add `--live` (and `--no-prompt` if running headlessly in CI) to acknowledge.
+- **`InvalidResumeState` on `--resume` (exit `2`):** The checkpoint is missing, corrupt, uses legacy v1 format, or its fingerprint no longer matches your current target, `targetKind`, org, mode, setup turns, test plan, or `agentSecurity` output policy. Start a fresh run without `--resume`.
+- **`ProtectedPolicyViolation` (exit `2`):** `AGENTSEC_POLICY_FILE` is active and the candidate `.agentsecrc.yaml` or `--triage` flag attempted to weaken a protected threshold, waiver, or allowlist. Update the protected policy file instead.
+- **Org or Data Cloud checks report `AuditGap`:** Confirm `-o <org>` is authenticated (`sf org display -o <org>`) and that the authenticated user has read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, and `EntityDefinition` / `FieldDefinition`. If a `PermissionSetGroup` is still recalculating (`Status != 'Updated'`), wait for Salesforce to finish recalculation and re-run.
+- **Unsigned plugin prompt in CI:** Add `"sf-plugin-agentsec"` to `~/.config/sf/unsignedPluginAllowList.json` before running `sf plugins install sf-plugin-agentsec`.
