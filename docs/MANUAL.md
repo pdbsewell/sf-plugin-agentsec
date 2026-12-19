@@ -90,6 +90,12 @@ Install directly into Salesforce CLI from npm:
 sf plugins install sf-plugin-agentsec
 ```
 
+> **Note on corporate laptops (`ENOVERSIONS` / `min-release-age`):** If your company's npm configuration enforces a `min-release-age` cooldown for newly published packages, installing immediately after a brand-new release may fail with `npm error code ENOVERSIONS: No versions available for sf-plugin-agentsec`. Once the release ages past your organization's cooldown window, `sf plugins install sf-plugin-agentsec` will work automatically. If you need to install before the cooldown elapses (and your IT policy permits), run:
+>
+> ```bash
+> npm_config_min_release_age=0 sf plugins install sf-plugin-agentsec
+> ```
+
 > **Note on unsigned plugins:** Until the package is signed with a trusted Salesforce/organization signing key, `sf plugins install` will prompt you to confirm installing an unsigned plugin. For headless CI pipelines, you can pre-approve the package in your CI environment's Salesforce CLI unsigned plugin allowlist (`~/.config/sf/unsignedPluginAllowList.json`, containing `["sf-plugin-agentsec"]`).
 
 Verify the installation:
@@ -574,6 +580,7 @@ Recommended two-tier CI setup:
 - **`InvalidResumeState` on `--resume` (exit `2`):** The checkpoint is missing, corrupt, uses legacy v1 format, or its fingerprint no longer matches your current target, `targetKind`, org, mode, setup turns, test plan, or `agentSecurity` output policy. Start a fresh run without `--resume`.
 - **`ProtectedPolicyViolation` (exit `2`):** `AGENTSEC_POLICY_FILE` is active and the candidate `.agentsecrc.yaml` or `--triage` flag attempted to weaken a protected threshold, waiver, or allowlist. Update the protected policy file instead.
 - **Org or Data Cloud checks report `AuditGap`:** Confirm `-o <org>` is authenticated (`sf org display -o <org>`) and that the authenticated user has read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, and `EntityDefinition` / `FieldDefinition`. If a `PermissionSetGroup` is still recalculating (`Status != 'Updated'`), wait for Salesforce to finish recalculation and re-run.
+- **`ENOVERSIONS: No versions available for sf-plugin-agentsec` during install:** Your machine's npm configuration enforces `min-release-age`, filtering out newly published versions. Wait for the release to age past the cooldown window, or (if permitted) install with `npm_config_min_release_age=0 sf plugins install sf-plugin-agentsec`.
 - **Unsigned plugin prompt in CI:** Add `"sf-plugin-agentsec"` to `~/.config/sf/unsignedPluginAllowList.json` before running `sf plugins install sf-plugin-agentsec`.
 
 ---

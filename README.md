@@ -25,6 +25,16 @@ Drop a `.agentsecrc.yaml` (or `.agentsecrc.json`) into your Salesforce DX projec
 
 ## Quickstart
 
+Install from npm:
+
+```bash
+sf plugins install sf-plugin-agentsec
+```
+
+> **Corporate laptops (`min-release-age`):** If a newly published version triggers `ENOVERSIONS`, wait for your organization's `min-release-age` cooldown to pass or (if permitted) run `npm_config_min_release_age=0 sf plugins install sf-plugin-agentsec`.
+
+Or link from source for local development:
+
 ```bash
 npm install
 npm run build
