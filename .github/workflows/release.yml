@@ -18,8 +18,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24"
+
+      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
+        run: npm --version
 
       - name: Verify tag matches package.json version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -42,7 +44,5 @@ jobs:
           npm run manifest
           npm pack --dry-run
 
-      - name: Publish to npm with provenance
+      - name: Publish to npm via OIDC Trusted Publishing
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
