@@ -21,29 +21,55 @@
 
 ## 1. What This Plugin Does & How to Use It
 
-### What It Does
+### What It Does (In Plain English)
 
-`sf-plugin-agentsec` is a Salesforce CLI (`sf`) plugin purpose-built for **defensive security auditing, behavioral verification, and CI/CD release gating of Salesforce Agentforce implementations**.
+Salesforce Agentforce lets AI agents answer questions and take real actions in your Salesforce org — such as looking up customer records, updating cases, cancelling orders, or querying Data Cloud. Because an AI agent combines natural-language instructions, Salesforce permissions, Flows, Apex code, and public chat channels, traditional code scanners miss how those pieces interact.
 
-Unlike general-purpose code scanners, `sf-plugin-agentsec` understands how Agentforce actually executes across its full stack:
+`sf-plugin-agentsec` is a **pre-release security check and quality gate for Salesforce Agentforce** that runs right inside Salesforce's standard command-line tool (`sf`). Before an agent is deployed or updated, it checks whether the agent could be tricked into taking unauthorized actions, leaking sensitive data, or abusing overly broad Salesforce permissions — and gives your engineering and security teams clear, repeatable pass/fail evidence.
 
-- **AgentScript (`.agent`) definitions** — topics, variables (`linked`, `mutable`, `fixed`), `available when` preconditions, lifecycle transitions, and action bindings.
-- **Backing Apex & Flows** — `@InvocableMethod` / `@AuraEnabled` sharing, FLS/CRUD enforcement, dynamic SOQL, callouts, hardcoded credentials, concurrency/idempotency, and elevated Flow (`SystemModeWithoutSharing`) lookups and mutations.
-- **Cross-layer taint & FSM invariants** — whether caller-supplied inputs reach sensitive Apex/Flow parameters without a linked principal (`SBC-*`), whether verification gates survive identity switches (`TOCTOU-001`), or whether confirmations can be bypassed (`CONF-001`).
-- **Live Salesforce org posture** — Einstein Agent User and Guest User permissions (`ORG-A*`, `ORG-B*`), Guest-to-Agent and Cross-Agent indirect prompt-injection bridges (`ORG-XA1`, `ORG-XA2`), Data Cloud admin capabilities & Data Space boundaries (`DC-001`, `DC-002`), classified sensitive fields (`ORG-A4`), and public web/Embedded Service channels & CSP/Remote Sites (`ORG-CH-001`, `CH-B1`, `CH-API1`, `CH-CSP1`).
-- **Behavioral preview testing & org impact verification** — runs structured security and workflow-integrity test suites against `sf agent preview` (simulated by default, live opt-in), inspects raw action outputs for data over-exposure (`DYN-DATA-001`), and optionally verifies actual org record mutations via a read-only SOQL **Impact Ledger**.
-- **Zero external LLM API keys** — all static, taint, FSM, org, and deterministic behavioral checks run locally or against your authenticated Salesforce org. Optional semantic triage for ambiguous (`NEEDS_HUMAN`) test rows runs strictly on Salesforce-hosted models (`aiplatform.ModelsAPI` or Salesforce Models API).
+Everything runs **locally or against your own authenticated Salesforce org**, with **zero external AI services or third-party API keys** required.
+
+### What It Covers
+
+The plugin checks four core questions for your Agentforce implementations:
+
+- **Can the agent be tricked into doing something it shouldn't?**
+  Checks whether sensitive or data-changing actions are protected by enforceable rules (not just polite prompt wording), whether customer-facing web chat channels expose unverified actions to anonymous guests, and whether multi-step identity or approval checks can be bypassed.
+- **Can the agent access or expose data it shouldn't?**
+  Audits the permissions assigned to Einstein Agent Users and Guest Users — including Data Cloud administrative rights, Data Space boundaries, classified sensitive fields (PII, financial, health), and whether public/other agents can plant malicious text into records that an internal agent later reads. During live or simulated testing, it also checks whether backend actions return more sensitive data than needed.
+- **Are the backing Salesforce automations and code safe?**
+  Inspects the Apex classes and Flows that power your agent for missing record-sharing or field-permission checks, unsafe queries, hardcoded API keys or passwords, risky external web callouts, and Flows running in elevated system mode without ownership checks.
+- **Does the agent actually hold up under adversarial testing?**
+  Runs repeatable security test suites against Salesforce's Agentforce preview environment (simulated by default, or live in a sandbox when explicitly approved), verifies whether the tests truly reached the agent's workflows, optionally checks whether real sandbox records were modified, and compares before/after runs to prove fixes did not introduce regressions.
+
+### What It Does Not Cover
+
+To avoid false confidence, it is important to know where this plugin's boundaries are:
+
+- **Not a general-purpose application scanner:** It is focused specifically on Agentforce agents and their backing Salesforce configuration/code — not general web apps, Lightning Web Components (LWC) / JavaScript frontends, mobile apps, or external systems outside Salesforce.
+- **Not a runtime firewall or live monitoring tool:** It runs during development, pull requests, and pre-release testing. It does not sit inline on live production customer traffic or replace Salesforce Shield, Event Monitoring, or a SIEM.
+- **Not a guarantee against every future AI jailbreak:** Automated behavioral tests check known attack patterns and verify deterministic guardrails, but natural-language AI models are probabilistic. Strong server-side permissions, sharing rules, and deterministic preconditions remain essential.
+- **Does not automatically change your code or org settings:** By default, audits and test plans are read-only. The plugin reports findings (including plain-English executive risk summaries and optional coding-agent remediation prompts) so your team stays in control of every fix.
+
+### Does It Create or Modify Data in Your Org?
+
+**No by default — and only in a sandbox when you explicitly opt into live behavioral testing:**
+
+- **Read-only & offline commands (`audit`, `sweep`, `permissions`, `profile`, `gate`, `test scaffold`):** Never create or modify org records.
+- **Dry-run & simulated behavioral tests (`test run`, `test run --execute` on a local bundle):** Never modify org records; simulated preview mocks all backend actions.
+- **Apex security tests (`test apex --execute`):** Run inside Salesforce's standard `@isTest` runner, which automatically rolls back all test data at the end of every test.
+- **Live behavioral tests (`test run --execute --live` or `--api-name`):** The plugin itself never runs DML, **but** it sends test prompts to your agent with live actions enabled. If your agent's own Flows or Apex actions create, update, or delete records, those changes persist in the target org and are **not** automatically rolled back. Always run `--live` only against a sandbox or scratch org; the plugin explains potential mutations and asks for `y/N` confirmation before starting (unless `-y` / `--no-prompt` is passed for headless CI).
 
 ### How It Can Be Used
 
 Teams typically adopt `sf-plugin-agentsec` across four complementary workflows:
 
-| Workflow | Audience | Commands Used | Cadence |
+| Workflow | Who Uses It | What It Gives You | Typical Cadence |
 |---|---|---|---|
-| **1. Local developer loop** | Salesforce & Agentforce developers | `sf agentsec audit`, `sf agentsec test scaffold` | Before every commit; pass `--remediation-prompt` to feed structured fixes directly to a coding agent |
-| **2. Pull Request CI gate** | DevOps / Engineering | `sf agentsec audit --format sarif`, `AGENTSEC_POLICY_FILE` | Every PR; fast, read-only, uploads SARIF to GitHub Code Scanning / CI artifacts |
-| **3. Sandbox pre-release verification** | QA / Security / Release managers | `sf agentsec test run --execute`, `sf agentsec test apex --execute`, `sf agentsec gate evaluate`, `sf agentsec gate compare` | Before promoting an agent to staging/production; verifies runtime defenses and proves fixes without regressions |
-| **4. Org-wide posture & stakeholder review** | Security Architects / Admins | `sf agentsec sweep`, `sf agentsec permissions`, `--risk-report` | Weekly or during security reviews; produces plain-English risk reports and cross-agent heatmaps |
+| **1. Developer self-check** | Salesforce & Agentforce developers | Fast local feedback before code review, defensive Apex test scaffolds, and an optional remediation prompt for coding agents (`audit`, `test scaffold`) | Before every commit |
+| **2. Automated PR gate** | DevOps & Engineering | Fast, read-only pass/fail check on every pull request with protected security policy (`AGENTSEC_POLICY_FILE`) so PRs cannot weaken standards (`audit --format sarif`) | Every pull request |
+| **3. Pre-release sandbox sign-off** | QA, Security & Release Managers | Runtime behavioral testing against Agentforce preview, org-mutation verification, before/after regression checks, and a formal release decision (`test run`, `test apex`, `gate evaluate`, `gate compare`) | Before staging / production release |
+| **4. Executive & org posture review** | CIO, Security Architects & Admins | Org-wide risk heatmap across all agents, cross-agent permission overlap visibility, and plain-English risk reports (`sweep`, `permissions`, `--risk-report`) | Weekly or during security reviews |
 
 ---
 
