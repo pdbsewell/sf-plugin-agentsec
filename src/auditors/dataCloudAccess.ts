@@ -295,7 +295,10 @@ export async function auditDataSpaceBoundaries(
     }
   } catch (err) {
     resolvedPerPsSpaces = false;
-    psSpacesErr = err instanceof Error ? err.message : String(err);
+    const rawErr = err instanceof Error ? err.message : String(err);
+    psSpacesErr = /sObject type 'DataSpacePermissionSet' is not supported|INVALID_TYPE/i.test(rawErr)
+      ? 'DataSpacePermissionSet sObject is not exposed by this org API'
+      : rawErr.replace(/\s+/g, ' ').trim();
   }
 
   // DC-1: When Data Spaces exist in the org but per-PermissionSet assignments cannot be read, emit ONE scoped gap

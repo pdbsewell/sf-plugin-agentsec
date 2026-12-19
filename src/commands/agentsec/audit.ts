@@ -403,10 +403,21 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       if (showProgress) this.spinner.stop('done');
     }
 
+    // Deduplicate identical audit gaps (e.g. multiple bundles referencing the same missing Apex class)
+    const dedupedGaps: AuditGap[] = [];
+    const seenGapKeys = new Set<string>();
+    for (const g of gaps) {
+      const key = `${g.layer}|${g.reason}|${g.detail ?? ''}`;
+      if (!seenGapKeys.has(key)) {
+        seenGapKeys.add(key);
+        dedupedGaps.push(g);
+      }
+    }
+
     const filtered = applyConfigFilters(findings, projectCfg, projectDir);
     const activeFindings = filtered.findings;
     const totalSuppressed = filtered.suppressedCount + inlineSuppressedCount;
-    const summary = summarizeFindings(activeFindings, gaps, failOn, {
+    const summary = summarizeFindings(activeFindings, dedupedGaps, failOn, {
       failOnGaps,
       inspectedAnything,
       suppressed: totalSuppressed,
@@ -419,7 +430,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       timestamp: new Date().toISOString(),
       checksRun,
       findings: activeFindings,
-      gaps,
+      gaps: dedupedGaps,
       dynPayloads,
       summary,
     };
@@ -472,6 +483,23 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         if (activeFindings.length === 0) {
           this.log('No findings detected.');
         } else {
+          const formatTableLocation = (rawLoc: string): string => {
+            if (rawLoc.startsWith('org:')) {
+              const slashIdx = rawLoc.indexOf('/');
+              const colonIdx = rawLoc.indexOf(':', 4);
+              const splitIdx =
+                slashIdx > 0 && colonIdx > 0
+                  ? Math.min(slashIdx, colonIdx)
+                  : Math.max(slashIdx, colonIdx);
+              return splitIdx > 0 ? `org/${rawLoc.slice(splitIdx + 1)}` : rawLoc;
+            }
+            const prefix = projectDir.endsWith(path.sep) ? projectDir : `${projectDir}${path.sep}`;
+            let rel = rawLoc.startsWith(prefix) ? rawLoc.slice(prefix.length) : rawLoc;
+            const bundleMatch = /(?:^|\/)aiAuthoringBundles\/[^/]+\/([^/]+)$/.exec(rel);
+            if (bundleMatch) rel = bundleMatch[1];
+            return rel;
+          };
+
           const showAgentCol = bundles.length > 1;
           type TableCol = 'Rule' | 'Severity' | 'Layer' | 'Agent' | 'Location' | 'Finding';
           const columns: TableCol[] = showAgentCol
@@ -483,7 +511,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
               Severity: f.severity.toUpperCase(),
               Layer: f.layer,
               ...(showAgentCol ? { Agent: f.agent ?? '-' } : {}),
-              Location: f.location,
+              Location: formatTableLocation(f.location),
               Finding: f.title,
             })),
             columns,
@@ -511,9 +539,9 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
             } (use --all-versions to include)`
           );
         }
-        if (gaps.length > 0) {
+        if (dedupedGaps.length > 0) {
           this.log('Audit gaps:');
-          for (const g of gaps) {
+          for (const g of dedupedGaps) {
             this.log(`  - [${g.layer}] ${g.reason}${g.detail ? `: ${g.detail}` : ''}`);
           }
         }

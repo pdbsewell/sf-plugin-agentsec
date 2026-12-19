@@ -899,3 +899,22 @@ test('Fix 09: distinguishes confirmed Updated group aggregates from missing, bla
   assert.equal(mixedDc.findings.filter((f) => f.ruleId === 'DC-001').length, 1);
   assert.ok(mixedDc.findings[0].evidence.includes('Direct DC Admin'));
 });
+
+test('v0.1.2 polish: AgentScript access/model_config blocks parse cleanly without gaps', () => {
+  const script = `
+config:
+    developer_name: "Pronto_Agent"
+access:
+    visibility: "Internal"
+model_config:
+    temperature: 0.2
+system:
+    instructions: "Help users"
+start_agent entry:
+    reasoning:
+        instructions: ->
+            | Hello
+`;
+  const model = parseProgramText(script, 'Pronto_Agent.agent');
+  assert.equal(model.parseGaps.length, 0);
+});

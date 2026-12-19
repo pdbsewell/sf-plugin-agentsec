@@ -712,7 +712,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
   };
 
   const KNOWN_TOP_BLOCKS_RE =
-    /^(?:config|system|variables|knowledge|connection|connections|language|modality|metadata|description|label)\b/i;
+    /^(?:config|system|variables|knowledge|connection|connections|language|modality|metadata|description|label|access|model_config)\b/i;
 
   let i = 0;
   let currentAgent: string | null = null;
