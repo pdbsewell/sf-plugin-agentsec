@@ -62,6 +62,9 @@
       },
       "agentsec gate": {
         "description": "Evaluate CI/CD release readiness and verify fixes across test runs."
+      },
+      "agentsec monitor": {
+        "description": "Read-only reactive security monitoring over Agentforce session traces and Salesforce event logs."
       }
     }
   },
