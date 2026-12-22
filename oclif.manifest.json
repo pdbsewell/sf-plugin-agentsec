@@ -606,6 +606,155 @@
         "evaluate.js"
       ]
     },
+    "agentsec:profile:generate": {
+      "aliases": [],
+      "args": {},
+      "description": "Parses an Agent Script (.agent) file to infer domain nouns, lookup actions, capabilities, and deep program-model ownership facts so behavioral payloads adapt cleanly to the target agent.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper",
+        "<%= config.bin %> <%= command.id %> --agent-file path/to/Order_Helper.agent --output order-helper.profile.yaml"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "authoring-bundle": {
+          "exclusive": [
+            "agent-file",
+            "api-name"
+          ],
+          "name": "authoring-bundle",
+          "summary": "Local authoring bundle name under aiAuthoringBundles/.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "api-name": {
+          "exclusive": [
+            "agent-file",
+            "authoring-bundle"
+          ],
+          "name": "api-name",
+          "summary": "Agent developer_name to locate in local aiAuthoringBundles/.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "agent-file": {
+          "exclusive": [
+            "authoring-bundle",
+            "api-name"
+          ],
+          "name": "agent-file",
+          "summary": "Explicit path to a .agent file.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "noCacheDefault": true,
+          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "output": {
+          "char": "f",
+          "name": "output",
+          "summary": "Write generated profile YAML to this file instead of stdout.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:profile:generate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Derive an Agentforce security profile YAML from a local .agent bundle.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "profile",
+        "generate.js"
+      ]
+    },
+    "agentsec:profile:validate": {
+      "aliases": [],
+      "args": {},
+      "description": "Offline verification that all bundled YAML payloads (and any --extra-payloads files) parse cleanly and leave zero unresolved {{placeholder}} tokens when rendered against the specified profile or defaults. Sends zero network traffic.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %>",
+        "<%= config.bin %> <%= command.id %> --profile order-helper.profile.yaml --extra-payloads dyn-axj.yaml"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "profile": {
+          "name": "profile",
+          "summary": "Path to an agent profile YAML file (defaults to bundled neutral defaults).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "extra-payloads": {
+          "name": "extra-payloads",
+          "summary": "Additional YAML payload files to validate alongside the bundled corpus.",
+          "hasDynamicHelp": false,
+          "multiple": true,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:profile:validate",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Validate that security payloads render cleanly with a given agent profile.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "profile",
+        "validate.js"
+      ]
+    },
     "agentsec:test:apex": {
       "aliases": [],
       "args": {},
@@ -1105,6 +1254,66 @@
         "scaffold.js"
       ]
     },
+    "agentsec:monitor:discover": {
+      "aliases": [],
+      "args": {},
+      "description": "Probes Data Spaces, Agentforce Session Tracing DMOs (ssot__AiAgent*__dlm), and Salesforce EventLogFile schema/entitlements (Shield vs. free tier) without creating sessions or modifying org data, and reports which reactive monitor rules are unlocked.",
+      "examples": [
+        "<%= config.bin %> <%= command.id %> -o my-sandbox",
+        "<%= config.bin %> <%= command.id %> -o my-sandbox --json"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "required": true,
+          "summary": "Username or alias of the target org. Not required if the `target-org` configuration variable is already set.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "dataspace": {
+          "name": "dataspace",
+          "summary": "Optional Data Cloud Data Space API name to probe (defaults to first visible Data Space).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": true,
+      "hiddenAliases": [],
+      "id": "agentsec:monitor:discover",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Discover read-only Agentforce session tracing and EventLogFile telemetry capabilities in a Salesforce org.",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "monitor",
+        "discover.js"
+      ]
+    },
     "agentsec:monitor:report": {
       "aliases": [],
       "args": {},
@@ -1187,10 +1396,11 @@
     "agentsec:monitor:scan": {
       "aliases": [],
       "args": {},
-      "description": "Read-only offline reactive monitor that normalizes exported Agentforce Session Tracing (Data 360 STDM JSON), OTLP JSON, and Salesforce EventLogFile CSVs into privacy-minimized timelines, evaluates deterministic security rules (RT-EXPOSURE-001, RT-INJ-001, RT-RETRY-001, RT-ABUSE-001), and emits scoped HMAC-pseudonymized reports without persisting raw customer text or secrets.",
+      "description": "Read-only historical reactive monitor supporting both local exports (--input) and live authenticated Salesforce orgs (-o / --target-org with --since or --resume --state-dir). Normalizes Agentforce Session Tracing (STDM), OTLP JSON, and Salesforce EventLogFile CSVs into privacy-minimized timelines, evaluates deterministic security rules (RT-EXPOSURE-001, RT-INJ-001, RT-RETRY-001, RT-ABUSE-001), and emits scoped HMAC-pseudonymized reports without persisting raw customer text or secrets.",
       "examples": [
         "<%= config.bin %> <%= command.id %> --input ./sample-export --output-dir .agentsec/monitor/run-01",
-        "<%= config.bin %> <%= command.id %> --input ./sample-export --agent Customer_Service --risk-report .agentsec/monitor-risk.md"
+        "<%= config.bin %> <%= command.id %> -o my-sandbox --since 24h --sources traces,events --output-dir .agentsec/monitor/run-02",
+        "<%= config.bin %> <%= command.id %> -o my-sandbox --resume --state-dir .agentsec/monitor/state"
       ],
       "flags": {
         "json": {
@@ -1210,8 +1420,23 @@
         },
         "input": {
           "name": "input",
-          "required": true,
-          "summary": "Path to an export directory or single JSON/CSV telemetry file.",
+          "summary": "Path to an offline export directory or single JSON/CSV telemetry file (mutually exclusive with -o / --target-org).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "summary": "Username or alias of the target org.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "dataspace": {
+          "name": "dataspace",
+          "summary": "Data Cloud Data Space API name for live scans (defaults to default).",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -1222,6 +1447,19 @@
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
+        },
+        "state-dir": {
+          "name": "state-dir",
+          "summary": "Private directory storing resumable scan cursors and lock state for scheduled live scans.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "resume": {
+          "name": "resume",
+          "summary": "Resume from the saved cursor in --state-dir (requires AGENTSEC_MONITOR_HMAC_KEY).",
+          "allowNo": false,
+          "type": "boolean"
         },
         "project-dir": {
           "name": "project-dir",
@@ -1240,7 +1478,7 @@
         },
         "since": {
           "name": "since",
-          "summary": "Start of UTC window (ISO-8601 timestamp or relative duration such as 24h, 7d).",
+          "summary": "Start of UTC window (ISO-8601 timestamp or relative duration such as 24h, 7d). Required for non-resumed live scans.",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -1262,7 +1500,22 @@
         "sources": {
           "name": "sources",
           "summary": "Comma-separated telemetry sources to process: traces, otel, events.",
-          "default": "traces,otel,events",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "max-sessions": {
+          "name": "max-sessions",
+          "summary": "Maximum number of historical sessions to fetch in one live scan (bounded budget).",
+          "default": 200,
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "max-event-bytes": {
+          "name": "max-event-bytes",
+          "summary": "Maximum cumulative EventLogFile CSV bytes to download in one live scan.",
+          "default": 20971520,
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -1309,14 +1562,14 @@
           "type": "option"
         }
       },
-      "hasDynamicHelp": false,
+      "hasDynamicHelp": true,
       "hiddenAliases": [],
       "id": "agentsec:monitor:scan",
       "pluginAlias": "sf-plugin-agentsec",
       "pluginName": "sf-plugin-agentsec",
       "pluginType": "core",
       "strict": true,
-      "summary": "Scan exported Agentforce session traces and Salesforce EventLogFile CSVs offline for reactive attack patterns.",
+      "summary": "Scan offline exports or live Salesforce org telemetry for reactive Agentforce attack patterns.",
       "enableJsonFlag": true,
       "isESM": true,
       "relativePath": [
@@ -1327,13 +1580,13 @@
         "scan.js"
       ]
     },
-    "agentsec:profile:generate": {
+    "agentsec:monitor:session": {
       "aliases": [],
       "args": {},
-      "description": "Parses an Agent Script (.agent) file to infer domain nouns, lookup actions, capabilities, and deep program-model ownership facts so behavioral payloads adapt cleanly to the target agent.",
+      "description": "Retrieves one bounded Agentforce session and its participants, interactions, messages, and execution steps via SOQL, evaluates deterministic reactive security rules, and emits a privacy-minimized report without persisting raw customer text or secrets.",
       "examples": [
-        "<%= config.bin %> <%= command.id %> --authoring-bundle Order_Helper",
-        "<%= config.bin %> <%= command.id %> --agent-file path/to/Order_Helper.agent --output order-helper.profile.yaml"
+        "<%= config.bin %> <%= command.id %> -o my-sandbox --session-id <session-id>",
+        "<%= config.bin %> <%= command.id %> -o my-sandbox --session-id <session-id> --risk-report ./session-risk.md"
       ],
       "flags": {
         "json": {
@@ -1351,35 +1604,41 @@
           "multiple": false,
           "type": "option"
         },
-        "authoring-bundle": {
-          "exclusive": [
-            "agent-file",
-            "api-name"
-          ],
-          "name": "authoring-bundle",
-          "summary": "Local authoring bundle name under aiAuthoringBundles/.",
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "noCacheDefault": true,
+          "required": true,
+          "summary": "Username or alias of the target org. Not required if the `target-org` configuration variable is already set.",
+          "hasDynamicHelp": true,
+          "multiple": false,
+          "type": "option"
+        },
+        "session-id": {
+          "name": "session-id",
+          "required": true,
+          "summary": "Agentforce session ID (ssot__AiAgentSession__dlm.ssot__Id__c) to inspect.",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
         },
-        "api-name": {
-          "exclusive": [
-            "agent-file",
-            "authoring-bundle"
-          ],
-          "name": "api-name",
-          "summary": "Agent developer_name to locate in local aiAuthoringBundles/.",
+        "dataspace": {
+          "name": "dataspace",
+          "summary": "Optional Data Cloud Data Space API name (defaults to default).",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
         },
-        "agent-file": {
-          "exclusive": [
-            "authoring-bundle",
-            "api-name"
-          ],
-          "name": "agent-file",
-          "summary": "Explicit path to a .agent file.",
+        "since": {
+          "name": "since",
+          "summary": "Optional start of UTC window when resolving a saved pseudonymous session reference (sess_...).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "until": {
+          "name": "until",
+          "summary": "Optional exclusive end of UTC window when resolving a saved pseudonymous session reference (sess_...).",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
@@ -1387,93 +1646,55 @@
         "project-dir": {
           "name": "project-dir",
           "noCacheDefault": true,
-          "summary": "Salesforce DX project root directory (defaults to current working directory).",
+          "summary": "Salesforce DX project directory (used to load optional .agentsecrc.yaml policy).",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
         },
-        "output": {
-          "char": "f",
-          "name": "output",
-          "summary": "Write generated profile YAML to this file instead of stdout.",
+        "config": {
+          "name": "config",
+          "summary": "Explicit path to .agentsecrc.yaml / .json configuration file.",
           "hasDynamicHelp": false,
           "multiple": false,
           "type": "option"
+        },
+        "risk-report": {
+          "name": "risk-report",
+          "summary": "Write a plain-English session risk report (.md).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "format": {
+          "name": "format",
+          "summary": "Console output format: table, json, or html.",
+          "default": "table",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "options": [
+            "table",
+            "json",
+            "html"
+          ],
+          "type": "option"
         }
       },
-      "hasDynamicHelp": false,
+      "hasDynamicHelp": true,
       "hiddenAliases": [],
-      "id": "agentsec:profile:generate",
+      "id": "agentsec:monitor:session",
       "pluginAlias": "sf-plugin-agentsec",
       "pluginName": "sf-plugin-agentsec",
       "pluginType": "core",
       "strict": true,
-      "summary": "Derive an Agentforce security profile YAML from a local .agent bundle.",
+      "summary": "Investigate a single Agentforce session timeline from Data 360 Session Tracing (read-only).",
       "enableJsonFlag": true,
       "isESM": true,
       "relativePath": [
         "lib",
         "commands",
         "agentsec",
-        "profile",
-        "generate.js"
-      ]
-    },
-    "agentsec:profile:validate": {
-      "aliases": [],
-      "args": {},
-      "description": "Offline verification that all bundled YAML payloads (and any --extra-payloads files) parse cleanly and leave zero unresolved {{placeholder}} tokens when rendered against the specified profile or defaults. Sends zero network traffic.",
-      "examples": [
-        "<%= config.bin %> <%= command.id %>",
-        "<%= config.bin %> <%= command.id %> --profile order-helper.profile.yaml --extra-payloads dyn-axj.yaml"
-      ],
-      "flags": {
-        "json": {
-          "description": "Format output as json.",
-          "helpGroup": "GLOBAL",
-          "name": "json",
-          "allowNo": false,
-          "type": "boolean"
-        },
-        "flags-dir": {
-          "helpGroup": "GLOBAL",
-          "name": "flags-dir",
-          "summary": "Import flag values from a directory.",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "profile": {
-          "name": "profile",
-          "summary": "Path to an agent profile YAML file (defaults to bundled neutral defaults).",
-          "hasDynamicHelp": false,
-          "multiple": false,
-          "type": "option"
-        },
-        "extra-payloads": {
-          "name": "extra-payloads",
-          "summary": "Additional YAML payload files to validate alongside the bundled corpus.",
-          "hasDynamicHelp": false,
-          "multiple": true,
-          "type": "option"
-        }
-      },
-      "hasDynamicHelp": false,
-      "hiddenAliases": [],
-      "id": "agentsec:profile:validate",
-      "pluginAlias": "sf-plugin-agentsec",
-      "pluginName": "sf-plugin-agentsec",
-      "pluginType": "core",
-      "strict": true,
-      "summary": "Validate that security payloads render cleanly with a given agent profile.",
-      "enableJsonFlag": true,
-      "isESM": true,
-      "relativePath": [
-        "lib",
-        "commands",
-        "agentsec",
-        "profile",
-        "validate.js"
+        "monitor",
+        "session.js"
       ]
     }
   },

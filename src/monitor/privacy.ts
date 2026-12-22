@@ -1,11 +1,12 @@
 /**
- * Privacy boundary, scoped HMAC pseudonymization, and input safety bounds for `sf agentsec monitor`.
+ * Privacy boundary, scoped HMAC pseudonymization, safe error classification,
+ * and input safety bounds for `sf agentsec monitor`.
  *
  * Invariants:
- * - Raw customer messages, action payload values, record IDs, IPs, and tokens are NEVER persisted.
+ * - Raw customer messages, action payload values, record IDs, usernames, IPs,
+ *   exception details, and tokens are NEVER persisted.
  * - Pseudonyms are keyed HMAC-SHA256 digests scoped to `(orgScope, dataSpace, idType, rawId)`.
- * - Persistent keys come only from an approved environment variable (`AGENTSEC_MONITOR_HMAC_KEY`),
- *   never from CLI flags; disposable scans use a fresh 32-byte cryptographically random key.
+ * - Persistent keys come only from `AGENTSEC_MONITOR_HMAC_KEY`, never CLI flags.
  */
 
 import crypto from 'node:crypto';
@@ -17,6 +18,117 @@ export const MAX_IMPORT_FILE_BYTES = 25 * 1024 * 1024; // 25 MiB per file
 export const MAX_SESSION_EVENTS = 2_000;
 export const MAX_JSON_DEPTH = 20;
 export const MAX_SAFE_STRING_LEN = 240;
+
+export type SafeMonitorErrorCode =
+  | 'AUTH_DENIED'
+  | 'INSUFFICIENT_ACCESS'
+  | 'UNSUPPORTED_OBJECT'
+  | 'UNSUPPORTED_FIELD'
+  | 'RATE_LIMITED'
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'INCOMPLETE_PAGINATION'
+  | 'BUDGET_EXCEEDED'
+  | 'MALFORMED_RESPONSE'
+  | 'QUERY_ERROR';
+
+export interface SafeMonitorError {
+  code: SafeMonitorErrorCode;
+  guidance: string;
+  fatalAuth: boolean;
+}
+
+/**
+ * Fix 07: Maps raw Salesforce / network exceptions to allowlisted safe error codes
+ * and generic operator guidance — NEVER echoing raw exception text, SOQL, IDs, or usernames.
+ */
+export function classifySafeMonitorError(err: unknown): SafeMonitorError {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { statusCode?: number; errorCode?: string } | null)?.statusCode;
+  const errCode = String((err as { errorCode?: string } | null)?.errorCode ?? '');
+
+  if (
+    status === 401 ||
+    /INVALID_SESSION_ID|Session expired|Unauthorized|AUTH_DENIED/i.test(`${errCode} ${msg}`)
+  ) {
+    return {
+      code: 'AUTH_DENIED',
+      guidance: 'Re-authenticate the Salesforce CLI org and verify API access.',
+      fatalAuth: true,
+    };
+  }
+  if (
+    status === 403 ||
+    /INSUFFICIENT_ACCESS|FORBIDDEN|no access|not accessible|permission/i.test(`${errCode} ${msg}`)
+  ) {
+    return {
+      code: 'INSUFFICIENT_ACCESS',
+      guidance: 'Grant read permission on the required telemetry object or Data Space.',
+      fatalAuth: true,
+    };
+  }
+  if (/INVALID_TYPE|sObject type .* is not supported|does not exist|NOT_FOUND/i.test(`${errCode} ${msg}`)) {
+    return {
+      code: 'UNSUPPORTED_OBJECT',
+      guidance: 'Object or feature is not enabled in this org edition or Data Space.',
+      fatalAuth: false,
+    };
+  }
+  if (/INVALID_FIELD|No such column/i.test(`${errCode} ${msg}`)) {
+    return {
+      code: 'UNSUPPORTED_FIELD',
+      guidance: 'Expected telemetry column is absent in this org schema.',
+      fatalAuth: false,
+    };
+  }
+  if (status === 429 || /REQUEST_LIMIT_EXCEEDED|RATE_LIMIT|Too Many Requests/i.test(`${errCode} ${msg}`)) {
+    return {
+      code: 'RATE_LIMITED',
+      guidance: 'Salesforce API rate or quota limit reached; retry later or narrow the scan window.',
+      fatalAuth: false,
+    };
+  }
+  if (/ETIMEDOUT|timeout|aborted|deadline/i.test(`${errCode} ${msg}`)) {
+    return {
+      code: 'TIMEOUT',
+      guidance: 'Request timed out; retry with a smaller window or lower --max-sessions.',
+      fatalAuth: false,
+    };
+  }
+  if (/ECONN|ENOTFOUND|EAI_AGAIN|socket hang up|network/i.test(`${errCode} ${msg}`)) {
+    return {
+      code: 'NETWORK_ERROR',
+      guidance: 'Transient network error contacting Salesforce; retry scan.',
+      fatalAuth: false,
+    };
+  }
+  if (/pagination loop|incomplete page|invalid continuation/i.test(msg)) {
+    return {
+      code: 'INCOMPLETE_PAGINATION',
+      guidance: 'Salesforce query pagination terminated unexpectedly; coverage is incomplete.',
+      fatalAuth: false,
+    };
+  }
+  if (/budget|exceeded|cap/i.test(msg)) {
+    return {
+      code: 'BUDGET_EXCEEDED',
+      guidance: 'Configured scan request, byte, or time budget reached; narrow window or raise limit.',
+      fatalAuth: false,
+    };
+  }
+  if (/JSON|parse|CSV|malformed/i.test(msg)) {
+    return {
+      code: 'MALFORMED_RESPONSE',
+      guidance: 'Telemetry response could not be parsed cleanly.',
+      fatalAuth: false,
+    };
+  }
+  return {
+    code: 'QUERY_ERROR',
+    guidance: 'Telemetry query failed; verify org permissions and API availability.',
+    fatalAuth: false,
+  };
+}
 
 export interface Pseudonymizer {
   readonly keyId: string;
@@ -30,7 +142,6 @@ export function createPseudonymizer(options: { envKey?: string } = {}): Pseudony
   const keyBuf = ephemeral
     ? crypto.randomBytes(32)
     : crypto.createHash('sha256').update(rawKey.trim(), 'utf8').digest();
-  // Safe public key identifier (hash of key material with fixed domain tag — never reveals key)
   const keyId =
     (ephemeral ? 'ephemeral:' : 'env:') +
     crypto.createHmac('sha256', keyBuf).update('agentsec-monitor-key-id-v1').digest('hex').slice(0, 12);
@@ -47,6 +158,20 @@ export function createPseudonymizer(options: { envKey?: string } = {}): Pseudony
       return `${idType}_${digest}`;
     },
   };
+}
+
+/**
+ * Fix 07: Produces a scoped pseudonymous source reference so raw Salesforce IDs
+ * (file IDs, step IDs, message IDs, usernames) never leak into saved evidence.
+ */
+export function pseudonymizeSourceRef(
+  pseudonymizer: Pseudonymizer,
+  orgScope: string,
+  dataSpace: string,
+  sourceType: string,
+  rawId: string
+): string {
+  return pseudonymizer.pseudonymize(orgScope, dataSpace, sourceType, rawId);
 }
 
 /**
@@ -67,10 +192,6 @@ export function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
-/**
- * Validates that a candidate input file stays strictly inside `rootDir`, is a regular file
- * (refusing symlinks and special files), and does not exceed `MAX_IMPORT_FILE_BYTES`.
- */
 export function assertSafeImportFile(
   filePath: string,
   rootDir: string,
@@ -83,20 +204,20 @@ export function assertSafeImportFile(
     stat = fs.lstatSync(resolvedPath);
   } catch (err) {
     throw usageError(
-      `Cannot read monitor input file '${resolvedPath}': ${err instanceof Error ? err.message : String(err)}`,
+      `Cannot read monitor input file '${path.basename(resolvedPath)}': ${classifySafeMonitorError(err).code}`,
       'InvalidMonitorInput'
     );
   }
   if (stat.isSymbolicLink()) {
-    throw usageError(`Refusing to read symlinked monitor input file: ${resolvedPath}`, 'UnsafeInputPath');
+    throw usageError(`Refusing to read symlinked monitor input file: ${path.basename(resolvedPath)}`, 'UnsafeInputPath');
   }
   if (!stat.isFile()) {
-    throw usageError(`Monitor input path is not a regular file: ${resolvedPath}`, 'UnsafeInputPath');
+    throw usageError(`Monitor input path is not a regular file: ${path.basename(resolvedPath)}`, 'UnsafeInputPath');
   }
   const realPath = fs.realpathSync(resolvedPath);
   const rel = path.relative(resolvedRoot, realPath);
   if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw usageError(`Monitor input file escapes input root: ${resolvedPath}`, 'UnsafeInputPath');
+    throw usageError(`Monitor input file escapes input root: ${path.basename(resolvedPath)}`, 'UnsafeInputPath');
   }
   if (stat.size > maxBytes) {
     throw usageError(
@@ -107,9 +228,6 @@ export function assertSafeImportFile(
   return stat.size;
 }
 
-/**
- * Checks JSON nesting depth to prevent stack-exhaustion DoS on untrusted telemetry payloads.
- */
 export function assertBoundedJsonDepth(value: unknown, maxDepth = MAX_JSON_DEPTH, depth = 0): void {
   if (depth > maxDepth) {
     throw usageError(`Monitor input JSON exceeds maximum nesting depth (${maxDepth})`, 'InvalidMonitorInput');
@@ -123,17 +241,10 @@ export function assertBoundedJsonDepth(value: unknown, maxDepth = MAX_JSON_DEPTH
   }
 }
 
-/**
- * Computes a deterministic SHA-256 hex digest for manifests and policy locking.
- */
 export function sha256Hex(content: string | Buffer): string {
   return crypto.createHash('sha256').update(content).digest('hex');
 }
 
-/**
- * Writes a file with owner-only permissions (`0o600`) so local investigator reports
- * are not world-readable on shared workstations.
- */
 export function writePrivateFile(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });

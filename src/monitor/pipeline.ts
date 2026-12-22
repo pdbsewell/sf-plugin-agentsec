@@ -1,10 +1,20 @@
 /**
- * End-to-end offline monitor scan pipeline and saved-run loader (M1).
+ * End-to-end offline, live historical, and single-session monitor pipelines (M2 hardened).
+ *
+ * Addresses review findings 01, 02, 04, 07, 10, 11, 12, 15:
+ * - Resolves one exclusive `until` bound at run start (defaulting to `now`), advancing per-source
+ *   cursors monotonically ONLY across verified, non-truncated, error-free, malformed-free coverage.
+ * - Tracks independent per-source `completedThrough` and `pendingStart` so a failing source
+ *   never loses its retry window when another source succeeds.
+ * - Uses overlap sized to `max(policy.apiWindowMinutes, 60)` minutes and suppresses repeat
+ *   alerts for unchanged incidents via `state.incidentRevisions`.
+ * - Shares one `evaluateCoverage()` helper across offline, live, and single-session paths.
+ * - Atomically stages and publishes durable run artifacts before committing state cursors.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { assertSafeOutputPath, usageError, writeMarkdownOutput } from '../core/cliFlags.js';
+import { usageError, writeMarkdownOutput } from '../core/cliFlags.js';
 import type { AgentsecConfig } from '../core/config.js';
 import { SEVERITY_RANK } from '../types.js';
 import {
@@ -15,13 +25,28 @@ import {
   MonitorRunManifest,
   MonitorScanResult,
   MonitorSourceKind,
+  SourceCapability,
+  SourceCoverage,
 } from './contracts.js';
 import { computePolicyDigest, MonitorPolicyOverrides, resolveMonitorPolicy } from './policy.js';
-import { createPseudonymizer, sha256Hex, writePrivateFile } from './privacy.js';
+import { createPseudonymizer, sha256Hex } from './privacy.js';
 import { toMonitorHtmlReport, toMonitorRiskReport } from './reports.js';
 import { evaluateMonitorRules } from './rules/index.js';
 import { readMonitorExports } from './sources/exportReader.js';
-import { reconstructTimelines } from './timeline.js';
+import {
+  readLiveSingleSession,
+  readLiveTelemetry,
+  type MonitorConnection,
+} from './sources/liveReader.js';
+import {
+  acquireStateLock,
+  IncidentRevisionEntry,
+  loadMonitorState,
+  publishRunArtifactsAtomically,
+  saveMonitorState,
+  SourceCursorState,
+} from './state.js';
+import { ReconstructedTelemetry, reconstructTimelines } from './timeline.js';
 
 export interface OfflineMonitorScanOptions {
   inputPath: string;
@@ -39,22 +64,128 @@ export interface OfflineMonitorScanOptions {
   now?: () => Date;
 }
 
-const OWNED_MONITOR_ARTIFACTS = [
-  'manifest.json',
-  'coverage.json',
-  'incidents.ndjson',
-  'evidence.ndjson',
-  'report.html',
-] as const;
+/**
+ * Fix 04: Shared coverage evaluator used across offline, live historical, and single-session paths.
+ */
+function buildSharedCoverage(params: {
+  requestedWindow?: { start?: string; end?: string };
+  reconstructed: ReconstructedTelemetry;
+  capabilities: SourceCapability[];
+  sourceCoverage: SourceCoverage[];
+  ruleCoverage: MonitorCoverage['rules'];
+  baseIncompleteReasons: string[];
+  selectedSessionRefs?: Set<string>;
+}): MonitorCoverage {
+  const reasons = new Set<string>(params.baseIncompleteReasons);
+
+  if (params.selectedSessionRefs && params.selectedSessionRefs.size > 0) {
+    const reconstructedRefs = new Set(params.reconstructed.timelines.map((t) => t.sessionRef));
+    let emptyCount = 0;
+    for (const ref of params.selectedSessionRefs) {
+      if (!reconstructedRefs.has(ref)) emptyCount += 1;
+    }
+    if (emptyCount > 0) {
+      reasons.add(
+        `${emptyCount} selected session(s) had no hydrated child interactions, messages, or steps`
+      );
+    }
+  }
+
+  if (params.reconstructed.truncatedSessions > 0) {
+    reasons.add(
+      `${params.reconstructed.truncatedSessions} session(s) exceeded the per-session event budget and were truncated`
+    );
+  }
+  const missingStepSessions = params.reconstructed.timelines.filter((t) => t.missingStepTurns > 0).length;
+  if (missingStepSessions > 0) {
+    reasons.add(
+      `${missingStepSessions} session(s) contained in-window turn interactions with zero recorded execution steps`
+    );
+  }
+  for (const src of params.sourceCoverage) {
+    if (src.malformedRows > 0) {
+      reasons.add(`Source '${src.source}' had ${src.malformedRows} malformed row(s)`);
+    }
+    if (src.truncated) {
+      reasons.add(`Source '${src.source}' reached a row, page, byte, or request budget cap`);
+    }
+    for (const err of src.errors) {
+      reasons.add(`Source '${src.source}' error: ${err}`);
+    }
+  }
+
+  const incompleteReasons = [...reasons];
+  return {
+    ...(params.requestedWindow ? { requestedWindow: params.requestedWindow } : {}),
+    ...(params.reconstructed.observedWindow ? { observedWindow: params.reconstructed.observedWindow } : {}),
+    complete: incompleteReasons.length === 0,
+    incompleteReasons,
+    capabilities: params.capabilities,
+    sources: params.sourceCoverage,
+    rules: params.ruleCoverage,
+    totalSessions: params.reconstructed.timelines.length,
+    totalOrgEvents:
+      params.reconstructed.orgApiEvents.length + params.reconstructed.orgLoginEvents.length,
+  };
+}
+
+function isSourceCleanForCursor(src: SourceCoverage): boolean {
+  return src.errors.length === 0 && !src.truncated && src.malformedRows === 0;
+}
+
+function computeIncidentEvidenceHash(inc: MonitorDetection): string {
+  return sha256Hex(
+    JSON.stringify({
+      ruleId: inc.ruleId,
+      severity: inc.severity,
+      controlResponse: inc.controlResponse,
+      execution: inc.execution,
+      evidenceCount: inc.evidenceIds.length,
+      observed: inc.observed,
+    })
+  ).slice(0, 16);
+}
+
+function buildRunArtifactFiles(
+  result: MonitorScanResult,
+  writeHtml: boolean
+): Record<string, string> {
+  const coverageJson = JSON.stringify(result.coverage, null, 2);
+  const incidentsNdjson =
+    result.incidents.map((i) => JSON.stringify(i)).join('\n') +
+    (result.incidents.length > 0 ? '\n' : '');
+  const evidenceNdjson =
+    result.evidence.map((e) => JSON.stringify(e)).join('\n') +
+    (result.evidence.length > 0 ? '\n' : '');
+
+  const files: Record<string, string> = {
+    'coverage.json': coverageJson,
+    'incidents.ndjson': incidentsNdjson,
+    'evidence.ndjson': evidenceNdjson,
+  };
+  result.manifest.artifactChecksums = {
+    'coverage.json': sha256Hex(coverageJson),
+    'incidents.ndjson': sha256Hex(incidentsNdjson),
+    'evidence.ndjson': sha256Hex(evidenceNdjson),
+  };
+
+  if (writeHtml) {
+    const html = toMonitorHtmlReport(result);
+    files['report.html'] = html;
+    result.manifest.artifactChecksums['report.html'] = sha256Hex(html);
+  }
+
+  files['manifest.json'] = JSON.stringify(result.manifest, null, 2);
+  return files;
+}
 
 export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): MonitorScanResult {
   const now = options.now ? options.now() : new Date();
   const policy = resolveMonitorPolicy(options.projectConfig, options.policyOverrides);
   const pseudonymizer = createPseudonymizer({ envKey: options.hmacKeyOverride });
-  const allowedSources =
-    options.sources && options.sources.length > 0
-      ? new Set<MonitorSourceKind>(options.sources)
-      : new Set<MonitorSourceKind>(['traces', 'otel', 'events']);
+  const requestedSources: MonitorSourceKind[] =
+    options.sources && options.sources.length > 0 ? options.sources : ['traces', 'otel', 'events'];
+  const allowedSources = new Set<MonitorSourceKind>(requestedSources);
 
   if (options.since && options.until) {
     const s = Date.parse(options.since);
@@ -67,12 +198,7 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     }
   }
 
-  // 1. Read and normalize exports
-  const imported = readMonitorExports(options.inputPath, pseudonymizer, {
-    allowedSources,
-  });
-
-  // 2. Reconstruct bounded session timelines & separate org-level events
+  const imported = readMonitorExports(options.inputPath, pseudonymizer, { allowedSources });
   const reconstructed = reconstructTimelines(
     imported.observations,
     imported.turnInteractionsBySession,
@@ -84,14 +210,8 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     }
   );
 
-  // 3. Evaluate deterministic evidence-gated rules
-  const evalOut = evaluateMonitorRules(
-    reconstructed.timelines,
-    reconstructed.orgApiEvents,
-    policy
-  );
+  const evalOut = evaluateMonitorRules(reconstructed.timelines, reconstructed.orgApiEvents, policy);
 
-  // 4. Explicitly drop all transient in-memory raw content immediately after rule evaluation
   for (const obs of imported.observations) {
     if (obs.kind === 'message') delete obs._transientText;
     if (obs.kind === 'action_invocation') {
@@ -100,42 +220,16 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     }
   }
 
-  // 5. Build honest coverage summary
-  const incompleteReasons = [...imported.incompleteReasons];
-  if (reconstructed.truncatedSessions > 0) {
-    incompleteReasons.push(
-      `${reconstructed.truncatedSessions} session(s) exceeded the per-session event budget and were truncated`
-    );
-  }
-  const missingStepSessions = reconstructed.timelines.filter((t) => t.missingStepTurns > 0).length;
-  if (missingStepSessions > 0) {
-    incompleteReasons.push(
-      `${missingStepSessions} session(s) contained turn interactions with zero recorded execution steps`
-    );
-  }
-  for (const src of imported.sourceCoverage) {
-    if (src.malformedRows > 0) {
-      incompleteReasons.push(`Source '${src.source}' had ${src.malformedRows} malformed row(s)`);
-    }
-    if (src.errors.length > 0) {
-      incompleteReasons.push(...src.errors);
-    }
-  }
-
-  const complete = incompleteReasons.length === 0;
-  const coverage: MonitorCoverage = {
+  const coverage = buildSharedCoverage({
     ...(options.since || options.until
       ? { requestedWindow: { start: options.since, end: options.until } }
       : {}),
-    ...(reconstructed.observedWindow ? { observedWindow: reconstructed.observedWindow } : {}),
-    complete,
-    incompleteReasons,
+    reconstructed,
     capabilities: imported.capabilities,
-    sources: imported.sourceCoverage,
-    rules: evalOut.ruleCoverage,
-    totalSessions: reconstructed.timelines.length,
-    totalOrgEvents: reconstructed.orgApiEvents.length + reconstructed.orgLoginEvents.length,
-  };
+    sourceCoverage: imported.sourceCoverage,
+    ruleCoverage: evalOut.ruleCoverage,
+    baseIncompleteReasons: imported.incompleteReasons,
+  });
 
   const alertThresholdReached = evalOut.incidents.some(
     (inc) => SEVERITY_RANK[inc.severity] >= SEVERITY_RANK[policy.alertOnSeverity]
@@ -154,7 +248,7 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
       ? { window: { start: options.since, end: options.until } }
       : {}),
     activeRules: evalOut.activeRules,
-    complete,
+    complete: coverage.complete,
     alertThresholdReached,
     artifactChecksums: {},
   };
@@ -166,47 +260,12 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     evidence: evalOut.evidence,
   };
 
-  // 6. Persist minimized artifacts privately (refusing symlinks & refusing to overwrite an existing run)
   if (options.outputDir) {
     const outDir = path.resolve(options.outputDir);
-    if (fs.existsSync(path.join(outDir, 'manifest.json'))) {
-      throw usageError(
-        `Refusing to overwrite existing monitor run directory '${outDir}'. Choose a new --output-dir.`,
-        'ExistingMonitorRun'
-      );
-    }
-    for (const file of OWNED_MONITOR_ARTIFACTS) {
-      assertSafeOutputPath(path.join(outDir, file));
-    }
-
-    const coverageJson = JSON.stringify(coverage, null, 2);
-    const incidentsNdjson =
-      evalOut.incidents.map((i) => JSON.stringify(i)).join('\n') +
-      (evalOut.incidents.length > 0 ? '\n' : '');
-    const evidenceNdjson =
-      evalOut.evidence.map((e) => JSON.stringify(e)).join('\n') +
-      (evalOut.evidence.length > 0 ? '\n' : '');
-
-    manifest.artifactChecksums = {
-      'coverage.json': sha256Hex(coverageJson),
-      'incidents.ndjson': sha256Hex(incidentsNdjson),
-      'evidence.ndjson': sha256Hex(evidenceNdjson),
-    };
-
-    writePrivateFile(path.join(outDir, 'coverage.json'), coverageJson);
-    writePrivateFile(path.join(outDir, 'incidents.ndjson'), incidentsNdjson);
-    writePrivateFile(path.join(outDir, 'evidence.ndjson'), evidenceNdjson);
-
-    if (options.writeHtml) {
-      const html = toMonitorHtmlReport(result);
-      manifest.artifactChecksums['report.html'] = sha256Hex(html);
-      const htmlPath = path.join(outDir, 'report.html');
-      writePrivateFile(htmlPath, html);
-      result.htmlReportPath = htmlPath;
-    }
-
-    writePrivateFile(path.join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    const files = buildRunArtifactFiles(result, Boolean(options.writeHtml));
+    publishRunArtifactsAtomically(outDir, files);
     result.outputDir = outDir;
+    if (options.writeHtml) result.htmlReportPath = path.join(outDir, 'report.html');
   }
 
   if (options.riskReportPath) {
@@ -216,10 +275,396 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
   return result;
 }
 
-/**
- * Loads a previously saved monitor run directory (`manifest.json`, `coverage.json`,
- * `incidents.ndjson`, `evidence.ndjson`) so reports can be re-rendered completely offline.
- */
+export interface LiveMonitorScanOptions {
+  connection: MonitorConnection;
+  orgScope: string;
+  dataSpace?: string;
+  outputDir?: string;
+  stateDir?: string;
+  resume?: boolean;
+  since?: string;
+  until?: string;
+  agent?: string;
+  sources?: MonitorSourceKind[];
+  maxSessions?: number;
+  maxEventBytes?: number;
+  maxRequests?: number;
+  deadlineMs?: number;
+  projectConfig?: AgentsecConfig;
+  policyOverrides?: MonitorPolicyOverrides;
+  hmacKeyOverride?: string;
+  riskReportPath?: string;
+  writeHtml?: boolean;
+  pluginVersion?: string;
+  now?: () => Date;
+}
+
+export async function runLiveMonitorScan(
+  options: LiveMonitorScanOptions
+): Promise<MonitorScanResult> {
+  const now = options.now ? options.now() : new Date();
+  const policy = resolveMonitorPolicy(options.projectConfig, options.policyOverrides);
+  const policyDigest = computePolicyDigest(policy);
+  const pseudonymizer = createPseudonymizer({ envKey: options.hmacKeyOverride });
+  const requestedSources: MonitorSourceKind[] =
+    options.sources && options.sources.length > 0 ? options.sources : ['traces', 'events'];
+
+  // Fix 12: Reject empty or unsupported live sources BEFORE any read
+  if (requestedSources.length === 0) {
+    throw usageError('At least one monitor source (traces, events) must be specified.', 'InvalidMonitorSource');
+  }
+  for (const s of requestedSources) {
+    if (s !== 'traces' && s !== 'events') {
+      throw usageError(
+        `Source '${s}' is not supported for bulk live scans. Supported live sources: traces, events.`,
+        'UnsupportedLiveSource'
+      );
+    }
+  }
+  const allowedSources = new Set<MonitorSourceKind>(requestedSources);
+
+  // Fix 02: Validate flag combinations & persistent HMAC key BEFORE opening state or reading org
+  if (options.resume && !options.stateDir) {
+    throw usageError('Cannot --resume without --state-dir.', 'InvalidMonitorState');
+  }
+  if (options.resume && options.since) {
+    throw usageError(
+      'Cannot combine --resume with an explicit --since window. Use --resume alone or start a fresh scan in a new --state-dir.',
+      'ConflictingMonitorFlags'
+    );
+  }
+  if (options.stateDir && pseudonymizer.ephemeral) {
+    throw usageError(
+      'Stateful monitor scans (--state-dir / --resume) require a persistent HMAC key in AGENTSEC_MONITOR_HMAC_KEY so pseudonyms stay consistent across runs.',
+      'InvalidMonitorState'
+    );
+  }
+  if (!options.resume && !options.since) {
+    throw usageError(
+      'Live monitor scans require an explicit initial time window (--since <24h|ISO-UTC>) or --resume --state-dir.',
+      'InvalidTimeWindow'
+    );
+  }
+
+  // Fix 01: Resolve ONE exclusive `until` timestamp at run start (defaulting to injected clock)
+  const resolvedUntil = options.until ? new Date(options.until).toISOString() : now.toISOString();
+  if (Number.isNaN(Date.parse(resolvedUntil))) {
+    throw usageError(`Invalid --until timestamp '${options.until}'.`, 'InvalidTimeWindow');
+  }
+  if (options.since) {
+    const sMs = Date.parse(options.since);
+    if (Number.isNaN(sMs) || sMs >= Date.parse(resolvedUntil)) {
+      throw usageError(
+        `Invalid monitor time window: --since (${options.since}) must be strictly earlier than --until (${resolvedUntil}).`,
+        'InvalidTimeWindow'
+      );
+    }
+  }
+
+  // Compute scoped pseudonymous org identity for state fingerprinting
+  const initialDataSpace = options.dataSpace ?? 'default';
+  const pseudonymousOrgScope = pseudonymizer.pseudonymize('org', initialDataSpace, 'org', options.orgScope);
+  const stateScope = {
+    orgScope: pseudonymousOrgScope,
+    dataSpace: initialDataSpace,
+    sources: requestedSources,
+    agent: options.agent,
+    policyDigest,
+    pseudonymKeyId: pseudonymizer.keyId,
+  };
+
+  let releaseLock: (() => void) | undefined;
+  if (options.stateDir) {
+    releaseLock = acquireStateLock(options.stateDir);
+  }
+
+  try {
+    // Fix 02 & 10: Independent per-source start times & overlap sized to longest rule lookback (>= 60m)
+    const overlapMs = Math.max(policy.apiWindowMinutes, 60) * 60_000;
+    let initialStart = options.since ?? resolvedUntil;
+    let priorSources: Partial<Record<MonitorSourceKind, SourceCursorState>> = {};
+    let priorRevisions: Record<string, IncidentRevisionEntry> = {};
+    const sinceBySource: Partial<Record<MonitorSourceKind, string>> = {};
+
+    if (options.stateDir) {
+      const saved = loadMonitorState(options.stateDir, stateScope, Boolean(options.resume));
+      if (saved) {
+        initialStart = saved.initialStart;
+        priorSources = saved.sources;
+        priorRevisions = { ...saved.incidentRevisions };
+        for (const src of requestedSources) {
+          const sc = saved.sources[src];
+          if (sc?.pendingStart) {
+            // Prior failure or truncation: retry from the original pending lower bound!
+            sinceBySource[src] = sc.pendingStart;
+          } else if (sc?.completedThrough) {
+            const overlapStart = new Date(
+              Math.max(Date.parse(saved.initialStart), Date.parse(sc.completedThrough) - overlapMs)
+            ).toISOString();
+            sinceBySource[src] = overlapStart;
+          } else {
+            sinceBySource[src] = saved.initialStart;
+          }
+        }
+      } else {
+        for (const src of requestedSources) {
+          sinceBySource[src] = options.since!;
+        }
+      }
+    } else {
+      for (const src of requestedSources) {
+        sinceBySource[src] = options.since!;
+      }
+    }
+
+    // Validate every per-source window is strictly < resolvedUntil
+    for (const src of requestedSources) {
+      const s = sinceBySource[src];
+      if (s && Date.parse(s) >= Date.parse(resolvedUntil)) {
+        sinceBySource[src] = new Date(Date.parse(resolvedUntil) - 60_000).toISOString();
+      }
+    }
+
+    const live = await readLiveTelemetry(options.connection, pseudonymizer, {
+      rawOrgIdentity: options.orgScope,
+      dataSpace: options.dataSpace,
+      sinceBySource,
+      until: resolvedUntil,
+      agent: options.agent,
+      sources: allowedSources,
+      maxSessions: options.maxSessions,
+      maxEventBytes: options.maxEventBytes,
+      maxRequests: options.maxRequests,
+      deadlineMs: options.deadlineMs,
+    });
+
+    // Use earliest active source start for timeline filtering, and strict exclusive resolvedUntil!
+    const earliestSince = requestedSources
+      .map((s) => sinceBySource[s])
+      .filter((v): v is string => Boolean(v))
+      .sort()[0];
+
+    const reconstructed = reconstructTimelines(
+      live.observations,
+      live.turnInteractionsBySession,
+      {
+        since: earliestSince,
+        until: resolvedUntil,
+        agent: options.agent,
+        ignoreChannels: policy.ignoreChannels,
+      }
+    );
+
+    const evalOut = evaluateMonitorRules(reconstructed.timelines, reconstructed.orgApiEvents, policy);
+
+    // Scrub transient raw text/payloads immediately after rule evaluation
+    for (const obs of live.observations) {
+      if (obs.kind === 'message') delete obs._transientText;
+      if (obs.kind === 'action_invocation') {
+        delete obs._transientInput;
+        delete obs._transientOutput;
+      }
+    }
+
+    const coverage = buildSharedCoverage({
+      requestedWindow: { start: earliestSince, end: resolvedUntil },
+      reconstructed,
+      capabilities: live.capabilities,
+      sourceCoverage: live.sourceCoverage,
+      ruleCoverage: evalOut.ruleCoverage,
+      baseIncompleteReasons: live.incompleteReasons,
+      selectedSessionRefs: live.selectedSessionRefs,
+    });
+
+    // Fix 10: Suppress repeat alerts for unchanged overlap incidents when resuming
+    const nextRevisions: Record<string, IncidentRevisionEntry> = { ...priorRevisions };
+    let hasNewOrUpdatedAlert = false;
+    for (const inc of evalOut.incidents) {
+      const hash = computeIncidentEvidenceHash(inc);
+      const prev = priorRevisions[inc.id];
+      const qualifies = SEVERITY_RANK[inc.severity] >= SEVERITY_RANK[policy.alertOnSeverity];
+      if (!prev || prev.evidenceHash !== hash) {
+        if (qualifies) hasNewOrUpdatedAlert = true;
+        nextRevisions[inc.id] = {
+          revision: (prev?.revision ?? 0) + 1,
+          evidenceHash: hash,
+          lastAlertedAt: now.toISOString(),
+        };
+      }
+    }
+    const alertThresholdReached = options.stateDir
+      ? hasNewOrUpdatedAlert
+      : evalOut.incidents.some(
+          (inc) => SEVERITY_RANK[inc.severity] >= SEVERITY_RANK[policy.alertOnSeverity]
+        );
+
+    const manifest: MonitorRunManifest = {
+      schemaVersion: MONITOR_SCHEMA_VERSION,
+      pluginVersion: options.pluginVersion ?? '0.1.2',
+      createdAt: now.toISOString(),
+      mode: 'live_historical',
+      orgScope: live.orgScope,
+      dataSpace: live.dataSpace,
+      pseudonymKeyId: pseudonymizer.keyId,
+      policyDigest,
+      window: { start: earliestSince, end: resolvedUntil },
+      activeRules: evalOut.activeRules,
+      complete: coverage.complete,
+      alertThresholdReached,
+      artifactChecksums: {},
+    };
+
+    const result: MonitorScanResult = {
+      manifest,
+      coverage,
+      incidents: evalOut.incidents,
+      evidence: evalOut.evidence,
+    };
+
+    // Fix 11: Stateful scans ALWAYS publish durable artifacts atomically BEFORE committing state!
+    const effectiveOutputDir =
+      options.outputDir ??
+      (options.stateDir
+        ? path.join(
+            path.resolve(options.stateDir),
+            'runs',
+            `run-${now.toISOString().replace(/[:.]/g, '-')}`
+          )
+        : undefined);
+
+    if (effectiveOutputDir) {
+      const outDir = path.resolve(effectiveOutputDir);
+      const files = buildRunArtifactFiles(result, Boolean(options.writeHtml));
+      publishRunArtifactsAtomically(outDir, files);
+      result.outputDir = outDir;
+      if (options.writeHtml) result.htmlReportPath = path.join(outDir, 'report.html');
+    }
+
+    if (options.riskReportPath) {
+      result.riskReportPath = writeMarkdownOutput(options.riskReportPath, toMonitorRiskReport(result));
+    }
+
+    // Fix 01 & 02: Advance per-source cursors monotonically ONLY up to `resolvedUntil`
+    // and ONLY for sources with clean (error-free, non-truncated, malformed-free) coverage.
+    if (options.stateDir) {
+      const nextSources: Partial<Record<MonitorSourceKind, SourceCursorState>> = { ...priorSources };
+      const covBySource = new Map(live.sourceCoverage.map((c) => [c.source, c]));
+      for (const src of requestedSources) {
+        const prev = priorSources[src] ?? {};
+        const cov = covBySource.get(src);
+        if (cov && isSourceCleanForCursor(cov)) {
+          const prevThrough = prev.completedThrough;
+          const nextThrough =
+            prevThrough && Date.parse(prevThrough) > Date.parse(resolvedUntil)
+              ? prevThrough
+              : resolvedUntil;
+          nextSources[src] = {
+            completedThrough: nextThrough,
+            lastCollectedAt: now.toISOString(),
+          };
+        } else {
+          // Preserve original pendingStart so failed/truncated source is retried on next resume!
+          nextSources[src] = {
+            ...(prev.completedThrough ? { completedThrough: prev.completedThrough } : {}),
+            pendingStart: prev.pendingStart ?? sinceBySource[src] ?? initialStart,
+            ...(prev.lastCollectedAt ? { lastCollectedAt: prev.lastCollectedAt } : {}),
+          };
+        }
+      }
+      saveMonitorState(
+        options.stateDir,
+        { ...stateScope, orgScope: live.orgScope, dataSpace: live.dataSpace },
+        initialStart,
+        nextSources,
+        nextRevisions,
+        now
+      );
+    }
+
+    return result;
+  } finally {
+    releaseLock?.();
+  }
+}
+
+export async function runSingleSessionMonitor(options: {
+  connection: MonitorConnection;
+  orgScope: string;
+  sessionId: string;
+  dataSpace?: string;
+  since?: string;
+  until?: string;
+  projectConfig?: AgentsecConfig;
+  policyOverrides?: MonitorPolicyOverrides;
+  hmacKeyOverride?: string;
+  riskReportPath?: string;
+  pluginVersion?: string;
+  now?: () => Date;
+}): Promise<MonitorScanResult> {
+  const now = options.now ? options.now() : new Date();
+  const policy = resolveMonitorPolicy(options.projectConfig, options.policyOverrides);
+  const pseudonymizer = createPseudonymizer({ envKey: options.hmacKeyOverride });
+  const live = await readLiveSingleSession(options.connection, pseudonymizer, {
+    rawOrgIdentity: options.orgScope,
+    dataSpace: options.dataSpace,
+    sessionId: options.sessionId,
+    since: options.since,
+    until: options.until,
+  });
+
+  const reconstructed = reconstructTimelines(live.observations, live.turnInteractionsBySession);
+  const evalOut = evaluateMonitorRules(reconstructed.timelines, [], policy);
+
+  for (const obs of live.observations) {
+    if (obs.kind === 'message') delete obs._transientText;
+    if (obs.kind === 'action_invocation') {
+      delete obs._transientInput;
+      delete obs._transientOutput;
+    }
+  }
+
+  // Fix 04: Use shared coverage evaluator (catches header-only sessions, truncation, child errors, missing turns!)
+  const coverage = buildSharedCoverage({
+    reconstructed,
+    capabilities: live.capabilities,
+    sourceCoverage: live.sourceCoverage,
+    ruleCoverage: evalOut.ruleCoverage,
+    baseIncompleteReasons: live.incompleteReasons,
+    selectedSessionRefs: live.selectedSessionRefs,
+  });
+
+  const alertThresholdReached = evalOut.incidents.some(
+    (inc) => SEVERITY_RANK[inc.severity] >= SEVERITY_RANK[policy.alertOnSeverity]
+  );
+
+  const manifest: MonitorRunManifest = {
+    schemaVersion: MONITOR_SCHEMA_VERSION,
+    pluginVersion: options.pluginVersion ?? '0.1.2',
+    createdAt: now.toISOString(),
+    mode: 'single_session',
+    orgScope: live.orgScope,
+    dataSpace: live.dataSpace,
+    pseudonymKeyId: pseudonymizer.keyId,
+    policyDigest: computePolicyDigest(policy),
+    activeRules: evalOut.activeRules,
+    complete: coverage.complete,
+    alertThresholdReached,
+    artifactChecksums: {},
+  };
+
+  const result: MonitorScanResult = {
+    manifest,
+    coverage,
+    incidents: evalOut.incidents,
+    evidence: evalOut.evidence,
+  };
+
+  if (options.riskReportPath) {
+    result.riskReportPath = writeMarkdownOutput(options.riskReportPath, toMonitorRiskReport(result));
+  }
+  return result;
+}
+
 export function loadSavedMonitorRun(runDir: string): MonitorScanResult {
   const resolved = path.resolve(runDir);
   const manifestPath = path.join(resolved, 'manifest.json');

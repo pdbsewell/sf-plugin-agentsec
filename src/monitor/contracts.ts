@@ -268,7 +268,7 @@ export interface MonitorRunManifest {
   schemaVersion: string;
   pluginVersion: string;
   createdAt: string;
-  mode: 'offline_export';
+  mode: 'offline_export' | 'live_historical' | 'single_session';
   orgScope: string;
   dataSpace: string;
   pseudonymKeyId: string;

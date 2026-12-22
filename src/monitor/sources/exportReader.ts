@@ -38,9 +38,14 @@ import {
   assertBoundedJsonDepth,
   assertSafeImportFile,
   Pseudonymizer,
+  pseudonymizeSourceRef,
   sanitizeDisplayText,
   sha256Hex,
 } from '../privacy.js';
+import {
+  classifyEventLogType,
+  validateEventLogHeaders,
+} from './eventRegistry.js';
 
 export interface ExportReadResult {
   orgScope: string;
@@ -340,7 +345,9 @@ export function readMonitorExports(
       }
       const headerIndex = new Map<string, number>();
       headers.forEach((h, idx) => headerIndex.set(h.toUpperCase(), idx));
-      const fileId = sha256Hex(`${path.basename(filePath)}:${csvText.slice(0, 512)}`).slice(0, 12);
+      const rawFileId = sha256Hex(`${path.basename(filePath)}:${csvText.slice(0, 512)}`).slice(0, 12);
+      const fileRef = pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'elffile', rawFileId);
+      const seenApiReqs = new Set<string>();
 
       for (let rIdx = 0; rIdx < rows.length; rIdx++) {
         const cols = rows[rIdx];
@@ -356,6 +363,19 @@ export function readMonitorExports(
 
         const eventType = get('EVENT_TYPE') ?? path.basename(filePath, '.csv');
         eventTypesObserved.add(eventType);
+        const category = classifyEventLogType(eventType);
+        if (category === 'execution' || category === 'unsupported') {
+          eventCov.rowsSkipped += 1;
+          continue;
+        }
+        if (rIdx === 0) {
+          const missingHeaders = validateEventLogHeaders(headers, category);
+          if (missingHeaders.length > 0) {
+            eventCov.errors.push(
+              `EventLogFile '${eventType}' missing required header(s): ${missingHeaders.join(', ')}`
+            );
+          }
+        }
         const ts = normalizeTimestamp(get('TIMESTAMP_DERIVED') ?? get('TIMESTAMP'));
         const rawUser = get('USER_ID_DERIVED') ?? get('USER_ID') ?? get('USER_NAME');
         const actorRef = rawUser
@@ -365,10 +385,10 @@ export function readMonitorExports(
         const requestRef = rawReq
           ? pseudonymizer.pseudonymize(orgScope, dataSpace, 'req', rawReq)
           : undefined;
-        // Deduplicate strictly by (fileId, rowIndex) — NEVER by REQUEST_ID alone (M0 finding)
-        const sourceId = `elf:${fileId}:row:${rIdx + 1}`;
+        // Deduplicate strictly by (fileRef, rowIndex) — NEVER by REQUEST_ID alone (M0 finding)
+        const sourceId = `${fileRef}:row:${rIdx + 1}`;
 
-        if (/^login$/i.test(eventType) || /^logout$/i.test(eventType)) {
+        if (category === 'login') {
           eventEvidenceSet.add('login_events');
           const status = get('LOGIN_STATUS') ?? get('REQUEST_STATUS') ?? 'UNKNOWN';
           const isChallenge = /passkey|challenge|mfa|verification|otp|two[_-]?factor/i.test(status);
@@ -379,7 +399,7 @@ export function readMonitorExports(
             sourceKind: 'events',
             eventTime: ts.iso,
             timePrecision: ts.precision,
-            provenance: `EventLogFile:${path.basename(filePath)}`,
+            provenance: `EventLogFile:${eventType}`,
             orgScope,
             dataSpace,
             actorRef,
@@ -389,11 +409,26 @@ export function readMonitorExports(
             isChallenge,
             isFailure: !isSuccess && !isChallenge && !/^unknown$/i.test(status),
             rowIndex: rIdx + 1,
-            fileId,
+            fileId: fileRef,
           };
           pushObs(obs, eventCov);
         } else {
           eventEvidenceSet.add('api_events');
+          // Deduplicate identical requests across overlapping API feeds (e.g. ApiTotalUsage + RestApi)
+          if (requestRef && ts.iso) {
+            const crossFeedKey = `${requestRef}|${ts.iso}|${actorRef ?? ''}`;
+            if (seenApiReqs.has(crossFeedKey)) {
+              // Keep distinct rows within the SAME file (M0 duplicate REQUEST_ID finding),
+              // only deduplicate across DIFFERENT event types/files
+              const sameFileKey = `${fileRef}|${crossFeedKey}`;
+              if (!seenApiReqs.has(sameFileKey)) {
+                eventCov.duplicateRows += 1;
+                continue;
+              }
+            }
+            seenApiReqs.add(crossFeedKey);
+            seenApiReqs.add(`${fileRef}|${crossFeedKey}`);
+          }
           const statusNum = get('STATUS_CODE') ? Number(get('STATUS_CODE')) : undefined;
           const obs: ApiEventObservation = {
             kind: 'api_event',
@@ -401,7 +436,7 @@ export function readMonitorExports(
             sourceKind: 'events',
             eventTime: ts.iso,
             timePrecision: ts.precision,
-            provenance: `EventLogFile:${path.basename(filePath)}`,
+            provenance: `EventLogFile:${eventType}`,
             orgScope,
             dataSpace,
             actorRef,
@@ -412,7 +447,7 @@ export function readMonitorExports(
             entityName: get('ENTITY_NAME'),
             statusCode: Number.isFinite(statusNum) ? statusNum : undefined,
             rowIndex: rIdx + 1,
-            fileId,
+            fileId: fileRef,
           };
           pushObs(obs, eventCov);
         }
@@ -468,12 +503,20 @@ export function readMonitorExports(
             const sessionRef = pseudonymizer.pseudonymize(orgScope, dataSpace, 'sess', rawSession);
             const obs: ActionInvocationObservation = {
               kind: 'action_invocation',
-              sourceId: `otel:${traceId ?? 'notrace'}:${spanId}`,
+              sourceId: pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'otelspan', `${traceId ?? 'notrace'}:${spanId}`),
               sourceKind: 'otel',
               eventTime: iso,
               timePrecision: iso ? 'ms' : 'unknown',
               provenance: `OTLP:${path.basename(filePath)}`,
-              parentId: pickStr(span, ['parentSpanId', 'parent_span_id']),
+              parentId: pickStr(span, ['parentSpanId', 'parent_span_id'])
+                ? pseudonymizeSourceRef(
+                    pseudonymizer,
+                    orgScope,
+                    dataSpace,
+                    'otelspan',
+                    `${traceId ?? 'notrace'}:${pickStr(span, ['parentSpanId', 'parent_span_id'])!}`
+                  )
+                : undefined,
               orgScope,
               dataSpace,
               sessionRef,
@@ -564,7 +607,7 @@ export function readMonitorExports(
           const ts = normalizeTimestamp(pickField(r, ['ssot__StartTimestamp__c', 'StartTimestamp', 'startTime']));
           const obs: SessionEndObservation = {
             kind: 'session_end',
-            sourceId: `stdm:int_end:${rawId}`,
+            sourceId: pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'stdm_intend', rawId),
             sourceKind: 'traces',
             eventTime: ts.iso,
             timePrecision: ts.precision,
@@ -655,7 +698,7 @@ export function readMonitorExports(
     const ts = normalizeTimestamp(pickField(r, ['ssot__MessageSentTimestamp__c', 'MessageSentTimestamp', 'timestamp']));
     const obs: MessageObservation = {
       kind: 'message',
-      sourceId: `stdm:msg:${rawId}`,
+      sourceId: pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'stdm_msg', rawId),
       sourceKind: 'traces',
       eventTime: ts.iso,
       timePrecision: ts.precision,
@@ -695,6 +738,10 @@ export function readMonitorExports(
     const ts = normalizeTimestamp(pickField(r, ['ssot__StartTimestamp__c', 'StartTimestamp', 'startTime']));
     const interactionRef = rawInt ? pseudonymizer.pseudonymize(orgScope, dataSpace, 'int', rawInt) : undefined;
     const parentId = pickStr(r, ['ssot__PrevStepId__c', 'PrevStepId']);
+    const stepSourceRef = pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'stdm_step', rawId);
+    const parentSourceRef = parentId
+      ? pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'stdm_step', parentId)
+      : undefined;
     const topicName = pickStr(r, ['TopicApiName__c', 'topicName']) ?? intMeta?.topicName;
 
     if (stepType === 'ACTION_STEP' || stepType === 'PLATFORM_ACTION_STEP') {
@@ -706,12 +753,12 @@ export function readMonitorExports(
       if (rawOutput !== undefined) traceEvidenceSet.add('action_payloads');
       const obs: ActionInvocationObservation = {
         kind: 'action_invocation',
-        sourceId: `stdm:step:${rawId}`,
+        sourceId: stepSourceRef,
         sourceKind: 'traces',
         eventTime: ts.iso,
         timePrecision: ts.precision,
         provenance: 'STDM:AiAgentInteractionStep',
-        parentId: parentId ? `stdm:step:${parentId}` : undefined,
+        parentId: parentSourceRef,
         orgScope,
         dataSpace,
         sessionRef: meta.sessionRef,
@@ -735,12 +782,12 @@ export function readMonitorExports(
       const gw = rawGw ? gatewayByReqId.get(rawGw) : undefined;
       const obs: LlmStepObservation = {
         kind: 'llm_step',
-        sourceId: `stdm:step:${rawId}`,
+        sourceId: stepSourceRef,
         sourceKind: 'traces',
         eventTime: ts.iso,
         timePrecision: ts.precision,
         provenance: 'STDM:AiAgentInteractionStep',
-        parentId: parentId ? `stdm:step:${parentId}` : undefined,
+        parentId: parentSourceRef,
         orgScope,
         dataSpace,
         sessionRef: meta.sessionRef,
@@ -764,12 +811,12 @@ export function readMonitorExports(
       const blocked = /\b(block|blocked|denied|rejected|safety_violation|prompt_defense|toxicity)\b/i.test(combined);
       const obs: GuardrailObservation = {
         kind: 'guardrail',
-        sourceId: `stdm:step:${rawId}`,
+        sourceId: stepSourceRef,
         sourceKind: 'traces',
         eventTime: ts.iso,
         timePrecision: ts.precision,
         provenance: 'STDM:AiAgentInteractionStep',
-        parentId: parentId ? `stdm:step:${parentId}` : undefined,
+        parentId: parentSourceRef,
         orgScope,
         dataSpace,
         sessionRef: meta.sessionRef,
@@ -795,12 +842,12 @@ export function readMonitorExports(
       }
       const obs: VariableUpdateObservation = {
         kind: 'variable_update',
-        sourceId: `stdm:step:${rawId}`,
+        sourceId: stepSourceRef,
         sourceKind: 'traces',
         eventTime: ts.iso,
         timePrecision: ts.precision,
         provenance: 'STDM:AiAgentInteractionStep',
-        parentId: parentId ? `stdm:step:${parentId}` : undefined,
+        parentId: parentSourceRef,
         orgScope,
         dataSpace,
         sessionRef: meta.sessionRef,
@@ -814,7 +861,7 @@ export function readMonitorExports(
     } else if (stepType === 'SESSION_END') {
       const obs: SessionEndObservation = {
         kind: 'session_end',
-        sourceId: `stdm:step:${rawId}`,
+        sourceId: stepSourceRef,
         sourceKind: 'traces',
         eventTime: ts.iso,
         timePrecision: ts.precision,
@@ -846,7 +893,7 @@ export function readMonitorExports(
     const ts = normalizeTimestamp(pickField(r, ['timestamp__c', 'timestamp']));
     const obs: GuardrailObservation = {
       kind: 'guardrail',
-      sourceId: `stdm:cat:${rawId}`,
+      sourceId: pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'stdm_cat', rawId),
       sourceKind: 'traces',
       eventTime: ts.iso,
       timePrecision: ts.precision,
