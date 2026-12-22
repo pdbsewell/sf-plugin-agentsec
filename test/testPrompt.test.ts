@@ -262,4 +262,70 @@ describe('sf agentsec test prompt — TP-01..TP-17 hardened regression suite', (
     const roundTrip = JSON.parse(serialized) as { name: string };
     assert.equal(roundTrip.name, raw.name);
   });
+
+  it('Stage 0: checks UserPermissionAccess and instructs model to STOP and advise user when required permissions are missing', async () => {
+    const restrictedConn: MonitorConnection = {
+      getApiVersion: () => '68.0',
+      async query<T>(soql: string) {
+        if (soql.includes('FROM Organization')) {
+          return { records: [{ IsSandbox: true, TrialExpirationDate: null }] as unknown as T[], done: true };
+        }
+        if (soql.includes('FROM UserPermissionAccess')) {
+          return {
+            records: [
+              {
+                PermissionsViewSetup: false,
+                PermissionsViewAllUsers: false,
+                PermissionsViewEventLogFiles: false,
+              },
+            ] as unknown as T[],
+            done: true,
+          };
+        }
+        if (soql.includes('FROM AiAgent')) {
+          return { records: [{ DeveloperName: 'Order_Helper', MasterLabel: 'Order Helper' }] as unknown as T[], done: true };
+        }
+        return { records: [] as T[], done: true };
+      },
+      async queryMore<T>() {
+        return { records: [] as T[], done: true };
+      },
+      sobject() {
+        return {
+          async describe() {
+            throw new Error("sObject type 'EventLogFile' is not supported");
+          },
+        };
+      },
+      async request<T>() {
+        throw new Error('unsupported');
+      },
+    };
+
+    const ctx = await collectOrgContext(restrictedConn, 'my-sandbox', '00D000000000003');
+    assert.equal(ctx.runningUserPermissions.checked, true);
+    assert.equal(ctx.runningUserPermissions.missingPermissions.length, 3);
+
+    const prompt = buildTestOrchestrationPrompt({
+      mode: 'org_only',
+      generatedAt: '2026-12-23T00:00:00.000Z',
+      assessmentDir: '.agentsec/assessment-20261223T000000Z',
+      orgFlag: 'my-sandbox',
+      bundles: [],
+      skippedOlderBundles: [],
+      localApexCount: 0,
+      localApexTruncated: false,
+      localFlowCount: 0,
+      localFlowTruncated: false,
+      hasAgentsecConfig: false,
+      orgContext: ctx,
+    });
+
+    assert.ok(prompt.includes('## Stage 0: Permission Prerequisites (Advise User First)'));
+    assert.ok(prompt.includes('STOP and advise the human user before running Stage 1'));
+    assert.ok(prompt.includes('View Setup and Configuration'));
+    assert.ok(prompt.includes('View All Users'));
+    assert.ok(prompt.includes('View Event Log Files'));
+    assertAllBashBlocksValid(prompt);
+  });
 });

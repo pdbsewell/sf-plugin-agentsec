@@ -64,10 +64,19 @@ export interface OrgAgentContext {
   legacyBotStatus?: 'non_legacy' | 'unclassified';
 }
 
+export interface RunningUserPermissions {
+  checked: boolean;
+  viewSetup?: boolean;
+  viewAllUsers?: boolean;
+  viewEventLogFiles?: boolean;
+  missingPermissions: Array<{ permission: string; affectedStages: string }>;
+}
+
 export interface OrgDiscoveryContext {
   orgRef: string;
   apiVersion?: string;
   orgEnvironment: OrgEnvironmentKind;
+  runningUserPermissions: RunningUserPermissions;
   agents: OrgAgentContext[];
   channels: string[];
   sourceStatus: {
@@ -321,6 +330,69 @@ async function classifyOrgEnvironment(conn: MonitorConnection): Promise<OrgEnvir
   }
 }
 
+async function checkRunningUserPermissions(conn: MonitorConnection): Promise<RunningUserPermissions> {
+  const missingPermissions: Array<{ permission: string; affectedStages: string }> = [];
+  let row: Record<string, unknown> | undefined;
+  try {
+    const res = await queryBounded(
+      conn,
+      'SELECT PermissionsViewSetup, PermissionsViewAllUsers, PermissionsViewEventLogFiles FROM UserPermissionAccess LIMIT 1',
+      { maxRows: 1, maxPages: 1 }
+    );
+    row = res.records[0];
+  } catch (err) {
+    const safe = classifySafeMonitorError(err);
+    if (safe.code === 'UNSUPPORTED_FIELD') {
+      try {
+        const res = await queryBounded(
+          conn,
+          'SELECT PermissionsViewSetup, PermissionsViewAllUsers FROM UserPermissionAccess LIMIT 1',
+          { maxRows: 1, maxPages: 1 }
+        );
+        row = res.records[0];
+      } catch {
+        return { checked: false, missingPermissions };
+      }
+    } else {
+      return { checked: false, missingPermissions };
+    }
+  }
+
+  if (!row) return { checked: false, missingPermissions };
+
+  const viewSetup = typeof row.PermissionsViewSetup === 'boolean' ? row.PermissionsViewSetup : undefined;
+  const viewAllUsers = typeof row.PermissionsViewAllUsers === 'boolean' ? row.PermissionsViewAllUsers : undefined;
+  const viewEventLogFiles =
+    typeof row.PermissionsViewEventLogFiles === 'boolean' ? row.PermissionsViewEventLogFiles : undefined;
+
+  if (viewSetup === false) {
+    missingPermissions.push({
+      permission: 'View Setup and Configuration (PermissionsViewSetup)',
+      affectedStages: 'Stage 1 (sf agentsec audit --checks org,channels; sweep; permissions)',
+    });
+  }
+  if (viewAllUsers === false) {
+    missingPermissions.push({
+      permission: 'View All Users (PermissionsViewAllUsers)',
+      affectedStages: 'Stage 1 (Einstein Agent User visibility in permissions / audit)',
+    });
+  }
+  if (viewEventLogFiles === false) {
+    missingPermissions.push({
+      permission: 'View Event Log Files (PermissionsViewEventLogFiles)',
+      affectedStages: 'Stage 5 (sf agentsec monitor scan --sources events)',
+    });
+  }
+
+  return {
+    checked: true,
+    ...(viewSetup !== undefined ? { viewSetup } : {}),
+    ...(viewAllUsers !== undefined ? { viewAllUsers } : {}),
+    ...(viewEventLogFiles !== undefined ? { viewEventLogFiles } : {}),
+    missingPermissions,
+  };
+}
+
 export async function collectOrgContext(
   conn: MonitorConnection,
   orgRef: string,
@@ -344,6 +416,9 @@ export async function collectOrgContext(
   } else if (orgEnvironment === 'unknown') {
     discoveryNotes.push('Org environment could not be classified as sandbox/scratch; live test commands are omitted.');
   }
+
+  // Stage 0: Read-only running-user permission self-check
+  const runningUserPermissions = await checkRunningUserPermissions(conn);
 
   // TP-08, TP-09, TP-10: Read-only agent discovery with exact-name SOQL when --api-name is set,
   // bounded pagination, strict error classification, and shared SFM_* filtering.
@@ -550,6 +625,7 @@ export async function collectOrgContext(
     orgRef,
     apiVersion: conn.getApiVersion(),
     orgEnvironment,
+    runningUserPermissions,
     agents,
     channels,
     sourceStatus,
@@ -628,9 +704,67 @@ export function buildTestOrchestrationPrompt(ctx: TestOrchestrationContext): str
     '',
     '---',
     '',
-    '## Stage 1: Read-Only Static & Org Posture Baseline',
+    '## Stage 0: Permission Prerequisites (Advise User First)',
     '',
   ];
+
+  // Stage 0: Surface running-user permission gaps up front before running assessment commands
+  if (hasOrg && ctx.orgContext) {
+    const permCheck = ctx.orgContext.runningUserPermissions;
+    const monitorHints = ctx.orgContext.monitor?.permissionHints ?? [];
+    const agentSourceDenied =
+      ctx.orgContext.sourceStatus.aiAgent === 'inaccessible' ||
+      ctx.orgContext.sourceStatus.botDefinition === 'inaccessible';
+    const hasMissing =
+      permCheck.missingPermissions.length > 0 || monitorHints.length > 0 || agentSourceDenied;
+
+    if (hasMissing) {
+      lines.push(
+        '**STOP and advise the human user before running Stage 1.** The current authenticated Salesforce user is missing one or more read-only permissions needed for full assessment coverage:',
+        ''
+      );
+      for (const m of permCheck.missingPermissions) {
+        lines.push(`- **Missing:** ${m.permission} — affects ${m.affectedStages}.`);
+      }
+      if (agentSourceDenied) {
+        lines.push(
+          '- **Missing:** Read access to `AiAgent` / `BotDefinition` — affects org agent discovery and targeting.'
+        );
+      }
+      for (const h of monitorHints) {
+        lines.push(`- **Telemetry / Monitor limitation:** ${h}`);
+      }
+      lines.push(
+        '',
+        'Ask the user whether they would like to:',
+        '1. **Pause** to request these minimum read-only permissions from a Salesforce administrator (or switch to a higher-privileged sandbox user), **or**',
+        '2. **Proceed now** with the subset of stages available to the current user (explicitly recording the above gaps in the final report).',
+        ''
+      );
+    } else if (permCheck.checked) {
+      lines.push(
+        `Verified read-only prerequisites for \`${safeOrg}\`: \`View Setup and Configuration\`, \`View All Users\`, and monitor telemetry discovery are accessible. Proceed to Stage 1.`,
+        ''
+      );
+    } else {
+      lines.push(
+        `Running-user permissions on \`${safeOrg}\` could not be verified automatically via \`UserPermissionAccess\`. Before running Stages 1 and 5, confirm the authenticated user has minimum read-only access (\`View Setup and Configuration\`, \`View All Users\`, Data 360 \`ssot__AiAgent*__dlm\` read access, and \`View Event Log Files\`) and advise the user of any \`AuditGap\` or \`INCOMPLETE\` coverage reported.`,
+        ''
+      );
+    }
+  } else {
+    lines.push(
+      'This prompt is running in **offline local mode** — Stage 1 static checks (`--checks agent,apex,taint,fsm`) and Stage 2 payload validation require **zero Salesforce org permissions**. If the user later connects a sandbox org (`-o`), advise them they will need read-only `View Setup and Configuration`, `View All Users`, Data 360 `ssot__AiAgent*__dlm` read access, and `View Event Log Files` for full org and monitor coverage.',
+      ''
+    );
+  }
+
+  lines.push(
+    '---',
+    '',
+    '## Stage 1: Read-Only Static & Org Posture Baseline',
+    ''
+  );
 
   // TP-02 & TP-12: Strictly offline commands when local_only; preserve explicit bundle/version scope!
   if (ctx.bundles.length > 0) {
