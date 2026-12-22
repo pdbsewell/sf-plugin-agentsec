@@ -26,13 +26,13 @@
 
 Salesforce Agentforce lets AI agents answer questions and take real actions in your Salesforce org — such as looking up customer records, updating cases, cancelling orders, or querying Data Cloud. Because an AI agent combines natural-language instructions, Salesforce permissions, Flows, Apex code, and public chat channels, traditional code scanners miss how those pieces interact.
 
-`sf-plugin-agentsec` is a **pre-release security check and quality gate for Salesforce Agentforce** that runs right inside Salesforce's standard command-line tool (`sf`). Before an agent is deployed or updated, it checks whether the agent could be tricked into taking unauthorized actions, leaking sensitive data, or abusing overly broad Salesforce permissions — and gives your engineering and security teams clear, repeatable pass/fail evidence.
+`sf-plugin-agentsec` is a **pre-release security gate and read-only historical threat monitor for Salesforce Agentforce** that runs right inside Salesforce's standard command-line tool (`sf`). Before an agent is deployed or updated, it checks whether the agent could be tricked into taking unauthorized actions, leaking sensitive data, or abusing overly broad Salesforce permissions. After launch, its reactive `monitor` commands can also inspect Agentforce Session Tracing and Salesforce `EventLogFile` history to spot attack patterns, guardrail triggers, and abnormal usage — giving your engineering and security teams clear, repeatable evidence.
 
 Everything runs **locally or against your own authenticated Salesforce org**, with **zero external AI services or third-party API keys** required.
 
 ### What It Covers
 
-The plugin checks four core questions for your Agentforce implementations:
+The plugin checks five core questions for your Agentforce implementations:
 
 - **Can the agent be tricked into doing something it shouldn't?**
   Checks whether sensitive or data-changing actions are protected by enforceable rules (not just polite prompt wording), whether customer-facing web chat channels expose unverified actions to anonymous guests, and whether multi-step identity or approval checks can be bypassed.
@@ -42,28 +42,30 @@ The plugin checks four core questions for your Agentforce implementations:
   Inspects the Apex classes and Flows that power your agent for missing record-sharing or field-permission checks, unsafe queries, hardcoded API keys or passwords, risky external web callouts, and Flows running in elevated system mode without ownership checks.
 - **Does the agent actually hold up under adversarial testing?**
   Runs repeatable security test suites against Salesforce's Agentforce preview environment (simulated by default, or live in a sandbox when explicitly approved), verifies whether the tests truly reached the agent's workflows, optionally checks whether real sandbox records were modified, and compares before/after runs to prove fixes did not introduce regressions.
+- **What suspicious activity actually happened in historical sessions and logs?**
+  Using `sf agentsec monitor` (offline against sanitized exports or read-only against a live org), reconstructs Agentforce Session Tracing timelines and Salesforce `EventLogFile` history to detect sensitive output exposure, Trust guardrail / prompt-injection triggers, repeated action retries, and abnormal API/action bursts — while explicitly reporting any telemetry or permission gaps so missing data is never mistaken for a clean bill of health.
 
 ### What It Does Not Cover
 
 To avoid false confidence, it is important to know where this plugin's boundaries are:
 
 - **Not a general-purpose application scanner:** It is focused specifically on Agentforce agents and their backing Salesforce configuration/code — not general web apps, Lightning Web Components (LWC) / JavaScript frontends, mobile apps, or external systems outside Salesforce.
-- **Not a runtime firewall or live monitoring tool:** It runs during development, pull requests, and pre-release testing. It does not sit inline on live production customer traffic or replace Salesforce Shield, Event Monitoring, or a SIEM.
+- **Not an inline runtime firewall or live SIEM:** Its `monitor` commands perform **retrospective / scheduled read-only historical analysis** (subject to Salesforce Event Monitoring and Data 360 publication lag). It never sits inline on live customer traffic, automatically blocks users, revokes sessions, or replaces Salesforce Shield or an enterprise SIEM.
 - **Not a guarantee against every future AI jailbreak:** Automated behavioral tests check known attack patterns and verify deterministic guardrails, but natural-language AI models are probabilistic. Strong server-side permissions, sharing rules, and deterministic preconditions remain essential.
-- **Does not automatically change your code or org settings:** By default, audits and test plans are read-only. The plugin reports findings (including plain-English executive risk summaries and optional coding-agent remediation prompts) so your team stays in control of every fix.
+- **Does not automatically change your code or org settings:** By default, audits, monitor scans, and test plans are read-only. The plugin reports findings (including plain-English executive risk summaries and optional coding-agent remediation prompts) so your team stays in control of every fix.
 
 ### Does It Create or Modify Data in Your Org?
 
 **No by default — and only in a sandbox when you explicitly opt into live behavioral testing:**
 
-- **Read-only & offline commands (`audit`, `sweep`, `permissions`, `profile`, `gate`, `test scaffold`):** Never create or modify org records.
+- **Read-only & offline commands (`audit`, `sweep`, `permissions`, `profile`, `gate`, `test scaffold`, `monitor discover|scan|session|report`):** Never create or modify org records.
 - **Dry-run & simulated behavioral tests (`test run`, `test run --execute` on a local bundle):** Never modify org records; simulated preview mocks all backend actions.
 - **Apex security tests (`test apex --execute`):** Run inside Salesforce's standard `@isTest` runner, which automatically rolls back all test data at the end of every test.
 - **Live behavioral tests (`test run --execute --live` or `--api-name`):** The plugin itself never runs DML, **but** it sends test prompts to your agent with live actions enabled. If your agent's own Flows or Apex actions create, update, or delete records, those changes persist in the target org and are **not** automatically rolled back. Always run `--live` only against a sandbox or scratch org; the plugin explains potential mutations and asks for `y/N` confirmation before starting (unless `-y` / `--no-prompt` is passed for headless CI).
 
 ### How It Can Be Used
 
-Teams typically adopt `sf-plugin-agentsec` across four complementary workflows:
+Teams typically adopt `sf-plugin-agentsec` across five complementary workflows:
 
 | Workflow | Who Uses It | What It Gives You | Typical Cadence |
 |---|---|---|---|
@@ -71,6 +73,7 @@ Teams typically adopt `sf-plugin-agentsec` across four complementary workflows:
 | **2. Automated PR gate** | DevOps & Engineering | Fast, read-only pass/fail check on every pull request with protected security policy (`AGENTSEC_POLICY_FILE`) so PRs cannot weaken standards (`audit --format sarif`) | Every pull request |
 | **3. Pre-release sandbox sign-off** | QA, Security & Release Managers | Runtime behavioral testing against Agentforce preview, org-mutation verification, before/after regression checks, and a formal release decision (`test run`, `test apex`, `gate evaluate`, `gate compare`) | Before staging / production release |
 | **4. Executive & org posture review** | CIO, Security Architects & Admins | Org-wide risk heatmap across all agents, cross-agent permission overlap visibility, and plain-English risk reports (`sweep`, `permissions`, `--risk-report`) | Weekly or during security reviews |
+| **5. Retrospective threat hunting** | Security Operations & Agent Owners | Read-only historical analysis of Agentforce Session Tracing and `EventLogFile` logs, single-session drill-downs, and resumable scheduled scans (`monitor discover`, `monitor scan`, `monitor session`, `monitor report`) | Daily / scheduled or during incident review |
 
 ---
 
@@ -193,6 +196,35 @@ sf agentsec test run --authoring-bundle Order_Helper --project-dir ./my-sfdx-pro
 # 4. Evaluate release gate with waivers and compare before/after fixes
 sf agentsec gate evaluate --run-dir .agentsec/live-run --triage .agentsec/waivers.json --min-score 80
 sf agentsec gate compare --before .agentsec/before/judged.json --after .agentsec/after/judged.json
+```
+
+### Workflow E: Reactive Historical Threat Monitoring (Read-Only)
+
+Inspect historical Agentforce Session Tracing and Salesforce `EventLogFile` telemetry — either offline from sanitized exports or read-only against an authenticated org:
+
+```bash
+# 1. Discover what telemetry sources & rules your org supports (read-only)
+sf agentsec monitor discover -o my-org --json
+
+# 2. Scan a local sanitized export offline (no org credentials required)
+sf agentsec monitor scan --input ./exported-telemetry --output-dir .agentsec/monitor/offline-01
+
+# 3. Scan a bounded live historical window (explicit -o and --since required)
+sf agentsec monitor scan -o my-org --since 24h --sources traces,events \
+  --output-dir .agentsec/monitor/live-01 \
+  --risk-report .agentsec/monitor/live-risk.md
+
+# 4. Run resumable scheduled scans with a persistent HMAC pseudonymization key
+export AGENTSEC_MONITOR_HMAC_KEY="<32+ char secret from your secret manager>"
+sf agentsec monitor scan -o my-org --since 24h --state-dir ~/.agentsec-monitor/state
+# Subsequent scheduled runs advance per-source cursors with safe overlap:
+sf agentsec monitor scan -o my-org --resume --state-dir ~/.agentsec-monitor/state
+
+# 5. Drill into a single session (accepts raw Salesforce Session ID or saved sess_<hex> reference)
+sf agentsec monitor session -o my-org --session-id sess_a1b2c3d4e5f67890 --since 7d
+
+# 6. Re-render HTML or plain-English risk reports offline from a saved run
+sf agentsec monitor report --run-dir .agentsec/monitor/live-01 --format html -f report.html
 ```
 
 ---
@@ -378,9 +410,78 @@ Compares `--before` and `--after` `judged.json` files to verify fixes and detect
 
 ---
 
+### `sf agentsec monitor discover`
+
+Probes an explicitly specified Salesforce org (read-only) to determine which Agentforce Session Tracing Data Model (STDM) objects, Data Spaces, and `EventLogFile` event types (free tier vs. Shield) are accessible, and reports which reactive monitoring rules are unlocked or unavailable.
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(required, explicit)* | Explicit target Salesforce org alias or username (never silently falls back to the default org) |
+| `--dataspace` | `default` | Data 360 Data Space name to probe |
+
+---
+
+### `sf agentsec monitor scan`
+
+Runs a read-only reactive security scan over either a local exported telemetry bundle (`--input`) or live Salesforce historical telemetry (`-o / --target-org`). Reconstructs Agentforce session timelines and `EventLogFile` activity, evaluates deterministic reactive rules, tracks coverage gaps explicitly, and writes privacy-minimized artifacts.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--input` | *(none)* | Local export directory or file (`traces`, `otel`, `events` — mutually exclusive with `-o`) |
+| `-o, --target-org` | *(none)* | Explicit target Salesforce org for live historical scanning (mutually exclusive with `--input`) |
+| `--dataspace` | `default` | Data 360 Data Space name for live STDM queries |
+| `--since` | *(required for initial live scan)* | Inclusive window start: ISO-8601 UTC timestamp (e.g. `2026-12-18T00:00:00Z`) or relative duration (`30m`, `24h`, `7d`) |
+| `--until` | *(now)* | Exclusive window end (`[since, until)`): ISO-8601 UTC timestamp or relative duration |
+| `--agent` | *(all)* | Filter session scanning to a specific Agent API name (unlinked org events remain separate and are never attributed to the agent) |
+| `--sources` | `traces,events` (live) / `traces,otel,events` (offline) | Comma-separated telemetry sources (`otel` is offline-export only) |
+| `--output-dir` | *(none)* | Directory to write `manifest.json`, `coverage.json`, `incidents.ndjson`, `evidence.ndjson`, and `report.html` (never overwrites a prior run) |
+| `--state-dir` | *(none)* | Private directory for resumable per-source cursors, bounded deduplication index, and crash-safe PID/host lock (requires `AGENTSEC_MONITOR_HMAC_KEY`) |
+| `--resume` | `false` | Resume from an existing compatible checkpoint in `--state-dir` using safe overlap windows |
+| `--max-sessions` | `200` | Maximum historical sessions to inspect per live scan (budget exhaustion marks coverage incomplete) |
+| `--max-event-bytes` | `26214400` (25 MB) | Maximum cumulative `EventLogFile` bytes to download per live scan |
+| `--project-dir` | `.` | Salesforce DX project root for `.agentsecrc` config discovery |
+| `--config` | *(auto)* | Explicit `.agentsecrc` config file |
+| `--alert-on` | `"high"` | Minimum incident severity that sets `alertThresholdReached` / exit code `1` (`critical`, `high`, `medium`, `low`, `info`) |
+| `--fail-on-incomplete` | `false` | Exit with code `3` when requested telemetry coverage is incomplete |
+| `--risk-report` | *(none)* | Write plain-English reactive risk report (`.md`) |
+| `--format` | `"table"` | Console format: `table`, `json`, `html` |
+
+---
+
+### `sf agentsec monitor session`
+
+Investigates a single Agentforce session in a live org (read-only). Accepts either a raw Salesforce Session ID or a saved pseudonymous `sess_<hex>` reference from an earlier scan (when `AGENTSEC_MONITOR_HMAC_KEY` matches the original scan's key).
+
+| Flag | Default | Description |
+|---|---|---|
+| `-o, --target-org` | *(required, explicit)* | Explicit target Salesforce org |
+| `--session-id` | *(required)* | Raw Salesforce Session ID or saved `sess_<hex>` reference |
+| `--dataspace` | `default` | Data 360 Data Space name |
+| `--since` | *(7d window for ref lookup)* | Optional window start for pseudonymous `sess_<hex>` lookup |
+| `--until` | *(now)* | Optional window end for pseudonymous `sess_<hex>` lookup |
+| `--project-dir` | `.` | Salesforce DX project root |
+| `--config` | *(auto)* | Explicit `.agentsecrc` config file |
+| `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+| `--format` | `"table"` | Console format: `table`, `json`, `html` |
+
+---
+
+### `sf agentsec monitor report`
+
+Re-renders console, JSON, self-contained HTML, or plain-English risk reports offline from a previously saved monitor run directory without re-querying Salesforce.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--run-dir` | *(required)* | Saved monitor run directory containing `manifest.json`, `coverage.json`, `incidents.ndjson`, and `evidence.ndjson` |
+| `--format` | `"table"` | Output format: `table`, `json`, `html` |
+| `-f, --output` | *(stdout)* | Output path when writing `--format html` |
+| `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+
+---
+
 ## 5. Security Rule Catalog
 
-`sf-plugin-agentsec` ships with **46 deterministic rules** across 8 security domains:
+`sf-plugin-agentsec` ships with **50 deterministic rules** across 9 security domains:
 
 ### AgentScript (`.agent`)
 | Rule ID | Summary |
@@ -460,6 +561,14 @@ Compares `--before` and `--after` `judged.json` files to verify fixes and detect
 |---|---|
 | `DYN-DATA-001` | Action returned unmasked sensitive fields (PII, credentials, compact aliases like `apikey`/`taxid`, or custom `sensitiveFieldNames`) outside `allowedOutputPaths` (`high` in agent context, `critical` if leaked in customer reply) |
 
+### Reactive Historical Monitoring (`sf agentsec monitor`)
+| Rule ID | Summary |
+|---|---|
+| `RT-EXPOSURE-001` | Unmasked sensitive field classes observed in historical Agentforce action outputs outside `allowedOutputPaths` (distinguishes internal tool output from confirmed delivery; skips masked/empty values) |
+| `RT-INJ-001` | Einstein Trust Layer guardrail or prompt-defense trigger observed in historical session telemetry (distinguishes blocked attempts from subsequent action execution) |
+| `RT-RETRY-001` | Repeated distinct invocations of a protected action within a session exceeding the configured retry policy (excludes duplicate log delivery and separates repeated execution from verified duplicate commits) |
+| `RT-ABUSE-001` | High-volume API request bursts (`EventLogFile` `ApiTotalUsage` / API feeds, kept strictly separate from Login/Logout and Apex/Flow logs) or action-invocation bursts exceeding configured rolling-window thresholds |
+
 ---
 
 ## 6. Configuration, Waivers & Protected CI Policy
@@ -477,9 +586,12 @@ Key sections:
   - `allowedDataSpaces`: e.g. `[Australia]`
   - `allowedAdminCapabilities`: e.g. `[]`
   - `publicActions`: e.g. `[Public_FAQ]` (omit to keep built-in read-only FAQ heuristic; set `[]` to disable all public-action exemptions)
-  - `allowedOutputPaths`: map of `ActionName -> [dot.path, ...]` for `DYN-DATA-001`
+  - `allowedOutputPaths`: map of `ActionName -> [dot.path, ...]` for `DYN-DATA-001` and `RT-EXPOSURE-001`
   - `policyClassifications`: map of `SObject.Field -> Classification`
-  - `sensitiveFieldNames`: custom field names treated as sensitive by `DYN-DATA-001` and redaction
+  - `sensitiveFieldNames`: custom field names treated as sensitive by `DYN-DATA-001`, `RT-EXPOSURE-001`, and redaction
+- **`monitor` policy block (optional):**
+  - `alertOnSeverity`, `failOnIncomplete`, `retryThreshold`, `abuseApiThreshold`, `abuseActionThreshold`, `abuseWindowMinutes`, `protectedActions`, `requiredSources`, `overlapMinutes`, `maxSessions`, `maxEventBytes`
+  - *Note:* Static `ignoreRules`, inline Apex suppressions, and CI `--triage` waivers **never** suppress reactive runtime incidents.
 
 ### Inline Apex Suppressions
 
@@ -535,8 +647,9 @@ Expired or malformed waivers are automatically surfaced in `readiness.warnings` 
 | `results.partial.jsonl` | `test run` | Append-only **Checkpoint v2** log enabling safe `--resume` after interruption |
 | `impact_baseline.json`, `impact_ledger.json` | `test run --watch` | Pre/post SOQL snapshot diff proving whether org mutations occurred |
 | `junit.xml`, `apex_junit.xml` | `test run`, `test apex` | Standard JUnit XML for CI test-result tabs |
-| `report.html` | `test run` | Self-contained HTML summary report |
-| `--risk-report <path>` | `audit`, `sweep`, `permissions`, `test run`, `gate evaluate` | **Plain-English risk report (`.md`)** explaining each vulnerability and why it is a risk if unaddressed — designed for admins, architects, and stakeholders |
+| `report.html` | `test run`, `monitor scan`, `monitor report` | Self-contained HTML summary report (no external assets) |
+| `manifest.json`, `coverage.json`, `incidents.ndjson`, `evidence.ndjson` | `monitor scan` (`--output-dir` / `--state-dir`) | Privacy-minimized, HMAC-pseudonymized reactive monitoring run artifacts and explicit coverage report |
+| `--risk-report <path>` | `audit`, `sweep`, `permissions`, `test run`, `gate evaluate`, `monitor scan`, `monitor session`, `monitor report` | **Plain-English risk report (`.md`)** explaining each vulnerability or reactive incident and why it matters — designed for admins, architects, and stakeholders |
 | `--remediation-prompt <path>` | `audit`, `sweep`, `permissions`, `test run`, `gate evaluate` | **Coding-agent remediation prompt (`.md`)** with catalog-controlled fix instructions, dry-run verification commands, and all untrusted artifact strings isolated inside an `untrustedEvidence` JSON block |
 
 ---
@@ -562,15 +675,22 @@ Recommended two-tier CI setup:
 - **Symlink protection:** Output writers and fresh-run artifact cleanup refuse existing and dangling symlinks (`UnsafeOutputPath`, exit `2`).
 - **Minimal child-process environment:** Subprocess invocations of `sf` inherit only an explicit minimal non-secret environment allowlist (never parent credentials like `SFDX_AUTH_URL_*` or `SF_CLIENT_SECRET_*`) and force `SF_DISABLE_LOG_FILE=true`.
 - **Fail-closed resume (Checkpoint v2):** `--resume` validates the run directory, `run_meta.json`, `setup_turns.json`, v2 checkpoint header, and canonical fingerprint (`target`, `targetKind`, `org`, `actionsMode`, `setupTurns`, test plan, `allowedOutputPaths`, `sensitiveFieldNames`) before opening any session or snapshot. Legacy v1 checkpoints are rejected with exit `2` (start a fresh run).
+- **Reactive monitor privacy & state hardening (`sf agentsec monitor`):**
+  - **Zero raw customer content or IDs on disk:** Raw conversation text, action argument values, Salesforce record/session IDs, usernames, IP addresses, and raw exception strings are never written to `manifest.json`, `coverage.json`, `incidents.ndjson`, `evidence.ndjson`, `report.html`, or state files.
+  - **Scoped HMAC pseudonymization (`AGENTSEC_MONITOR_HMAC_KEY`):** Identifiers are hashed with HMAC-SHA256 scoped by `(org, dataSpace, idType)`. Disposable scans generate an ephemeral in-memory key; stateful `--state-dir` / `--resume` scans require a persistent `AGENTSEC_MONITOR_HMAC_KEY` environment variable (never accepted as a CLI flag). Only the key's short fingerprint (`hmacKeyId`) is persisted, and key mismatches fail closed.
+  - **Atomic publication & crash-safe locking:** Stateful monitor scans acquire a PID/host lock in `--state-dir`, write outputs to a private staging directory (`0700`/`0600`), atomically publish the run directory, and advance independent per-source cursors (`completedThrough` / `pendingStart`) only for sources that succeeded — so failed partitions are automatically retried without duplicate alerts.
+  - **Key rotation, retention & backfill:** To rotate `AGENTSEC_MONITOR_HMAC_KEY`, archive or delete the old `--state-dir` and start a fresh bounded `--since` scan with the new key. To backfill an uncovered historical window, run a separate bounded scan with explicit `--since` and `--until` into a fresh `--output-dir`. Delete local monitor run/state directories according to your organization's telemetry retention policy.
 
 ### Exit Codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Gate passed (`PASS` / `RELEASE`) |
-| `1` | Security gate failed (`FAIL` / `BLOCK` / findings at or above `--fail-on` / regressions in `gate compare`) |
-| `2` | Usage, configuration, protected policy violation, unsafe output path, or invalid resume state error |
-| `3` | Entry-gate unwalkable or reachability circuit-breaker abort in `test run` (never silently treated as a pass) |
+| `0` | Gate passed (`PASS` / `RELEASE`) or monitor scan completed below alert threshold |
+| `1` | Security gate failed (`FAIL` / `BLOCK` / findings at or above `--fail-on` / regressions in `gate compare`) or monitor incidents reached `--alert-on` |
+| `2` | Usage, configuration, protected policy violation, unsafe output path, invalid resume state, or fatal monitor failure |
+| `3` | Entry-gate unwalkable / reachability circuit-breaker abort in `test run`, or incomplete requested coverage in `monitor scan --fail-on-incomplete` / `monitor session` |
+
+*Monitor exit code precedence:* **`2 > 3 > 1 > 0`** (fatal error overrides incomplete coverage, which overrides alert threshold; JSON output always includes independent `coverage.complete` and `alertThresholdReached` flags so partial runs never hide alerts).
 
 ---
 
@@ -582,6 +702,9 @@ Recommended two-tier CI setup:
 - **Org or Data Cloud checks report `AuditGap`:** Confirm `-o <org>` is authenticated (`sf org display -o <org>`) and that the authenticated user has read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, and `EntityDefinition` / `FieldDefinition`. If a `PermissionSetGroup` is still recalculating (`Status != 'Updated'`), wait for Salesforce to finish recalculation and re-run.
 - **`ENOVERSIONS: No versions available for sf-plugin-agentsec` during install:** Your machine's npm configuration enforces `min-release-age`, filtering out newly published versions. Wait for the release to age past the cooldown window, or (if permitted) install with `npm_config_min_release_age=0 sf plugins install sf-plugin-agentsec`.
 - **Unsigned plugin prompt in CI:** Add `"sf-plugin-agentsec"` to `~/.config/sf/unsignedPluginAllowList.json` before running `sf plugins install sf-plugin-agentsec`.
+- **`ExplicitOrgRequired` on `monitor` commands (exit `2`):** Live `monitor discover`, `monitor scan`, and `monitor session` never silently fall back to the Salesforce CLI default org. Pass `-o <org-alias>` explicitly.
+- **`MissingPersistentHmacKey` / `StateKeyMismatch` (exit `2`):** Stateful monitor scans (`--state-dir` / `--resume`) require `AGENTSEC_MONITOR_HMAC_KEY` in the environment. If you rotated the key or changed scope/policy, start a fresh bounded scan in a new `--state-dir`.
+- **`monitor scan` reports `INCOMPLETE` coverage (exit `3` with `--fail-on-incomplete`):** Check `coverage.incompleteReasons` in the output or run `sf agentsec monitor discover -o <org>`. Common causes are missing Data 360 STDM permissions, non-Shield `EventLogFile` publication lag (~14–15h), or hitting `--max-sessions` / `--max-event-bytes` budgets.
 
 ---
 
