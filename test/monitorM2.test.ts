@@ -409,3 +409,201 @@ test('auditCrossAgentPermissions emits AuditGap when agents=0 and running user l
     `Expected running-user permission gap, got: ${JSON.stringify(report.gaps)}`
   );
 });
+
+test('EventLogFile queries Hourly and Daily separately when Interval exists, omits filter when absent, and flags 0-file coverage gap', async () => {
+  const { toMonitorRiskReport } = await import('../lib/monitor/reports.js');
+
+  function makeEventOrg(mode: 'hourly_only' | 'daily_only' | 'both_same_day' | 'no_interval' | 'zero_files') {
+    const queriesSeen: string[] = [];
+    const downloadedUrls: string[] = [];
+    const hasInterval = mode !== 'no_interval';
+
+    const conn: MonitorConnection = {
+      getApiVersion: () => '68.0',
+      async query<T>(soql: string) {
+        queriesSeen.push(soql);
+        if (soql.includes('FROM DataSpace')) {
+          return { records: [{ DataSpaceApiName: 'default', Status: 'ACTIVE' }] as unknown as T[], done: true };
+        }
+        if (soql.includes('GROUP BY EventType')) {
+          const isHourly = soql.includes("Interval = 'Hourly'");
+          const isDaily = soql.includes("Interval = 'Daily'");
+          if (mode === 'hourly_only') {
+            return {
+              records: (isHourly
+                ? [{ EventType: 'RestApi', earliest: '2026-12-22T07:00:00.000Z', latest: '2026-12-22T11:00:00.000Z' }]
+                : []) as unknown as T[],
+              done: true,
+            };
+          }
+          if (mode === 'daily_only') {
+            return {
+              records: (isDaily
+                ? [{ EventType: 'Login', earliest: '2026-12-22T00:00:00.000Z', latest: '2026-12-22T00:00:00.000Z' }]
+                : []) as unknown as T[],
+              done: true,
+            };
+          }
+          if (mode === 'both_same_day') {
+            return {
+              records: (isHourly || isDaily
+                ? [{ EventType: 'RestApi', earliest: '2026-12-22T00:00:00.000Z', latest: '2026-12-22T11:00:00.000Z' }]
+                : []) as unknown as T[],
+              done: true,
+            };
+          }
+          if (mode === 'no_interval') {
+            assert.ok(!soql.includes('Interval ='), 'must not filter by Interval when field is absent');
+            return {
+              records: [{ EventType: 'ApiTotalUsage', earliest: '2026-12-22T00:00:00.000Z', latest: '2026-12-22T00:00:00.000Z' }] as unknown as T[],
+              done: true,
+            };
+          }
+          return { records: [] as unknown as T[], done: true };
+        }
+        if (soql.includes('FROM EventLogFile')) {
+          const isHourly = soql.includes("Interval = 'Hourly'");
+          const isDaily = soql.includes("Interval = 'Daily'");
+          const hourlyRow = {
+            Id: '0AT000000000001AAA',
+            EventType: 'RestApi',
+            LogDate: '2026-12-22T08:00:00.000Z',
+            LogFileLength: 120,
+            LogFile: '/services/data/v68.0/sobjects/EventLogFile/0AT000000000001AAA/LogFile',
+            Interval: 'Hourly',
+            Sequence: 1,
+          };
+          const dailyRow = {
+            Id: '0AT000000000002AAA',
+            EventType: mode === 'daily_only' ? 'Login' : mode === 'no_interval' ? 'ApiTotalUsage' : 'RestApi',
+            LogDate: '2026-12-22T00:00:00.000Z',
+            LogFileLength: 120,
+            LogFile: '/services/data/v68.0/sobjects/EventLogFile/0AT000000000002AAA/LogFile',
+            ...(hasInterval ? { Interval: 'Daily', Sequence: 0 } : {}),
+          };
+          if (mode === 'hourly_only') return { records: (isHourly ? [hourlyRow] : []) as unknown as T[], done: true };
+          if (mode === 'daily_only') return { records: (isDaily ? [dailyRow] : []) as unknown as T[], done: true };
+          if (mode === 'both_same_day') {
+            return { records: (isHourly ? [hourlyRow] : isDaily ? [dailyRow] : []) as unknown as T[], done: true };
+          }
+          if (mode === 'no_interval') {
+            assert.ok(!soql.includes('Interval ='), 'must not filter by Interval when field is absent');
+            return { records: [dailyRow] as unknown as T[], done: true };
+          }
+          return { records: [] as unknown as T[], done: true };
+        }
+        return { records: [] as unknown as T[], done: true };
+      },
+      async queryMore<T>() {
+        return { records: [] as T[], done: true };
+      },
+      sobject() {
+        return {
+          async describe() {
+            return {
+              fields: hasInterval
+                ? [{ name: 'Id' }, { name: 'EventType' }, { name: 'LogDate' }, { name: 'Interval' }, { name: 'Sequence' }]
+                : [{ name: 'Id' }, { name: 'EventType' }, { name: 'LogDate' }],
+            };
+          },
+        };
+      },
+      async request<T>(opts: string | { url: string }) {
+        const url = typeof opts === 'string' ? opts : opts.url;
+        downloadedUrls.push(url);
+        if (mode === 'daily_only') {
+          return 'EVENT_TYPE,TIMESTAMP,USER_ID,LOGIN_STATUS\nLogin,20261222080000.000,005000000000001,LOGIN_NO_ERROR\n' as unknown as T;
+        }
+        return 'EVENT_TYPE,TIMESTAMP,USER_ID,REQUEST_ID,HTTP_METHOD,STATUS_CODE\nRestApi,20261222080000.000,005000000000001,REQ-1,GET,200\n' as unknown as T;
+      },
+    };
+    return { conn, queriesSeen, downloadedUrls };
+  }
+
+  // 1. Hourly-only org (unfiltered returns 0 rows!)
+  {
+    const { conn, downloadedUrls } = makeEventOrg('hourly_only');
+    const disc = await discoverOrgMonitorCapabilities(conn, '00D000000000001');
+    const evCap = disc.capabilities.find((c) => c.source === 'events');
+    assert.equal(evCap?.status, 'available');
+    assert.deepEqual(evCap?.supportedEventTypes, ['RestApi']);
+
+    const scan = await runLiveMonitorScan({
+      connection: conn,
+      orgScope: '00D000000000001',
+      since: '2026-12-22T00:00:00.000Z',
+      until: '2026-12-22T12:00:00.000Z',
+      sources: ['events'],
+    });
+    assert.equal(scan.coverage.totalOrgEvents, 1);
+    assert.equal(downloadedUrls.length, 1);
+    assert.ok(downloadedUrls[0].includes('0AT000000000001AAA'));
+  }
+
+  // 2. Daily-only org
+  {
+    const { conn, downloadedUrls } = makeEventOrg('daily_only');
+    const disc = await discoverOrgMonitorCapabilities(conn, '00D000000000001');
+    assert.equal(disc.capabilities.find((c) => c.source === 'events')?.status, 'available');
+    const scan = await runLiveMonitorScan({
+      connection: conn,
+      orgScope: '00D000000000001',
+      since: '2026-12-22T00:00:00.000Z',
+      until: '2026-12-22T12:00:00.000Z',
+      sources: ['events'],
+    });
+    assert.equal(scan.coverage.totalOrgEvents, 1);
+    assert.equal(downloadedUrls.length, 1);
+  }
+
+  // 3. Both Hourly & Daily on the same day -> prefers Hourly, skips Daily
+  {
+    const { conn, downloadedUrls } = makeEventOrg('both_same_day');
+    const scan = await runLiveMonitorScan({
+      connection: conn,
+      orgScope: '00D000000000001',
+      since: '2026-12-22T00:00:00.000Z',
+      until: '2026-12-22T12:00:00.000Z',
+      sources: ['events'],
+    });
+    assert.equal(downloadedUrls.length, 1, 'Daily file must be skipped when Hourly exists for same (type, day)');
+    assert.ok(downloadedUrls[0].includes('0AT000000000001AAA'));
+    assert.equal(scan.coverage.totalOrgEvents, 1);
+  }
+
+  // 4. No Interval field -> unfiltered query works cleanly
+  {
+    const { conn } = makeEventOrg('no_interval');
+    const disc = await discoverOrgMonitorCapabilities(conn, '00D000000000001');
+    assert.equal(disc.eventLogTier, 'standard_free_daily');
+    assert.equal(disc.capabilities.find((c) => c.source === 'events')?.status, 'available');
+    const scan = await runLiveMonitorScan({
+      connection: conn,
+      orgScope: '00D000000000001',
+      since: '2026-12-22T00:00:00.000Z',
+      until: '2026-12-22T12:00:00.000Z',
+      sources: ['events'],
+    });
+    assert.equal(scan.coverage.totalOrgEvents, 1);
+  }
+
+  // 5. 0 files returned -> explicit coverage gap in scan & risk report
+  {
+    const { conn } = makeEventOrg('zero_files');
+    const scan = await runLiveMonitorScan({
+      connection: conn,
+      orgScope: '00D000000000001',
+      since: '2026-12-22T00:00:00.000Z',
+      until: '2026-12-22T12:00:00.000Z',
+      sources: ['events'],
+    });
+    assert.equal(scan.coverage.complete, false);
+    assert.ok(
+      scan.coverage.incompleteReasons.some((r) => r.includes('EventLogFile returned 0 matching log files')),
+      `Expected 0-file coverage gap, got: ${JSON.stringify(scan.coverage.incompleteReasons)}`
+    );
+    const md = toMonitorRiskReport(scan);
+    assert.ok(md.includes('Coverage Limitations'));
+    assert.ok(md.includes('EventLogFile returned 0 matching log files'));
+  }
+});

@@ -49,6 +49,7 @@ import { parseRfc4180Csv } from './exportReader.js';
 export const DEFAULT_MAX_SESSIONS = 200;
 export const DEFAULT_MAX_SOQL_PAGES = 25;
 export const DEFAULT_MAX_REQUESTS = 120;
+export const DEFAULT_MAX_EVENT_FILES = 300;
 export const DEFAULT_MAX_EVENT_BYTES = 20 * 1024 * 1024; // 20 MiB total CSV budget
 export const DEFAULT_DEADLINE_MS = 120_000;
 
@@ -504,24 +505,35 @@ export async function discoverOrgMonitorCapabilities(
   try {
     const desc = await conn.sobject('EventLogFile').describe();
     const fieldSet = new Set(desc.fields.map((f) => f.name));
-    eventLogTier = fieldSet.has('Interval') ? 'shield_hourly_or_full' : 'standard_free_daily';
+    const hasInterval = fieldSet.has('Interval');
+    eventLogTier = hasInterval ? 'shield_hourly_or_full' : 'standard_free_daily';
 
-    const agg = await queryBounded(
-      conn,
-      'SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile GROUP BY EventType ORDER BY EventType',
-      { maxRows: 100, maxPages: 2, budget }
-    );
-    for (const r of agg.records) {
-      const et = normalizeSentinel(r.EventType);
-      if (!et) continue;
-      eventTypes.push(et);
-      const evClass = evidenceClassForEventLogType(et);
-      if (evClass) eventObservedEvidence.add(evClass);
-      const eIso = normalizeTimestamp(r.earliest).iso;
-      const lIso = normalizeTimestamp(r.latest).iso;
-      if (eIso && (!earliestEvent || eIso < earliestEvent)) earliestEvent = eIso;
-      if (lIso && (!latestEvent || lIso > latestEvent)) latestEvent = lIso;
+    // Salesforce EventLogFile omits Hourly rows unless Interval = 'Hourly' is queried explicitly.
+    const aggQueries = hasInterval
+      ? [
+          "SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile WHERE Interval = 'Hourly' GROUP BY EventType ORDER BY EventType",
+          "SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile WHERE Interval = 'Daily' GROUP BY EventType ORDER BY EventType",
+        ]
+      : [
+          'SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile GROUP BY EventType ORDER BY EventType',
+        ];
+
+    const seenEventTypes = new Set<string>();
+    for (const q of aggQueries) {
+      const agg = await queryBounded(conn, q, { maxRows: 100, maxPages: 2, budget });
+      for (const r of agg.records) {
+        const et = normalizeSentinel(r.EventType);
+        if (!et) continue;
+        seenEventTypes.add(et);
+        const evClass = evidenceClassForEventLogType(et);
+        if (evClass) eventObservedEvidence.add(evClass);
+        const eIso = normalizeTimestamp(r.earliest).iso;
+        const lIso = normalizeTimestamp(r.latest).iso;
+        if (eIso && (!earliestEvent || eIso < earliestEvent)) earliestEvent = eIso;
+        if (lIso && (!latestEvent || lIso > latestEvent)) latestEvent = lIso;
+      }
     }
+    eventTypes.push(...[...seenEventTypes].sort());
     eventStatus = eventTypes.length > 0 ? 'available' : 'no_rows';
   } catch (err) {
     const safe = classifySafeMonitorError(err);
@@ -601,7 +613,9 @@ export async function discoverOrgMonitorCapabilities(
     );
   } else if (eventStatus === 'no_rows') {
     permissionHints.push(
-      'EventLogFile is accessible but returned 0 rows. Non-Shield orgs have a ~14–15h publication lag and 24–48h retention, or Event Monitoring log generation may be disabled.'
+      eventLogTier === 'shield_hourly_or_full'
+        ? 'EventLogFile is accessible but returned 0 Hourly or Daily rows. Confirm Event Monitoring log file generation is enabled in Setup -> Event Monitoring Settings.'
+        : 'EventLogFile is accessible but returned 0 rows. Non-Shield orgs have a ~14–15h publication lag and 24–48h retention, or Event Monitoring log generation may be disabled.'
     );
   }
 
@@ -912,20 +926,38 @@ export async function readLiveTelemetry(
       whereParts.push(`LogDate <= ${until}`);
 
       const orderCols = hasSequence ? 'LogDate DESC, Sequence ASC' : 'LogDate DESC';
-      const fileRes = await queryBounded(
-        conn,
-        `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} ORDER BY ${orderCols}`,
-        { maxRows: 100, maxPages: 5, budget }
-      );
-      if (fileRes.truncated) {
+      // Salesforce EventLogFile defaults unfiltered queries to Daily-only; query Hourly & Daily separately when Interval exists.
+      const intervalQueries = hasInterval
+        ? [
+            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} AND Interval = 'Hourly' ORDER BY ${orderCols}`,
+            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} AND Interval = 'Daily' ORDER BY ${orderCols}`,
+          ]
+        : [
+            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} ORDER BY ${orderCols}`,
+          ];
+
+      const mergedFileRecords: AnyRecord[] = [];
+      let anyMetaTruncated = false;
+      for (const q of intervalQueries) {
+        const fileRes = await queryBounded(conn, q, {
+          maxRows: DEFAULT_MAX_EVENT_FILES,
+          maxPages: 10,
+          budget,
+        });
+        if (fileRes.truncated) anyMetaTruncated = true;
+        mergedFileRecords.push(...fileRes.records);
+      }
+      if (anyMetaTruncated) {
         cov.truncated = true;
-        incompleteReasons.push('EventLogFile metadata query hit file/page/budget cap (100 files)');
+        incompleteReasons.push(
+          `EventLogFile metadata query hit file/page/budget cap (${DEFAULT_MAX_EVENT_FILES} files per interval)`
+        );
       }
 
       // Fix 08: Group files by (EventType, UTC day YYYY-MM-DD) so Hourly on day B NEVER suppresses Daily on day A!
       const hourlyDaysByType = new Set<string>();
       if (hasInterval) {
-        for (const f of fileRes.records) {
+        for (const f of mergedFileRecords) {
           const et = normalizeSentinel(f.EventType) ?? '';
           const iv = normalizeSentinel(f.Interval)?.toLowerCase() ?? '';
           const day = normalizeTimestamp(f.LogDate).iso?.slice(0, 10) ?? '';
@@ -938,7 +970,7 @@ export async function readLiveTelemetry(
       const apiVer = conn.getApiVersion();
       const seenFileKeys = new Set<string>();
 
-      for (const f of fileRes.records) {
+      for (const f of mergedFileRecords) {
         const et = normalizeSentinel(f.EventType) ?? '';
         if (!et) continue;
         const category = classifyEventLogType(et);
@@ -1049,7 +1081,7 @@ export async function readLiveTelemetry(
 
         // Fix 09: Validate required headers
         if (headers.length > 0) {
-          const missingHeaders = validateEventLogHeaders(headers, category);
+          const missingHeaders = validateEventLogHeaders(headers, category, et);
           if (missingHeaders.length > 0) {
             cov.errors.push(`invalid_headers:${et}:${missingHeaders.join(',')}`);
             incompleteReasons.push(
@@ -1144,6 +1176,12 @@ export async function readLiveTelemetry(
             pushObs(obs, cov);
           }
         }
+      }
+
+      if (cov.filesRead === 0) {
+        incompleteReasons.push(
+          `EventLogFile returned 0 matching log files for the requested window (${targetTypes.join(', ')})`
+        );
       }
 
       capabilities.push({

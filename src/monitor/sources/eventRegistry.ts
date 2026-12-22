@@ -60,7 +60,8 @@ export function evidenceClassForEventLogType(eventType: string): EvidenceClass |
  */
 export function validateEventLogHeaders(
   headers: string[],
-  category: EventLogCategory
+  category: EventLogCategory,
+  eventType?: string
 ): string[] {
   const upper = new Set(headers.map((h) => h.trim().toUpperCase()));
   const missing: string[] = [];
@@ -70,7 +71,8 @@ export function validateEventLogHeaders(
   if (!upper.has('USER_ID_DERIVED') && !upper.has('USER_ID') && !upper.has('USER_NAME')) {
     missing.push('USER_ID|USER_ID_DERIVED|USER_NAME');
   }
-  if (category === 'login' && !upper.has('LOGIN_STATUS') && !upper.has('REQUEST_STATUS')) {
+  const isLogout = eventType?.trim().toLowerCase() === 'logout';
+  if (category === 'login' && !isLogout && !upper.has('LOGIN_STATUS') && !upper.has('REQUEST_STATUS')) {
     missing.push('LOGIN_STATUS|REQUEST_STATUS');
   }
   return missing;
