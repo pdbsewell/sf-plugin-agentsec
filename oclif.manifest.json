@@ -865,6 +865,101 @@
         "apex.js"
       ]
     },
+    "agentsec:test:prompt": {
+      "aliases": [],
+      "args": {},
+      "description": "Inspects your local Salesforce DX project (`.agent` bundles, topics, actions, verification gates, Apex/Flows) and/or an explicitly specified Salesforce org (`-o`, read-only `Organization` environment check, `AiAgent` primary + non-legacy `BotDefinition` fallback, `EmbeddedServiceConfig`, and monitor capability discovery) to emit a staged security assessment prompt. Never initializes a default org in offline mode, omits executable live commands on production or unclassified orgs, serializes discovered metadata inside an `UNTRUSTED DATA` JSON block, and interpolates only strictly validated identifiers into generated commands.",
+      "examples": [
+        "Generate an offline assessment prompt from a local Salesforce DX project:\n<%= config.bin %> <%= command.id %> --project-dir . -f ./agentsec-assessment-prompt.md",
+        "Generate an assessment prompt directly from an authenticated sandbox org (no local SFDX project required):\n<%= config.bin %> <%= command.id %> -o my-sandbox -f ./agentsec-assessment-prompt.md",
+        "Combine local SFDX source and org discovery for a specific agent:\n<%= config.bin %> <%= command.id %> --project-dir . --authoring-bundle Order_Helper -o my-sandbox -f ./prompt.md"
+      ],
+      "flags": {
+        "json": {
+          "description": "Format output as json.",
+          "helpGroup": "GLOBAL",
+          "name": "json",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "flags-dir": {
+          "helpGroup": "GLOBAL",
+          "name": "flags-dir",
+          "summary": "Import flag values from a directory.",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "project-dir": {
+          "name": "project-dir",
+          "noCacheDefault": true,
+          "summary": "Salesforce DX project root directory to inspect locally (defaults to current directory).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "authoring-bundle": {
+          "name": "authoring-bundle",
+          "summary": "Limit local bundle discovery to a specific `.agent` authoring bundle name (resolved across all versions before family pruning).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "all-versions": {
+          "name": "all-versions",
+          "summary": "Include older numeric `.agent` bundle versions (default inspects latest version per family).",
+          "allowNo": false,
+          "type": "boolean"
+        },
+        "target-org": {
+          "char": "o",
+          "name": "target-org",
+          "summary": "Explicit target Salesforce org alias or username for read-only discovery (never falls back to the CLI default org).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "api-name": {
+          "name": "api-name",
+          "summary": "Limit org agent discovery to a specific `AiAgent` / `BotDefinition` DeveloperName (requires `-o`).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "dataspace": {
+          "name": "dataspace",
+          "summary": "Optional Data 360 Data Space name for read-only monitor discovery (requires `-o`).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        },
+        "output": {
+          "char": "f",
+          "name": "output",
+          "summary": "Output path to write the generated Markdown prompt (prints to stdout if omitted).",
+          "hasDynamicHelp": false,
+          "multiple": false,
+          "type": "option"
+        }
+      },
+      "hasDynamicHelp": false,
+      "hiddenAliases": [],
+      "id": "agentsec:test:prompt",
+      "pluginAlias": "sf-plugin-agentsec",
+      "pluginName": "sf-plugin-agentsec",
+      "pluginType": "core",
+      "strict": true,
+      "summary": "Generate a hardened, tailored Markdown prompt for handing to a frontier coding agent to execute a comprehensive Agentforce security assessment (read-only).",
+      "enableJsonFlag": true,
+      "isESM": true,
+      "relativePath": [
+        "lib",
+        "commands",
+        "agentsec",
+        "test",
+        "prompt.js"
+      ]
+    },
     "agentsec:test:run": {
       "aliases": [],
       "args": {},
@@ -2001,5 +2096,5 @@
       ]
     }
   },
-  "version": "0.2.3"
+  "version": "0.2.4"
 }

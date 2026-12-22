@@ -1,6 +1,6 @@
 # `sf-plugin-agentsec` User Manual
 
-> **Version:** 0.2.3 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
+> **Version:** 0.2.4 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
 
 ---
 
@@ -344,6 +344,22 @@ Derive and validate an `agent.profile.yaml` used to render domain-specific behav
   - `--authoring-bundle`, `--api-name`, `--agent-file`, `--project-dir` (default `.`), `-f / --output` (output YAML path).
 - **`sf agentsec profile validate`**:
   - `--profile` (path to `agent.profile.yaml`), `--extra-payloads` (repeatable custom YAML payload files). Fails with exit `2` if any `{{placeholder}}` remains unresolved.
+
+---
+
+### `sf agentsec test prompt`
+
+Read-only command that inspects your local Salesforce DX project (`.agent` bundles, topics, actions, verification gates, Apex/Flows) and/or an explicitly specified Salesforce org (`-o`, read-only `Organization` sandbox/production classification, `AiAgent` primary discovery with non-legacy `BotDefinition` supplement/fallback excluding Salesforce internal `SFM_*` platform agents, `EmbeddedServiceConfig`, and monitor capability discovery) and generates a hardened, staged Markdown prompt for handing to a frontier coding agent. Never resolves a default org in offline mode, omits executable `--live` commands on production or unclassified orgs, preserves protected CI policy, isolates discovered metadata inside an `UNTRUSTED DATA` JSON block, and interpolates only strictly validated identifiers into generated commands.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--project-dir` | `.` | Salesforce DX project root directory to inspect locally |
+| `--authoring-bundle` | *(all)* | Limit local discovery to a specific `.agent` authoring bundle (resolved before family pruning) |
+| `--all-versions` | `false` | Include older numeric `.agent` bundle versions |
+| `-o, --target-org` | *(optional)* | Explicitly target a Salesforce org for read-only agent, environment, channel, and monitor discovery (never falls back to the CLI default org) |
+| `--api-name` | *(all)* | Limit org agent discovery to a specific `AiAgent` / `BotDefinition` DeveloperName (requires `-o`) |
+| `--dataspace` | *(auto)* | Optional Data 360 Data Space name for read-only monitor discovery (requires `-o`) |
+| `-f, --output` | *(stdout)* | Output path to write the generated Markdown prompt |
 
 ---
 
@@ -779,7 +795,7 @@ Recommended two-tier CI setup:
 
 ---
 
-## 11. Planned Enhancements (`v0.2.0` Roadmap)
+## 11. Planned Enhancements (Roadmap)
 
-- **Frontier-Model Test Orchestration Prompt (`sf agentsec test prompt`):** A read-only command that generates a hardened, project-tailored prompt you can hand to a frontier coding agent to orchestrate an end-to-end assessment (static audit, org sweep, permission overlap check, custom domain-specific `--extra-payloads` generation, simulated preview testing, and human-approved live sandbox verification) — complementing the existing `--remediation-prompt` workflow.
+- **Reactive Monitoring M4:** Cross-session behavioral patterns (`RT-CAMPAIGN`, `RT-COST`, `RT-DRIFT`), SIEM-ready NDJSON / `monitor watch` streaming, and optional Salesforce-hosted semantic triage.
 - **Digital Plugin Signing:** Signed npm releases so Salesforce CLI installs without prompting about unsigned plugins.
