@@ -43,6 +43,7 @@ export interface MonitorStateFile {
 }
 
 export interface MonitorStateScope {
+  principalRef?: string;
   orgScope: string;
   dataSpace: string;
   sources: MonitorSourceKind[];
@@ -59,6 +60,7 @@ export function computeMonitorStateFingerprint(scope: MonitorStateScope): string
     JSON.stringify({
       mappingVersion: scope.mappingVersion ?? MONITOR_MAPPING_VERSION,
       orgScope: scope.orgScope,
+      principalRef: scope.principalRef,
       dataSpace: scope.dataSpace,
       sources: [...scope.sources].sort(),
       agent: scope.agent ?? '',

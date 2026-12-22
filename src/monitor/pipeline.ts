@@ -276,6 +276,7 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
 }
 
 export interface LiveMonitorScanOptions {
+  principal?: string;
   connection: MonitorConnection;
   orgScope: string;
   dataSpace?: string;
@@ -366,6 +367,9 @@ export async function runLiveMonitorScan(
   const pseudonymousOrgScope = pseudonymizer.pseudonymize('org', initialDataSpace, 'org', options.orgScope);
   const stateScope = {
     orgScope: pseudonymousOrgScope,
+    principalRef: options.principal
+      ? pseudonymizer.pseudonymize(pseudonymousOrgScope, initialDataSpace, 'principal', options.principal)
+      : undefined,
     dataSpace: initialDataSpace,
     sources: requestedSources,
     agent: options.agent,
@@ -684,17 +688,66 @@ export function loadSavedMonitorRun(runDir: string): MonitorScanResult {
     }
   }
 
-  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as MonitorRunManifest;
-  const coverage = JSON.parse(fs.readFileSync(coveragePath, 'utf8')) as MonitorCoverage;
+  const invalid = (): never => {
+    throw usageError('Invalid or inconsistent monitor artifacts. Regenerate the original run.', 'InvalidMonitorRunDir');
+  };
+  const parse = <T>(raw: string): T => {
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return invalid(); // JSON.parse errors may quote private input.
+    }
+  };
+  const text = (value: unknown): boolean => typeof value === 'string' && !!value.trim();
+  const optionalText = (value: unknown): boolean => value === undefined || text(value);
+  const manifest = parse<MonitorRunManifest>(fs.readFileSync(manifestPath, 'utf8'));
+  if (manifest?.schemaVersion !== MONITOR_SCHEMA_VERSION ||
+      ![manifest.orgScope, manifest.dataSpace, manifest.pseudonymKeyId, manifest.createdAt].every(text) ||
+      !['live_historical', 'offline_export', 'single_session'].includes(manifest.mode) ||
+      !manifest.artifactChecksums) invalid();
+  const verified = (file: string): string => {
+    const bytes = fs.readFileSync(file);
+    if (manifest.artifactChecksums[path.basename(file)] !== sha256Hex(bytes)) invalid();
+    return bytes.toString('utf8');
+  };
+  const coverage = parse<MonitorCoverage>(verified(coveragePath));
+  if (typeof coverage?.complete !== 'boolean' || coverage.complete !== manifest.complete ||
+      !Array.isArray(coverage.rules) || !Array.isArray(coverage.sources)) invalid();
   const parseNdjson = <T>(raw: string): T[] =>
     raw
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean)
-      .map((l) => JSON.parse(l) as T);
+      .map((l) => parse<T>(l));
 
-  const incidents = parseNdjson<MonitorDetection>(fs.readFileSync(incidentsPath, 'utf8'));
-  const evidence = parseNdjson<EvidenceProjection>(fs.readFileSync(evidencePath, 'utf8'));
+  const incidents = parseNdjson<MonitorDetection>(verified(incidentsPath));
+  const evidence = parseNdjson<EvidenceProjection>(verified(evidencePath));
+  const byId = new Map<string, EvidenceProjection>();
+  for (const row of evidence) {
+    if (!row?.evidenceId || typeof row.evidenceId !== 'string' || byId.has(row.evidenceId) ||
+        !text(row.sourceId) || !['events', 'otel', 'traces'].includes(row.sourceKind) ||
+        ![row.sessionRef, row.agentName, row.agentVersion, row.actionName, row.actorRef, row.operationRef,
+          row.eventTime].every(optionalText) || !row.details || typeof row.details !== 'object' ||
+        Array.isArray(row.details)) invalid();
+    byId.set(row.evidenceId, row);
+  }
+  const ids = new Set<string>();
+  for (const inc of incidents) {
+    if (!inc?.id || typeof inc.id !== 'string' || ids.has(inc.id) || typeof inc.ruleId !== 'string' ||
+        ![inc.sessionRef, inc.agentName, inc.agentVersion, inc.actorRef].every(optionalText) ||
+        !['critical', 'high', 'medium', 'low', 'info'].includes(inc.severity) ||
+        inc.orgScope !== manifest.orgScope || inc.dataSpace !== manifest.dataSpace ||
+        !Array.isArray(inc.relatedAuditRules) || !inc.relatedAuditRules.every((r) => typeof r === 'string') ||
+        !['org', 'session'].includes(inc.scope) || (inc.scope === 'session' ? !inc.sessionRef : !!inc.sessionRef) ||
+        !Array.isArray(inc.evidenceIds) || !inc.evidenceIds.length ||
+        new Set(inc.evidenceIds).size !== inc.evidenceIds.length) invalid();
+    ids.add(inc.id);
+    for (const id of inc.evidenceIds) {
+      const ev = byId.get(id);
+      if (!ev || ev.sessionRef !== inc.sessionRef || (inc.scope === 'org' && ev.actorRef !== inc.actorRef) ||
+          (ev.agentName && inc.agentName && ev.agentName !== inc.agentName)) invalid();
+    }
+  }
 
   return {
     manifest,

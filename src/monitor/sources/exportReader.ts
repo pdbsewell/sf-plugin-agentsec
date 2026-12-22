@@ -13,6 +13,7 @@
  * - Never persists raw IPs, usernames, query strings, or customer message bodies.
  */
 
+import { refundReference } from '../correlation/pilot.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { usageError } from '../../core/cliFlags.js';
@@ -766,6 +767,7 @@ export function readMonitorExports(
         agentVersion: meta.agentVersion,
         channelType: meta.channelType,
         actionName,
+        operationRef: refundReference(actionName, rawInput, pseudonymizer, orgScope, dataSpace),
         actionSubType: subType,
         topicName,
         interactionRef,

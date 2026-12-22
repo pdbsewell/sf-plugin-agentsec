@@ -10,6 +10,7 @@
  * - Single-session drill-down supporting both raw session IDs and saved `sess_<hex>` pseudonymous references.
  */
 
+import { refundReference } from '../correlation/pilot.js';
 import type { Connection } from '@salesforce/core';
 import { usageError } from '../../core/cliFlags.js';
 import {
@@ -1350,6 +1351,7 @@ async function hydrateStdmChildren(
             agentVersion: meta.agentVersion,
             channelType: meta.channelType,
             actionName,
+            operationRef: refundReference(actionName, rawInput, pseudonymizer, orgScope, dataSpace),
             actionSubType: subType,
             topicName,
             interactionRef,

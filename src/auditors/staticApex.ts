@@ -441,7 +441,7 @@ export function scanApexClass(
   name: string,
   body: string,
   source: string,
-  options: { includeTests?: boolean } = {}
+  options: { includeTests?: boolean; onSuppressed?: (finding: Finding) => void } = {}
 ): { findings: Finding[]; notes: string[]; suppressedCount: number } {
   const findings: Finding[] = [];
   const notes: string[] = [];
@@ -1034,6 +1034,7 @@ export function scanApexClass(
   let suppressedCount = 0;
   const filteredFindings = findings.filter((f) => {
     if (f.line && isSuppressed(suppressions, f.line, f.ruleId)) {
+      options.onSuppressed?.(f);
       suppressedCount += 1;
       return false;
     }
@@ -1195,7 +1196,7 @@ function collectFiles(dir: string, suffix: string, out: string[] = []): string[]
 
 export function auditApexAndFlowsInDir(
   rootDir: string,
-  options: { includeTests?: boolean } = {}
+  options: { includeTests?: boolean; onSuppressed?: (finding: Finding) => void } = {}
 ): {
   findings: Finding[];
   dynPayloads: DynPayload[];

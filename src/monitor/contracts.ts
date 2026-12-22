@@ -187,6 +187,7 @@ export interface SessionTimeline {
 }
 
 export interface EvidenceProjection {
+  operationRef?: string;
   evidenceId: string;
   sourceId: string;
   sourceKind: MonitorSourceKind;

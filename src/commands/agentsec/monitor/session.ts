@@ -69,7 +69,7 @@ export default class AgentsecMonitorSession extends SfCommand<MonitorScanResult>
 
     const result = await runSingleSessionMonitor({
       connection: asMonitorConnection(org.getConnection()),
-      orgScope: username,
+      orgScope: org.getOrgId(),
       sessionId: flags['session-id'],
       dataSpace: flags.dataspace,
       since: flags.since,

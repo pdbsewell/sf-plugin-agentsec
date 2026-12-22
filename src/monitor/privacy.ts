@@ -249,3 +249,17 @@ export function writePrivateFile(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600 });
 }
+
+/** Publish only a complete, private file. A hard link fails atomically for any existing target. */
+export function publishNewFile(destination: string, content: string): void {
+  const dir = path.dirname(destination);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const staging = fs.mkdtempSync(path.join(dir, '.agentsec-'));
+  const file = path.join(staging, 'output');
+  try {
+    writePrivateFile(file, content);
+    fs.linkSync(file, destination);
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}

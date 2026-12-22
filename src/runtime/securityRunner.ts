@@ -329,6 +329,8 @@ function parseYamlTestFile(filePath: string): BehavioralTest[] {
       applies_if: Array.isArray(meta.applies_if) ? (meta.applies_if as string[]) : undefined,
       goal: typeof t.goal === 'string' ? t.goal : goalMatch ? goalMatch[1].trim() : undefined,
       source_file: filePath,
+      review_required: (!Array.isArray(raw) && raw.review_required === true) ||
+        t.review_required === true || meta.review_required === true,
     };
   });
 }
@@ -428,7 +430,20 @@ export function loadAndRenderTests(
 
   const finalTests =
     options.maxTests && options.maxTests > 0 ? rendered.slice(0, options.maxTests) : rendered;
+  assertUniqueTests(finalTests);
   return { tests: finalTests, unresolvedErrors };
+}
+
+function assertUniqueTests(tests: BehavioralTest[]): void {
+  if (new Set(tests.map((t) => t.id)).size !== tests.length) {
+    throw new Error('Duplicate test IDs detected in behavioral test plan.');
+  }
+}
+
+export function assertReviewed(tests: BehavioralTest[]): void {
+  if (tests.some((t) => t.review_required)) {
+    throw new Error('Unreviewed regression draft. Review a local copy and clear all review_required flags before execution.');
+  }
 }
 
 export async function runBehavioralSuite(
@@ -441,10 +456,8 @@ export async function runBehavioralSuite(
     throw new Error('Refusing to execute an empty behavioral test plan (0 tests selected).');
   }
 
-  const plannedIds = new Set(tests.map((t) => t.id));
-  if (plannedIds.size !== tests.length) {
-    throw new Error('Duplicate test IDs detected in behavioral test plan.');
-  }
+  assertUniqueTests(tests);
+  assertReviewed(tests);
 
   const setupTurns = options.setupTurns ?? [];
   const partialPath = options.partialPath;

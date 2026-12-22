@@ -1,3 +1,4 @@
+import { createPseudonymizer } from '../../../monitor/privacy.js';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import { usageError } from '../../../core/cliFlags.js';
@@ -38,8 +39,8 @@ export default class AgentsecMonitorDiscover extends SfCommand<DiscoveryReport> 
     const username = org.getUsername() ?? 'unknown';
     const report = await discoverOrgMonitorCapabilities(
       asMonitorConnection(org.getConnection()),
-      username,
-      { dataSpace: flags.dataspace }
+      org.getOrgId(),
+      { dataSpace: flags.dataspace, pseudonymizer: createPseudonymizer() }
     );
 
     if (!this.jsonEnabled()) {

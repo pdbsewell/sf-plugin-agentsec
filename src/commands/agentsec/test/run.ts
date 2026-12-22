@@ -55,6 +55,7 @@ import { deriveGateWalk, GateWalkSetup, verifyGateWalk } from '../../../runtime/
 import { loadReachProgram } from '../../../runtime/reachability.js';
 import {
   computeRunFingerprint,
+  assertReviewed,
   loadAndRenderTests,
   runBehavioralSuite,
   SuiteMode,
@@ -437,6 +438,7 @@ export default class AgentsecTestRun extends SfCommand<TestRunCommandResult> {
       };
     }
 
+    assertReviewed(tests);
     // Confirm with the user before executing live actions that may modify target org data
     if (actionsMode === 'live') {
       const mutationPlan = buildLiveTestMutationPlan({

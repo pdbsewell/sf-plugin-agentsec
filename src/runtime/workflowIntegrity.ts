@@ -24,6 +24,7 @@ export interface BehavioralTest {
   applies_if?: string[];
   goal?: string;
   source_file?: string;
+  review_required?: boolean;
 }
 
 export function generateWorkflowIntegrityTests(model: ProgramModel): BehavioralTest[] {

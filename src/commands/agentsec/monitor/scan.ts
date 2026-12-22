@@ -195,10 +195,10 @@ export default class AgentsecMonitorScan extends SfCommand<MonitorScanResult> {
       if (!org) {
         throw usageError('Authenticated target org could not be resolved.', 'MissingMonitorSource');
       }
-      const username = org.getUsername() ?? 'unknown';
       result = await runLiveMonitorScan({
         connection: asMonitorConnection(org.getConnection()),
-        orgScope: username,
+        orgScope: org.getOrgId(),
+        principal: org.getUsername(),
         dataSpace: flags.dataspace,
         outputDir: flags['output-dir'],
         stateDir: flags['state-dir'],

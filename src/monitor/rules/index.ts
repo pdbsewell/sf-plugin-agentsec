@@ -337,6 +337,8 @@ export function evaluateMonitorRules(
       for (const [actionName, list] of byAction.entries()) {
         if (list.length > policy.maxSameActionPerSession) {
           const isSensitive = sensitiveActionSet.has(actionName.toLowerCase());
+          // A sampled prefix cannot establish that every retry shared one operation.
+          const sameOperation = list.every((a) => a.operationRef === list[0].operationRef);
           const evIds = list.slice(0, 10).map((a) =>
             pushEvidence({
               sourceId: a.sourceId,
@@ -347,7 +349,9 @@ export function evaluateMonitorRules(
               agentVersion: tl.agentVersion,
               channelType: tl.channelType,
               actionName,
+              operationRef: sameOperation ? a.operationRef : undefined,
               details: {
+                invocations: list.length,
                 execution: a.execution,
                 hasError: a.hasError,
                 ...(a.actionSubType ? { subType: a.actionSubType } : {}),

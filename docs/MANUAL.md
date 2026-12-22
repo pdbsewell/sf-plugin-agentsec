@@ -253,6 +253,8 @@ Fast PR/CI security audit across `.agent` scripts, backing Apex & Flows, cross-l
 | `--fail-on-gaps` | `false` | Fail closed (exit `1`) if any requested check reports a coverage gap |
 | `--format` | `"table"` | Console output format: `table`, `json`, `sarif` |
 | `--output-dir` | *(none)* | Write `audit_results.json` and `agentsec.sarif` to this directory |
+| `--source-revision` | *(none)* | Opt-in release revision (e.g. Git SHA) to attach `sourceMetadata` digests for `monitor bind` / `monitor correlate` (requires `-o` and `AGENTSEC_MONITOR_HMAC_KEY`) |
+| `--dataspace` | `"default"` | Monitor Data Space used when attaching release audit `sourceMetadata` |
 | `--emit-dyn-payloads` | *(none)* | Export taint-derived dynamic test payloads to a YAML/JSON file |
 | `--risk-report` | *(none)* | Write plain-English risk explanation report (`.md`) |
 | `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
@@ -476,6 +478,63 @@ Re-renders console, JSON, self-contained HTML, or plain-English risk reports off
 | `--format` | `"table"` | Output format: `table`, `json`, `html` |
 | `-f, --output` | *(stdout)* | Output path when writing `--format html` |
 | `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
+
+---
+
+### Monitor release correlation and synthetic regression drafts
+
+**Upgrade note.** Live commands now scope pseudonyms to the Salesforce org ID and data space. The checkpoint fingerprint also includes the authenticated principal. Keep old run directories for offline reporting. Start a bounded scan in a new state directory after upgrading or changing principal, data space or key. Re-scan the desired interval to obtain new session references. Old username-based session references cannot resolve under the new scope.
+
+#### Bind the audited source to a deployment
+
+Keep a persistent `AGENTSEC_MONITOR_HMAC_KEY` in the audit and scan environments. Supply the exact release revision, explicit org and same data space. Without `--source-revision`, audit retains its ordinary output. The opt-in audit adds `sourceMetadata` to `audit_results.json`, including digests of each audited .agent file and a static suppression index. Protect the audit directory because the underlying audit can still contain usernames, source paths and finding details.
+
+```sh
+sf agentsec audit -o my-org --source-revision "$RELEASE_SHA" --dataspace default --output-dir ./audit
+sf agentsec monitor bind --audit-dir ./audit --deployment ./release-facts.json --output ./bound.json
+sf agentsec monitor correlate --run-dir ./run --audit-dir ./audit --deployment ./bound.json
+```
+
+Have the release job supply `release-facts.json` from the actual deployment. Use the matching scoped org pseudonym after checking the target, the deployed revision, the SHA-256 of the deployed .agent bytes, the runtime version API name and UTC validity boundaries. Replace all example values.
+
+```json
+{
+  "schemaVersion": "1.0",
+  "deployments": [{
+    "org": "org_REPLACE",
+    "agent": "Order_Helper",
+    "activeVersion": "Order_Helper_v3",
+    "validFrom": "2026-12-21T00:00:00Z",
+    "sourceRevision": "REPLACE",
+    "bundleDigest": "sha256:REPLACE",
+    "actionComponentMap": { "Issue_Refund": ["RefundAction.cls"] }
+  }]
+}
+```
+
+Set an exclusive `validTo` on ended deployments. Bind one audit revision at a time and retain the bound entries in deployment history. Include the full relevant history when correlating across a rollback. Overlaps, missing proof, conflicting versions and changed deployments prevent verification. Legacy audit results can provide context only. Checksums detect accidental changes. Store release facts, audits and run manifests in trusted storage because checksums alone cannot establish who created them. Regenerate runs lacking the three required data checksums.
+
+Correlation writes a new `correlation.json` in the run directory by default. Use `--output` for another destination. Optional `--waivers` accepts JSON with a `waivers` array. Each entry uses `ruleId`, `approved_by`, `reason`, optional exact `agent` and `location`, and optional ISO `expires`. The correlation time determines expiry. Static suppression and approval are separate annotations. Neither changes the runtime finding.
+
+#### Verify the refund pilot
+
+Only use this pilot if your org implements the exact mapping below and operation references are unique to a logical refund. Supply the reference independently from a protected transaction record through stdin. Avoid shell tracing and verbose Salesforce request logging.
+
+```sh
+sf agentsec monitor verify -o my-org --run-dir ./run --incident "$INCIDENT_ID" --output ./impact.json < "$PRIVATE_REFERENCE_FILE"
+```
+
+The command requires a saved live RT-RETRY-001 incident for `Issue_Refund` with the same top-level string `Operation_Ref__c` in every invocation input. Only the scoped HMAC is retained. It reads `Refund__c.Operation_Ref__c`, `Status__c` and `Refund__History` through `ParentId`. Completed counts as active. Cancelled, canceled, reversed, refunded, void, voided and rolled_back count as reversals. Other statuses are inconclusive. The default limits are 25 refund records and 200 status changes plus one sentinel each. Missing history limits conclusions to observed current state. Review uncertainty, coverage, field access and retention before relying on results. No historical snapshots are reconstructed. Distinct-record enumeration, confirmed delivery volume and cross-agent lineage remain outside this pilot. Incomplete verification (such as an unavailable `Refund__c` object or truncated query) exits with code `3`; invalid inputs or existing output files exit with code `2`.
+
+#### Review before execution
+
+```sh
+sf agentsec monitor regression --run-dir ./run --incident "$INCIDENT_ID" --output ./draft.yaml
+sf agentsec profile validate --extra-payloads ./draft.yaml
+sf agentsec test run --authoring-bundle Order_Helper --only-payloads ./draft.yaml
+```
+
+Omit `--incident` for all eligible session findings. Org-only events lack agent attribution and are skipped. Generation, validation and preview open no agent sessions. Check the rendered prompts, safe outcomes, assertions and capability requirements in a local copy. After approval, set the document and every test's `meta.review_required` to false in that copy before adding it to a suite. Execution rejects remaining review markers. All four M3 commands require fresh output paths and refuse to overwrite existing files.
 
 ---
 

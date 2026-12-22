@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { attachAuditMetadata } from '../../monitor/correlation/binding.js';
 import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
@@ -80,6 +81,8 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
 
   public static readonly flags = {
     'target-org': Flags.optionalOrg(),
+    'source-revision': Flags.string({ summary: 'Release revision to bind to the audit for monitor correlation.' }),
+    dataspace: Flags.string({ summary: 'Monitor data space used for the audit identity.', default: 'default' }),
     'authoring-bundle': Flags.string({
       multiple: true,
       summary: messages.getMessage('flags.authoring-bundle.summary'),
@@ -168,6 +171,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
     };
 
     const findings: Finding[] = [];
+    const suppressed: Finding[] = [];
     const gaps: AuditGap[] = [];
     const dynPayloads: DynPayload[] = [];
     const checksRun: AuditLayer[] = [];
@@ -268,7 +272,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       if (requestedLayers.includes('apex')) {
         checksRun.push('apex');
         setProgress('Scanning Apex classes & Flows...');
-        const res = auditApexAndFlowsInDir(apexDir, { includeTests });
+        const res = auditApexAndFlowsInDir(apexDir, { includeTests, onSuppressed: (f) => suppressed.push(f) });
         const flowAccess = auditFlowAccessInDir(apexDir);
         findings.push(...res.findings, ...flowAccess.findings);
         gaps.push(...flowAccess.gaps);
@@ -434,6 +438,13 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       dynPayloads,
       summary,
     };
+
+    if (flags['source-revision']) {
+      if (!explicitOrgFlag || !flags['target-org']) throw usageError('Release audits require an explicit org.', 'MissingReleaseOrg');
+      const retained = new Set(activeFindings);
+      attachAuditMetadata(result, bundles, flags['target-org'].getOrgId(), flags.dataspace,
+        flags['source-revision'], suppressed.concat(findings.filter((f) => !retained.has(f))));
+    }
 
     // Persist artifacts if --output-dir is specified
     if (flags['output-dir']) {
