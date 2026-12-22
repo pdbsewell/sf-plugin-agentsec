@@ -94,6 +94,27 @@ export async function auditCrossAgentPermissions(
         readableObjects: [...perms.readable].sort(),
       });
     }
+    if (byUser.size === 0) {
+      try {
+        const upa = await client.query(
+          'SELECT PermissionsViewSetup, PermissionsViewAllUsers FROM UserPermissionAccess LIMIT 1'
+        );
+        const perms = upa[0] as Record<string, unknown> | undefined;
+        if (perms && (perms.PermissionsViewSetup === false || perms.PermissionsViewAllUsers === false)) {
+          const missing: string[] = [];
+          if (perms.PermissionsViewSetup === false) missing.push('View Setup and Configuration');
+          if (perms.PermissionsViewAllUsers === false) missing.push('View All Users');
+          gaps.push({
+            layer: 'org',
+            reason: `Running user lacks ${missing.join(' and ')} — 0 Einstein Agent Users observed may reflect restricted visibility rather than zero agents`,
+            detail:
+              'Grant read-only View Setup and Configuration and View All Users permissions to audit Einstein Agent User assignments completely.',
+          });
+        }
+      } catch {
+        // UserPermissionAccess unavailable in mock/older API — leave unchanged.
+      }
+    }
   } catch (err) {
     gaps.push({
       layer: 'org',

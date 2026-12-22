@@ -1,6 +1,6 @@
 # `sf-plugin-agentsec` User Manual
 
-> **Version:** 0.2.1 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
+> **Version:** 0.2.2 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
 
 ---
 
@@ -83,7 +83,19 @@ Teams typically adopt `sf-plugin-agentsec` across five complementary workflows:
 
 - **Node.js:** `>= 22.18.0` (`node --version`)
 - **Salesforce CLI (`sf`):** Installed and up to date (`sf --version`)
-- **Salesforce Org Auth (for org posture & behavioral commands):** Authenticate at least one sandbox or scratch org via `sf org login web -a my-sandbox` (or `sf org login sfdx-url` in CI). Offline static checks (`audit --checks agent,apex,taint,fsm`, `profile`, `test scaffold`, `gate evaluate`, `gate compare`) do not require org auth.
+- **Salesforce Org Auth (for org posture, monitor & behavioral commands):** Authenticate at least one org via `sf org login web -a my-sandbox` (or `sf org login sfdx-url` in CI). Offline commands (`audit --checks agent,apex,taint,fsm`, `profile`, `test scaffold`, `gate evaluate`, `gate compare`, `monitor scan --input`, `monitor report`, `monitor bind`, `monitor correlate`, `monitor regression`) do not require org auth.
+
+### Required Salesforce Permissions (Minimum Read-Only)
+
+When running against a live Salesforce org, the authenticated CLI user only needs **read-only** permissions for auditing and monitoring. If a permission is missing, `sf-plugin-agentsec` reports an explicit visibility gap instead of assuming the org is clean:
+
+| Command Family | Minimum Salesforce Permissions | Notes |
+|---|---|---|
+| **Offline static / report commands** (`audit --checks agent,apex,taint,fsm`, `monitor scan --input`, `monitor report|bind|correlate|regression`, `profile`, `gate`, `test scaffold`) | *None (offline)* | Runs locally with zero org calls |
+| **Org posture & permission audits** (`audit -o`, `sweep -o`, `permissions -o`) | `View Setup and Configuration`, `View All Users`, and read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, `EntityDefinition`, `FieldDefinition`, `Network`, `EmbeddedServiceConfig`, `CspTrustedSite`, `RemoteSiteSetting` | Without `View Setup and Configuration` + `View All Users`, Einstein Agent Users may appear as `agents=0` and the plugin will report an explicit `AuditGap` |
+| **Reactive session monitoring** (`monitor discover|scan|session -o`) | Data 360 Data Space access + read access to Agentforce Session Tracing DMOs (`ssot__AiAgentSession__dlm`, `ssot__AiAgentSessionParticipant__dlm`, `ssot__AiAgentInteraction__dlm`, `ssot__AiAgentInteractionMessage__dlm`, `ssot__AiAgentInteractionStep__dlm`) and `DataSpace` | On orgs with **multiple custom Data Spaces and no `default` Data Space**, run `sf agentsec monitor discover -o <org>` first to identify which Data Space hosts Session Tracing, then pass `--dataspace <name>` to `monitor scan` |
+| **Reactive Event Monitoring logs** (`monitor scan --sources events`) | `View Event Log Files` (read access to `EventLogFile`) | Non-Shield orgs have a ~14–15h publication lag and 24–48h retention; if unavailable, run with `--sources traces` |
+| **Sandbox behavioral & Apex testing** (`test run --execute`, `test apex --execute`) | Sandbox / scratch org access to Agentforce preview (`sf agent preview`) and `Author Apex` / Apex test execution (`sf apex run test`) | Never run `test run --execute --live` against production |
 
 ### Install from npm (Recommended)
 

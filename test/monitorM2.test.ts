@@ -331,3 +331,81 @@ test('M2 CLI commands register expected flags', () => {
   assert.ok(AgentsecMonitorScan.flags['state-dir']);
   assert.ok(AgentsecMonitorScan.flags.resume);
 });
+
+test('Multi-Data-Space org without default: discover locates STDM space & emits permission hints, while scan requires explicit --dataspace', async () => {
+  const multiSpaceConn: MonitorConnection = {
+    getApiVersion: () => '69.0',
+    async query<T>(soql: string) {
+      if (soql.includes('FROM DataSpace')) {
+        return {
+          records: [
+            { DataSpaceApiName: 'SECURITY_360', Status: 'ACTIVE' },
+            { DataSpaceApiName: 'GUS_360', Status: 'ACTIVE' },
+          ] as unknown as T[],
+          done: true,
+        };
+      }
+      throw new Error("sObject type 'EventLogFile' is not supported");
+    },
+    async queryMore<T>() {
+      return { records: [] as T[], done: true };
+    },
+    sobject() {
+      return {
+        async describe() {
+          throw new Error("sObject type 'EventLogFile' is not supported");
+        },
+      };
+    },
+    async request<T>(opts: string | { url: string; method?: string; body?: string }) {
+      const url = typeof opts === 'string' ? opts : opts.url;
+      if (url.includes('dataspace=GUS_360')) {
+        return {
+          metadata: [{ name: 'ssot__Id__c' }, { name: 'ssot__StartTimestamp__c' }],
+          data: [['SESS-GUS-1', '2026-12-22T05:00:00.000Z']],
+        } as unknown as T;
+      }
+      throw new Error("sObject type 'ssot__AiAgentSession__dlm' is not supported");
+    },
+  };
+
+  // Discover auto-probes custom Data Spaces and locates GUS_360
+  const disc = await discoverOrgMonitorCapabilities(multiSpaceConn, '00D000000000001');
+  assert.equal(disc.activeDataSpace, 'GUS_360');
+  assert.deepEqual(disc.tracesDataSpaces, ['GUS_360']);
+  assert.ok(disc.permissionHints.some((h) => h.includes('--dataspace GUS_360')));
+  assert.ok(disc.permissionHints.some((h) => h.includes('View Event Log Files')));
+
+  // Live scan without --dataspace fails cleanly with AmbiguousDataSpace listing options
+  await assert.rejects(
+    () =>
+      runLiveMonitorScan({
+        connection: multiSpaceConn,
+        orgScope: '00D000000000001',
+        since: '2026-12-22T00:00:00.000Z',
+        sources: ['traces'],
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.name === 'AmbiguousDataSpace' &&
+      err.message.includes('SECURITY_360') &&
+      err.message.includes('GUS_360')
+  );
+});
+
+test('auditCrossAgentPermissions emits AuditGap when agents=0 and running user lacks ViewSetup/ViewAllUsers', async () => {
+  const { auditCrossAgentPermissions } = await import('../lib/auditors/crossAgentPermissions.js');
+  const mockClient = {
+    async query(soql: string) {
+      if (soql.includes('FROM UserPermissionAccess')) {
+        return [{ PermissionsViewSetup: false, PermissionsViewAllUsers: false }];
+      }
+      return [];
+    },
+  };
+  const report = await auditCrossAgentPermissions(mockClient as never);
+  assert.ok(
+    report.gaps.some((g) => g.reason.includes('View Setup and Configuration') && g.reason.includes('View All Users')),
+    `Expected running-user permission gap, got: ${JSON.stringify(report.gaps)}`
+  );
+});

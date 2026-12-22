@@ -46,7 +46,7 @@ export default class AgentsecMonitorDiscover extends SfCommand<DiscoveryReport> 
     if (!this.jsonEnabled()) {
       this.styledHeader(`Agentforce Monitor Telemetry Discovery: ${username}`);
       this.log(
-        `API Version: v${report.apiVersion} | Data Spaces: ${report.dataSpaces.join(', ')} | EventLogFile Tier: ${report.eventLogTier}`
+        `API Version: v${report.apiVersion} | Probed Data Space: ${report.activeDataSpace} | All Data Spaces: ${report.dataSpaces.join(', ')} | EventLogFile Tier: ${report.eventLogTier}`
       );
       this.table({
         data: report.capabilities.map((c) => ({
@@ -64,6 +64,13 @@ export default class AgentsecMonitorDiscover extends SfCommand<DiscoveryReport> 
         this.log('Unavailable rules:');
         for (const u of report.unavailableRules) {
           this.log(`  - ${u.ruleId}: ${u.reason}`);
+        }
+      }
+      if (report.permissionHints.length > 0) {
+        this.log('');
+        this.log('Permission & Setup Guidance:');
+        for (const hint of report.permissionHints) {
+          this.log(`  - ${hint}`);
         }
       }
     }

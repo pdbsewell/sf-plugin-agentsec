@@ -225,8 +225,9 @@ function tryParseJsonTransient(raw: unknown): unknown {
 async function resolveVerifiedDataSpace(
   conn: MonitorConnection,
   requestedSpace?: string,
-  budget?: ScanBudget
-): Promise<{ activeSpace: string; dataSpaces: string[]; verified: boolean }> {
+  budget?: ScanBudget,
+  options: { allowImplicitMultiSpace?: boolean } = {}
+): Promise<{ activeSpace: string; dataSpaces: string[]; verified: boolean; ambiguous: boolean }> {
   const dataSpaces: string[] = [];
   let querySupported = false;
   try {
@@ -266,15 +267,28 @@ async function resolveVerifiedDataSpace(
         'InvalidDataSpace'
       );
     }
-    return { activeSpace: matched, dataSpaces, verified: true };
+    return { activeSpace: matched, dataSpaces, verified: true, ambiguous: false };
   }
 
-  const defaultSpace =
-    dataSpaces.find((s) => s.toLowerCase() === 'default') ?? dataSpaces[0] ?? 'default';
+  const exactDefault = dataSpaces.find((s) => s.toLowerCase() === 'default');
+  if (exactDefault) {
+    return { activeSpace: exactDefault, dataSpaces, verified: querySupported, ambiguous: false };
+  }
+  if (dataSpaces.length > 1) {
+    if (!options.allowImplicitMultiSpace) {
+      throw usageError(
+        `This org has no 'default' Data Space. Pass --dataspace <name> using one of: ${dataSpaces.join(', ')} (or run 'sf agentsec monitor discover -o <org>' to locate Agentforce Session Tracing).`,
+        'AmbiguousDataSpace'
+      );
+    }
+    return { activeSpace: dataSpaces[0], dataSpaces, verified: querySupported, ambiguous: true };
+  }
+  const fallback = dataSpaces[0] ?? 'default';
   return {
-    activeSpace: defaultSpace,
-    dataSpaces: dataSpaces.length > 0 ? dataSpaces : [defaultSpace],
+    activeSpace: fallback,
+    dataSpaces: dataSpaces.length > 0 ? dataSpaces : [fallback],
     verified: querySupported,
+    ambiguous: false,
   };
 }
 
@@ -335,10 +349,14 @@ export interface DiscoveryReport {
   apiVersion: string;
   dataSpaces: string[];
   activeDataSpace: string;
+  /** Data Spaces where `ssot__AiAgentSession__dlm` was accessible (populated when probing multi-space orgs). */
+  tracesDataSpaces?: string[];
   eventLogTier: 'shield_hourly_or_full' | 'standard_free_daily' | 'unavailable';
   capabilities: SourceCapability[];
   unlockedRules: string[];
   unavailableRules: Array<{ ruleId: string; reason: string }>;
+  /** Plain-English permission and Data Space setup guidance for any unavailable sources. */
+  permissionHints: string[];
 }
 
 /**
@@ -352,10 +370,38 @@ export async function discoverOrgMonitorCapabilities(
   options: { dataSpace?: string; pseudonymizer?: Pseudonymizer } = {}
 ): Promise<DiscoveryReport> {
   const apiVersion = conn.getApiVersion();
-  const budget = createScanBudget({ maxRequests: 30 });
+  const budget = createScanBudget({ maxRequests: 40 });
   const capabilities: SourceCapability[] = [];
+  const permissionHints: string[] = [];
 
-  const { activeSpace, dataSpaces } = await resolveVerifiedDataSpace(conn, options.dataSpace, budget);
+  const resolved = await resolveVerifiedDataSpace(conn, options.dataSpace, budget, {
+    allowImplicitMultiSpace: true,
+  });
+  let activeSpace = resolved.activeSpace;
+  const dataSpaces = resolved.dataSpaces;
+  const tracesDataSpaces: string[] = [];
+
+  // When an org has multiple custom Data Spaces and no 'default', probe each (capped at 10)
+  // to locate where Agentforce Session Tracing DMOs are mapped.
+  if (resolved.ambiguous && !options.dataSpace) {
+    for (const space of dataSpaces.slice(0, 10)) {
+      try {
+        await queryStdmTable(
+          conn,
+          space,
+          'SELECT ssot__Id__c FROM ssot__AiAgentSession__dlm LIMIT 1',
+          { maxRows: 1, maxPages: 1, budget }
+        );
+        tracesDataSpaces.push(space);
+      } catch {
+        // Space does not expose STDM to this user; try next space.
+      }
+    }
+    if (tracesDataSpaces.length > 0) {
+      activeSpace = tracesDataSpaces[0];
+    }
+  }
+
   const orgScope = options.pseudonymizer
     ? options.pseudonymizer.pseudonymize('org', activeSpace, 'org', rawOrgIdentity)
     : `org_${sha256Hex(rawOrgIdentity).slice(0, 12)}`;
@@ -530,15 +576,46 @@ export async function discoverOrgMonitorCapabilities(
     'Requires populated action steps or verified API EventLogFile types'
   );
 
+  // 4. Plain-English permission and Data Space guidance
+  if (resolved.ambiguous && !options.dataSpace) {
+    if (tracesDataSpaces.length > 0) {
+      permissionHints.push(
+        `This org has no 'default' Data Space. Agentforce Session Tracing was found in: ${tracesDataSpaces.join(', ')}. Pass --dataspace ${activeSpace} when running 'sf agentsec monitor scan'.`
+      );
+    } else {
+      permissionHints.push(
+        `This org has no 'default' Data Space and none of the visible Data Spaces (${dataSpaces.join(', ')}) exposed Agentforce Session Tracing (ssot__AiAgent*__dlm) to this user. Confirm Agentforce Session Tracing is enabled in Data 360 and grant this user Data Space + DMO read access.`
+      );
+    }
+  } else if (traceStatus === 'unsupported' || traceStatus === 'inaccessible' || traceStatus === 'error') {
+    const otherSpaces = dataSpaces.filter((s) => s.toLowerCase() !== activeSpace.toLowerCase());
+    permissionHints.push(
+      `Agentforce Session Tracing (ssot__AiAgent*__dlm) was not accessible in Data Space '${activeSpace}'. Grant Data 360 Data Space & DMO read access (or confirm Session Tracing is enabled).` +
+        (otherSpaces.length > 0 ? ` You can also check other Data Spaces with --dataspace <name> (${otherSpaces.join(', ')}).` : '')
+    );
+  }
+
+  if (eventStatus === 'unsupported' || eventStatus === 'inaccessible') {
+    permissionHints.push(
+      `EventLogFile is unavailable (${eventReason ?? eventStatus}). Grant the 'View Event Log Files' permission (and verify Event Monitoring is enabled) to unlock org-level API & login monitoring.`
+    );
+  } else if (eventStatus === 'no_rows') {
+    permissionHints.push(
+      'EventLogFile is accessible but returned 0 rows. Non-Shield orgs have a ~14–15h publication lag and 24–48h retention, or Event Monitoring log generation may be disabled.'
+    );
+  }
+
   return {
     orgScope,
     apiVersion,
     dataSpaces,
     activeDataSpace: activeSpace,
+    ...(tracesDataSpaces.length > 0 ? { tracesDataSpaces } : {}),
     eventLogTier,
     capabilities,
     unlockedRules,
     unavailableRules,
+    permissionHints,
   };
 }
 
