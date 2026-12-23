@@ -20,6 +20,11 @@ export interface SourceCursorState {
   pendingStart?: string;
   /** Latest successful collection wall-clock time. */
   lastCollectedAt?: string;
+  /**
+   * True when `completedThrough` was held back for late-published telemetry. Cursors written by v0.2.7 and
+   * earlier lack it: they advanced to the end of each scan, so late data behind them may have been skipped.
+   */
+  lateDataSafe?: boolean;
 }
 
 export interface IncidentRevisionEntry {
@@ -217,6 +222,12 @@ export function loadMonitorState(
     }
     if (sc.pendingStart !== undefined && !isValidIso(sc.pendingStart)) {
       throw usageError('Monitor state.json contains invalid pendingStart timestamp.', 'InvalidMonitorState');
+    }
+    if (sc.lastCollectedAt !== undefined && !isValidIso(sc.lastCollectedAt)) {
+      throw usageError('Monitor state.json contains invalid lastCollectedAt timestamp.', 'InvalidMonitorState');
+    }
+    if (sc.lateDataSafe !== undefined && typeof sc.lateDataSafe !== 'boolean') {
+      throw usageError('Monitor state.json contains invalid lateDataSafe marker.', 'InvalidMonitorState');
     }
   }
   return st;

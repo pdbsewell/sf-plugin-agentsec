@@ -137,6 +137,12 @@ jobs:
             node -e "const c = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); if (!Array.isArray(c.rules) || !c.rules.some((r) => r.ruleId === 'RT-LOGIN-001')) { console.error('RT-LOGIN-001 missing from rule coverage'); process.exit(2); }" "${OUT_DIR}/coverage.json"
           fi
 
+          # Exit 3 (incomplete) outranks exit 1 (alert), and a scan up to "now" is always incomplete because
+          # recent telemetry may be unpublished, so say explicitly when the scan also raised an alert.
+          if [[ "${RC}" -eq 3 ]] && grep -q '"alertThresholdReached": *true' "${OUT_DIR}/manifest.json"; then
+            echo "::error::Monitor alert threshold reached (coverage is also incomplete). Review risk-report.md."
+          fi
+
           exit "${RC}"
 
       - name: Upload Privacy-Minimized Monitor Artifacts

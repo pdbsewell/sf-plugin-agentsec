@@ -3,7 +3,8 @@
  *
  * Addresses review findings 01, 02, 04, 07, 10, 11, 12, 15:
  * - Resolves one exclusive `until` bound at run start (defaulting to `now`), advancing per-source
- *   cursors monotonically ONLY across verified, non-truncated, error-free, malformed-free coverage.
+ *   cursors monotonically ONLY across verified, non-truncated, error-free, malformed-free coverage
+ *   that is also old enough for Salesforce to have published all of its telemetry.
  * - Tracks independent per-source `completedThrough` and `pendingStart` so a failing source
  *   never loses its retry window when another source succeeds.
  * - Uses overlap sized to `max(policy.apiWindowMinutes, 60)` minutes and suppresses repeat
@@ -173,6 +174,58 @@ function getDefaultPluginVersion(): string {
     cachedPluginVersion = '0.2.5';
   }
   return cachedPluginVersion;
+}
+
+/**
+ * How long after an event Salesforce may still publish it. Hourly event logs are documented to take 3-6 hours
+ * "or longer"; daily logs are generated the day after, so an event early in the day can take well over 24 hours.
+ * Session traces have no documented figure. Anything newer than this is re-read by the next `--resume`.
+ */
+const HOUR_MS = 3_600_000;
+const DAILY_EVENT_LAG_MS = 48 * HOUR_MS;
+const HOURLY_EVENT_LAG_MS = 24 * HOUR_MS;
+const TRACE_LAG_MS = 24 * HOUR_MS;
+
+const SOURCE_LABEL: Partial<Record<MonitorSourceKind, string>> = {
+  events: 'Event logs',
+  traces: 'Session traces',
+};
+
+/**
+ * Where a resumed scan starts reading a source. A cursor from v0.2.7 or earlier may have passed late data, so
+ * it is rewound by the publication lag; `gap` describes anything older that is not re-read.
+ */
+function resolveResumeStart(
+  src: MonitorSourceKind,
+  cursor: SourceCursorState | undefined,
+  initialStart: string,
+  overlapMs: number
+): { start: string; gap?: string } {
+  const initialMs = Date.parse(initialStart);
+  if (!cursor?.completedThrough) return { start: cursor?.pendingStart ?? initialStart };
+  const throughMs = Date.parse(cursor.completedThrough);
+
+  if (cursor.lateDataSafe) {
+    // Prior failure or truncation: retry from the original pending lower bound!
+    if (cursor.pendingStart) return { start: cursor.pendingStart };
+    return { start: new Date(Math.max(initialMs, throughMs - overlapMs)).toISOString() };
+  }
+
+  const collectedMs = cursor.lastCollectedAt ? Date.parse(cursor.lastCollectedAt) : throughMs;
+  const lagMs = src === 'events' ? DAILY_EVENT_LAG_MS : TRACE_LAG_MS;
+  const rewoundMs = Math.min(
+    Math.min(throughMs, collectedMs) - lagMs - overlapMs,
+    cursor.pendingStart ? Date.parse(cursor.pendingStart) : Infinity
+  );
+  const start = new Date(Math.max(initialMs, rewoundMs)).toISOString();
+  return {
+    start,
+    ...(Date.parse(start) > initialMs
+      ? {
+          gap: `${SOURCE_LABEL[src] ?? src} from ${initialStart} to ${start} were scanned by an earlier plugin version that could skip late-published data, and are not re-read; run a separate --since/--until scan to check them`,
+        }
+      : {}),
+  };
 }
 
 function isSourceCleanForCursor(src: SourceCoverage): boolean {
@@ -447,6 +500,7 @@ export async function runLiveMonitorScan(
     let priorSources: Partial<Record<MonitorSourceKind, SourceCursorState>> = {};
     let priorRevisions: Record<string, IncidentRevisionEntry> = {};
     const sinceBySource: Partial<Record<MonitorSourceKind, string>> = {};
+    const lateDataGaps: string[] = [];
 
     if (options.stateDir) {
       const saved = loadMonitorState(options.stateDir, stateScope, Boolean(options.resume));
@@ -455,18 +509,9 @@ export async function runLiveMonitorScan(
         priorSources = saved.sources;
         priorRevisions = { ...saved.incidentRevisions };
         for (const src of requestedSources) {
-          const sc = saved.sources[src];
-          if (sc?.pendingStart) {
-            // Prior failure or truncation: retry from the original pending lower bound!
-            sinceBySource[src] = sc.pendingStart;
-          } else if (sc?.completedThrough) {
-            const overlapStart = new Date(
-              Math.max(Date.parse(saved.initialStart), Date.parse(sc.completedThrough) - overlapMs)
-            ).toISOString();
-            sinceBySource[src] = overlapStart;
-          } else {
-            sinceBySource[src] = saved.initialStart;
-          }
+          const { start, gap } = resolveResumeStart(src, saved.sources[src], saved.initialStart, overlapMs);
+          sinceBySource[src] = start;
+          if (gap) lateDataGaps.push(gap);
         }
       } else {
         for (const src of requestedSources) {
@@ -500,6 +545,20 @@ export async function runLiveMonitorScan(
       deadlineMs: options.deadlineMs,
     });
 
+    // Data newer than this may still be unpublished, so it is neither complete nor safe for a cursor to pass.
+    const settledMs = (src: MonitorSourceKind): number =>
+      now.getTime() -
+      (src === 'traces' ? TRACE_LAG_MS : live.eventsHourlyOnly ? HOURLY_EVENT_LAG_MS : DAILY_EVENT_LAG_MS);
+    for (const src of requestedSources) {
+      if (Date.parse(resolvedUntil) <= settledMs(src)) continue;
+      const from = new Date(Math.max(settledMs(src), Date.parse(sinceBySource[src]!))).toISOString();
+      lateDataGaps.push(
+        `${SOURCE_LABEL[src] ?? src} from ${from} onward may not be fully published yet; ${
+          options.stateDir ? 'the next --resume re-reads them' : 'scan this period again later to confirm it'
+        }`
+      );
+    }
+
     // Use earliest active source start for timeline filtering, and strict exclusive resolvedUntil!
     const earliestSince = requestedSources
       .map((s) => sinceBySource[s])
@@ -514,6 +573,7 @@ export async function runLiveMonitorScan(
         until: resolvedUntil,
         agent: options.agent,
         ignoreChannels: policy.ignoreChannels,
+        keepSessionHistory: Boolean(options.resume),
       }
     );
 
@@ -542,7 +602,7 @@ export async function runLiveMonitorScan(
       capabilities: live.capabilities,
       sourceCoverage: live.sourceCoverage,
       ruleCoverage: evalOut.ruleCoverage,
-      baseIncompleteReasons: [...live.incompleteReasons, ...windowGaps],
+      baseIncompleteReasons: [...live.incompleteReasons, ...windowGaps, ...lateDataGaps],
       selectedSessionRefs: live.selectedSessionRefs,
     });
 
@@ -614,23 +674,30 @@ export async function runLiveMonitorScan(
       result.riskReportPath = writeMarkdownOutput(options.riskReportPath, toMonitorRiskReport(result));
     }
 
-    // Fix 01 & 02: Advance per-source cursors monotonically ONLY up to `resolvedUntil`
+    // Fix 01 & 02: Advance per-source cursors monotonically ONLY up to `resolvedUntil`, never into the
+    // period whose telemetry may still be unpublished,
     // and ONLY for sources with clean (error-free, non-truncated, malformed-free) coverage.
     if (options.stateDir) {
       const nextSources: Partial<Record<MonitorSourceKind, SourceCursorState>> = { ...priorSources };
       const covBySource = new Map(live.sourceCoverage.map((c) => [c.source, c]));
       for (const src of requestedSources) {
-        const prev = priorSources[src] ?? {};
+        // A cursor from an earlier version is not trusted; this scan already restarted behind it.
+        const saved = priorSources[src];
+        const prev: SourceCursorState = saved?.lateDataSafe ? saved : {};
         const cov = covBySource.get(src);
         if (cov && isSourceCleanForCursor(cov)) {
           const prevThrough = prev.completedThrough;
-          const nextThrough =
-            prevThrough && Date.parse(prevThrough) > Date.parse(resolvedUntil)
-              ? prevThrough
-              : resolvedUntil;
+          const coveredMs = Math.max(
+            Date.parse(sinceBySource[src]!),
+            Math.min(Date.parse(resolvedUntil), settledMs(src))
+          );
           nextSources[src] = {
-            completedThrough: nextThrough,
+            completedThrough:
+              prevThrough && Date.parse(prevThrough) > coveredMs
+                ? prevThrough
+                : new Date(coveredMs).toISOString(),
             lastCollectedAt: now.toISOString(),
+            lateDataSafe: true,
           };
         } else {
           // Preserve original pendingStart so failed/truncated source is retried on next resume!
@@ -638,6 +705,7 @@ export async function runLiveMonitorScan(
             ...(prev.completedThrough ? { completedThrough: prev.completedThrough } : {}),
             pendingStart: prev.pendingStart ?? sinceBySource[src] ?? initialStart,
             ...(prev.lastCollectedAt ? { lastCollectedAt: prev.lastCollectedAt } : {}),
+            lateDataSafe: true,
           };
         }
       }
