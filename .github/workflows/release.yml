@@ -1,17 +1,42 @@
 name: Release to npm
 
+# Merging a version bump to main releases it: this workflow creates the vX.Y.Z tag and publishes to npm.
+# Merges that leave the version alone stop after the plan job.
+#
+# Keep this filename. The npm trusted publisher is tied to `release.yml`.
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Compare package.json with existing tags and npm
+        id: plan
+        run: node scripts/release-plan.ts
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.action != 'none'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,29 +45,53 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
-        run: npm --version
-
-      - name: Verify tag matches package.json version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
-            echo "Tag version ($TAG_VERSION) does not match package.json version ($PKG_VERSION)"
-            exit 1
-          fi
-
       - name: Install dependencies
         run: npm ci
 
       - name: Build & Run Unit Tests
         run: npm test
 
-      - name: Generate oclif manifest & inspect tarball
+      - name: Pack tarball
         run: |
-          npm run manifest
-          npm pack --dry-run
+          mkdir release
+          npm pack --pack-destination release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: release/*.tgz
+          if-no-files-found: error
+          overwrite: true
+
+  # Only this job can write tags or publish, so it runs no repository or dependency code.
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify npm supports OIDC Trusted Publishing (>= 11.5.1)
+        run: npm --version
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+
+      - name: Create annotated tag
+        if: needs.plan.outputs.action == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" \
+            -f tag="v$VERSION" -f message="Release v$VERSION" -f object="$GITHUB_SHA" -f type=commit --jq .sha)"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$TAG_SHA"
 
       - name: Publish to npm via OIDC Trusted Publishing
-        run: npm publish --provenance --access public
+        run: npm publish "./sf-plugin-agentsec-$VERSION.tgz" --provenance --access public
