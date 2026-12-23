@@ -677,7 +677,7 @@ Key sections:
   - `allowedOutputPaths`: map of `ActionName -> [dot.path, ...]` for `DYN-DATA-001` and `RT-EXPOSURE-001`
   - `policyClassifications`: map of `SObject.Field -> Classification`
   - `sensitiveFieldNames`: custom field names treated as sensitive by `DYN-DATA-001`, `RT-EXPOSURE-001`, and redaction
-- **`monitor` threshold block (optional):** tunes the reactive rules used by `monitor scan` and `monitor session`. Every value must be a whole number between 1 and the listed maximum.
+- **`monitor` threshold block (optional):** tunes the reactive rules used by `monitor scan`. `monitor session` reads no org event logs, so only `maxSameActionPerSession` and `maxActionsPerSession` apply there. Every value must be a whole number between 1 and the listed maximum.
 
   | Key | Default | Maximum | Effect |
   |---|---|---|---|
@@ -690,6 +690,8 @@ Key sections:
 
   - Unknown keys and invalid values are rejected with exit `2`. Because the config file is shared, this applies to every command that loads it, including `audit`.
   - Changing a threshold changes the policy digest, so an existing `--state-dir` can no longer be resumed. Start a fresh bounded scan (`--since`) in a new `--state-dir`.
+  - If the scanned event window is shorter than `apiWindowMinutes` or `loginWindowMinutes`, the affected rule can't see a full window. The scan then reports `INCOMPLETE` coverage and a `scan_window_shorter_than_rule_window` skip reason (exit `3` with `--fail-on-incomplete`). Keep `--since` at least as long as your longest window.
+  - The cron/systemd wrapper reads custom thresholds from the file named in `CONFIG_FILE`. The scheduled GitHub Actions template needs an added checkout step to see your `.agentsecrc.yaml`.
   - Windows longer than 60 minutes also lengthen the overlap that `--resume` re-reads, which uses more query and download budget.
   - Alert severity, incomplete-coverage handling, and scan budgets are set with the `monitor scan` flags `--alert-on`, `--fail-on-incomplete`, `--max-sessions`, and `--max-event-bytes`, not in this block.
   - *Note:* Static `ignoreRules`, inline Apex suppressions, and CI `--triage` waivers **never** suppress reactive runtime incidents.

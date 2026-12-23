@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import yaml from 'js-yaml';
 import { loadProjectConfig, parseAgentsecConfig } from '../lib/core/config.js';
 import { MONITOR_THRESHOLD_KEYS, MONITOR_THRESHOLD_SPECS } from '../lib/core/monitorThresholds.js';
-import { runOfflineMonitorScan } from '../lib/monitor/pipeline.js';
+import { runLiveMonitorScan, runOfflineMonitorScan } from '../lib/monitor/pipeline.js';
 import { computePolicyDigest, DEFAULT_MONITOR_POLICY, resolveMonitorPolicy } from '../lib/monitor/policy.js';
 
 const DEFAULTS = {
@@ -153,4 +153,78 @@ test('the commented monitor block in the config template is valid and matches th
   const text = fs.readFileSync(new URL('../templates/.agentsecrc.yaml', import.meta.url), 'utf8');
   const block = text.slice(text.indexOf('# monitor:')).replace(/^# ?/gm, '');
   assert.deepEqual(parseAgentsecConfig(yaml.load(block)).config.monitor, DEFAULTS);
+});
+
+const GAP = 'scan_window_shorter_than_rule_window';
+
+test('a scan window shorter than a rule window is reported as a coverage gap, not clean', () => {
+  withTmp((dir) => {
+    fs.writeFileSync(path.join(dir, 'export-manifest.json'), JSON.stringify({ complete: true }));
+    fs.writeFileSync(
+      path.join(dir, 'login.csv'),
+      [
+        'EVENT_TYPE,TIMESTAMP_DERIVED,REQUEST_ID,USER_ID,LOGIN_STATUS',
+        ...[1, 3, 5, 7, 9].map(
+          (h) => `Login,2026-12-20T0${h}:00:00.000Z,R${h},005GG0000007777,LOGIN_ERROR_INVALID_PASSWORD`
+        ),
+        'Login,2026-12-20T11:00:00.000Z,R11,005GG0000007777,LOGIN_NO_ERROR',
+      ].join('\n')
+    );
+    const scan = (monitor: Record<string, number>, since?: string, until?: string) => {
+      const res = runOfflineMonitorScan({
+        inputPath: dir,
+        sources: ['events'],
+        since,
+        until,
+        projectConfig: { monitor },
+        now: () => new Date('2026-12-20T12:00:00.000Z'),
+      });
+      const skips = (id: string) => res.coverage.rules.find((r) => r.ruleId === id)?.skipReasons[GAP];
+      return {
+        fired: res.incidents.some((i) => i.ruleId === 'RT-LOGIN-001'),
+        gaps: res.coverage.incompleteReasons.filter((r) => r.includes('scanned event window is shorter')).length,
+        complete: res.coverage.complete,
+        login: skips('RT-LOGIN-001'),
+        abuse: skips('RT-ABUSE-001'),
+      };
+    };
+    const until = '2026-12-20T12:00:00.000Z';
+    const none = { gaps: 0, login: undefined, abuse: undefined };
+    const loginGap = { fired: false, gaps: 1, complete: false, login: 1, abuse: undefined };
+    const day = { loginWindowMinutes: 1440 };
+
+    // Unbounded start and a window exactly as long as the rule window are both covered.
+    assert.deepEqual(scan(day), { fired: true, complete: true, ...none });
+    assert.deepEqual(scan(day, '2026-12-19T12:00:00.000Z', until), { fired: true, complete: true, ...none });
+    // The truncated scan misses the burst, so it must not read as clean, with or without an explicit end.
+    assert.deepEqual(scan(day, '2026-12-20T06:00:00.000Z', until), loginGap);
+    assert.deepEqual(scan(day, '2026-12-20T06:00:00.000Z'), loginGap);
+    assert.deepEqual(scan({ apiWindowMinutes: 1440 }, '2026-12-20T06:00:00.000Z', until), {
+      fired: false, gaps: 1, complete: false, login: undefined, abuse: 1,
+    });
+  });
+});
+
+test('live scans report short event windows only when events are requested', async () => {
+  const connection = {
+    instanceUrl: 'https://example.my.salesforce.com',
+    getApiVersion: () => '62.0',
+    query: async <T>() => ({ records: [] as T[], done: true }),
+    request: async <T>() => ({ data: [], done: true }) as T,
+  };
+  for (const [source, expected] of [['events', 2], ['traces', 0]] as const) {
+    const res = await runLiveMonitorScan({
+      connection: connection as unknown as Parameters<typeof runLiveMonitorScan>[0]['connection'],
+      orgScope: '00D000000000001',
+      since: '2026-12-20T06:00:00.000Z',
+      until: '2026-12-20T12:00:00.000Z',
+      sources: [source],
+      projectConfig: { monitor: { apiWindowMinutes: 720, loginWindowMinutes: 720 } },
+    });
+    assert.equal(res.coverage.rules.filter((r) => r.skipReasons[GAP] === 1).length, expected, source);
+    assert.equal(
+      res.coverage.incompleteReasons.filter((r) => r.includes('scanned event window is shorter')).length,
+      expected
+    );
+  }
 });

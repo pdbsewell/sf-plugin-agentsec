@@ -28,7 +28,7 @@ import {
   SourceCapability,
   SourceCoverage,
 } from './contracts.js';
-import { computePolicyDigest, MonitorPolicyOverrides, resolveMonitorPolicy } from './policy.js';
+import { computePolicyDigest, MonitorPolicy, MonitorPolicyOverrides, resolveMonitorPolicy } from './policy.js';
 import { createPseudonymizer, sha256Hex } from './privacy.js';
 import { toMonitorHtmlReport, toMonitorRiskReport } from './reports.js';
 import { evaluateMonitorRules } from './rules/index.js';
@@ -127,6 +127,37 @@ function buildSharedCoverage(params: {
     totalOrgEvents:
       params.reconstructed.orgApiEvents.length + params.reconstructed.orgLoginEvents.length,
   };
+}
+
+/**
+ * A rolling-window rule cannot see a full window of history when the scanned event range is shorter than
+ * that window, so a quiet result is not clean. Records a skip reason per affected rule and returns
+ * coverage gaps. An absent start means the range is unbounded, so no gap can be established.
+ */
+function recordShortEventWindowGaps(
+  ruleCoverage: MonitorCoverage['rules'],
+  policy: MonitorPolicy,
+  since: string | undefined,
+  until: string
+): string[] {
+  if (!since) return [];
+  const scannedMs = Date.parse(until) - Date.parse(since);
+  const reasons: string[] = [];
+  for (const [ruleId, key] of [
+    ['RT-ABUSE-001', 'apiWindowMinutes'],
+    ['RT-LOGIN-001', 'loginWindowMinutes'],
+  ] as const) {
+    if (scannedMs >= policy[key] * 60_000) continue;
+    const cov = ruleCoverage.find((r) => r.ruleId === ruleId);
+    if (cov) {
+      cov.skipReasons['scan_window_shorter_than_rule_window'] =
+        (cov.skipReasons['scan_window_shorter_than_rule_window'] ?? 0) + 1;
+    }
+    reasons.push(
+      `${ruleId} needs ${policy[key]} minute(s) of events (${key}) but the scanned event window is shorter; widen --since`
+    );
+  }
+  return reasons;
 }
 
 let cachedPluginVersion: string | undefined;
@@ -243,6 +274,10 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     }
   }
 
+  const hasEventFiles = imported.sourceCoverage.some((c) => c.source === 'events' && c.filesRead > 0);
+  const windowGaps = hasEventFiles
+    ? recordShortEventWindowGaps(evalOut.ruleCoverage, policy, options.since, options.until ?? now.toISOString())
+    : [];
   const coverage = buildSharedCoverage({
     ...(options.since || options.until
       ? { requestedWindow: { start: options.since, end: options.until } }
@@ -251,7 +286,7 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     capabilities: imported.capabilities,
     sourceCoverage: imported.sourceCoverage,
     ruleCoverage: evalOut.ruleCoverage,
-    baseIncompleteReasons: imported.incompleteReasons,
+    baseIncompleteReasons: [...imported.incompleteReasons, ...windowGaps],
   });
 
   const alertThresholdReached = evalOut.incidents.some(
@@ -498,13 +533,16 @@ export async function runLiveMonitorScan(
       }
     }
 
+    const windowGaps = allowedSources.has('events')
+      ? recordShortEventWindowGaps(evalOut.ruleCoverage, policy, sinceBySource.events, resolvedUntil)
+      : [];
     const coverage = buildSharedCoverage({
       requestedWindow: { start: earliestSince, end: resolvedUntil },
       reconstructed,
       capabilities: live.capabilities,
       sourceCoverage: live.sourceCoverage,
       ruleCoverage: evalOut.ruleCoverage,
-      baseIncompleteReasons: live.incompleteReasons,
+      baseIncompleteReasons: [...live.incompleteReasons, ...windowGaps],
       selectedSessionRefs: live.selectedSessionRefs,
     });
 

@@ -358,6 +358,18 @@ exit "\${MOCK_SF_EXIT:-0}"
     assert.equal(resumeRun.status, 0);
     assert.ok(fs.readFileSync(logFile, 'utf8').includes('--resume'));
 
+    assert.ok(!fs.readFileSync(logFile, 'utf8').includes('--config'));
+
+    // 4b. CONFIG_FILE is passed through as --config, and a missing file fails closed before calling sf
+    const configFile = path.join(dir, 'agentsec config.yaml');
+    const configEnv = { ...baseEnv, AGENTSEC_MONITOR_HMAC_KEY: 'test-key-32-bytes-long-value', CONFIG_FILE: configFile };
+    fs.rmSync(logFile);
+    assert.equal(spawnSync('bash', [scriptPath, 'my-org'], { env: configEnv }).status, 2);
+    assert.ok(!fs.existsSync(logFile));
+    fs.writeFileSync(configFile, 'monitor: {}\n');
+    assert.equal(spawnSync('bash', [scriptPath, 'my-org'], { env: configEnv }).status, 0);
+    assert.ok(fs.readFileSync(logFile, 'utf8').includes(`--config ${configFile}`));
+
     // 5. CLI startup failure (exit 1 WITHOUT manifest.json) -> converted to exit 2
     const startupFail = spawnSync('bash', [scriptPath, 'my-org'], {
       env: {
