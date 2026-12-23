@@ -38,7 +38,7 @@ env:
   SF_CLI_VERSION: "2.82.6"
   # Pin to a published release. Custom `monitor:` thresholds need >= 0.2.7 plus an added checkout step,
   # because this job does not check out the repository and so cannot see its .agentsecrc.yaml.
-  AGENTSEC_PLUGIN_VERSION: "0.2.7"
+  AGENTSEC_PLUGIN_VERSION: "0.2.8"
 
 jobs:
   reactive-monitor:

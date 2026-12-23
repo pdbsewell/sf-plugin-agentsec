@@ -1,6 +1,6 @@
 {
   "name": "sf-plugin-agentsec",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "description": "Salesforce CLI plugin for security auditing and CI/CD release gating of Agentforce implementations",
   "license": "Apache-2.0",
   "repository": {

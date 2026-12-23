@@ -1,6 +1,6 @@
 # `sf-plugin-agentsec` User Manual
 
-> **Version:** 0.2.7 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
+> **Version:** 0.2.8 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
 
 ---
 
