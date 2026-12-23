@@ -765,6 +765,8 @@ export interface LiveReadResult {
   capabilities: SourceCapability[];
   sourceCoverage: SourceCoverage[];
   incompleteReasons: string[];
+  /** True when event evidence came only from Hourly files, which publish much sooner than Daily files. */
+  eventsHourlyOnly?: boolean;
 }
 
 export interface LiveScanReaderOptions {
@@ -809,6 +811,7 @@ export async function readLiveTelemetry(
   const capabilities: SourceCapability[] = [];
   const sourceCoverage: SourceCoverage[] = [];
   const incompleteReasons: string[] = [];
+  let hourlyFilesRead = 0;
   const seenSourceIds = new Set<string>();
 
   const pushObs = (obs: MonitorObservation, cov: SourceCoverage): void => {
@@ -1039,22 +1042,26 @@ export async function readLiveTelemetry(
         ...(hasSequence ? ['Sequence'] : []),
       ];
       const targetTypes = options.eventTypes ?? [...MONITORED_EVENT_LOG_TYPES];
-      const whereParts = [`EventType IN ${soqlInList(targetTypes)}`];
-      if (eventSince) {
-        const sinceDay = new Date(Date.parse(eventSince) - 86_400_000).toISOString();
-        whereParts.push(`LogDate >= ${sinceDay}`);
-      }
-      whereParts.push(`LogDate <= ${until}`);
+      // LogDate is the start of the period a file covers, so look back by one period to reach `since`.
+      const whereFor = (periodMs: number): string =>
+        [
+          `EventType IN ${soqlInList(targetTypes)}`,
+          ...(eventSince
+            ? [`LogDate >= ${new Date(Date.parse(eventSince) - periodMs).toISOString()}`]
+            : []),
+          `LogDate <= ${until}`,
+        ].join(' AND ');
+      const dailyWhere = whereFor(86_400_000);
 
       const orderCols = hasSequence ? 'LogDate DESC, Sequence ASC' : 'LogDate DESC';
       // Salesforce EventLogFile defaults unfiltered queries to Daily-only; query Hourly & Daily separately when Interval exists.
       const intervalQueries = hasInterval
         ? [
-            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} AND Interval = 'Hourly' ORDER BY ${orderCols}`,
-            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} AND Interval = 'Daily' ORDER BY ${orderCols}`,
+            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereFor(3_600_000)} AND Interval = 'Hourly' ORDER BY ${orderCols}`,
+            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${dailyWhere} AND Interval = 'Daily' ORDER BY ${orderCols}`,
           ]
         : [
-            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${whereParts.join(' AND ')} ORDER BY ${orderCols}`,
+            `SELECT ${selectCols.join(', ')} FROM EventLogFile WHERE ${dailyWhere} ORDER BY ${orderCols}`,
           ];
 
       const mergedFileRecords: AnyRecord[] = [];
@@ -1165,6 +1172,7 @@ export async function readLiveTelemetry(
         }
         budget.bytesUsed += actualBytes;
         cov.filesRead += 1;
+        if (iv === 'hourly') hourlyFilesRead += 1;
         observedTypes.add(et);
 
         let headers: string[] = [];
@@ -1342,6 +1350,9 @@ export async function readLiveTelemetry(
     capabilities,
     sourceCoverage,
     incompleteReasons,
+    eventsHourlyOnly:
+      hourlyFilesRead > 0 &&
+      sourceCoverage.some((c) => c.source === 'events' && c.filesRead === hourlyFilesRead),
   };
 }
 
