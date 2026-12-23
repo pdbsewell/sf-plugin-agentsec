@@ -34,6 +34,8 @@ export interface TimelineFilterOptions {
   agent?: string;
   ignoreChannels?: string[];
   maxSessionEvents?: number;
+  /** Keep a session's activity from before `since`, so a session that spans two resumed scans is judged whole. */
+  keepSessionHistory?: boolean;
 }
 
 function inWindow(iso: string | undefined, sinceMs?: number, untilMs?: number): boolean {
@@ -100,7 +102,8 @@ export function reconstructTimelines(
   };
 
   for (const obs of observations) {
-    if (!inWindow(obs.eventTime, sinceMs, untilMs)) continue;
+    const lowerMs = options.keepSessionHistory && obs.sessionRef ? undefined : sinceMs;
+    if (!inWindow(obs.eventTime, lowerMs, untilMs)) continue;
     trackTime(obs.eventTime);
 
     if (obs.kind === 'api_event') {

@@ -229,7 +229,7 @@ sf agentsec monitor scan -o my-org --since 24h --sources traces,events \
 # 4. Run resumable scheduled scans with a persistent HMAC pseudonymization key
 export AGENTSEC_MONITOR_HMAC_KEY="<32+ char secret from your secret manager>"
 sf agentsec monitor scan -o my-org --since 24h --state-dir ~/.agentsec-monitor/state
-# Subsequent scheduled runs advance per-source cursors with safe overlap:
+# Subsequent scheduled runs re-read recent telemetry that Salesforce may have published late:
 sf agentsec monitor scan -o my-org --resume --state-dir ~/.agentsec-monitor/state
 
 # 5. Drill into a single session (accepts raw Salesforce Session ID or saved sess_<hex> reference)
@@ -466,7 +466,7 @@ Runs a read-only reactive security scan over either a local exported telemetry b
 | `--sources` | `traces,events` (live) / `traces,otel,events` (offline) | Comma-separated telemetry sources (`otel` is offline-export only) |
 | `--output-dir` | *(none)* | Directory to write `manifest.json`, `coverage.json`, `incidents.ndjson`, `evidence.ndjson`, and `report.html` (never overwrites a prior run) |
 | `--state-dir` | *(none)* | Private directory for resumable per-source cursors, bounded deduplication index, and crash-safe PID/host lock (requires `AGENTSEC_MONITOR_HMAC_KEY`) |
-| `--resume` | `false` | Resume from an existing compatible checkpoint in `--state-dir` using safe overlap windows |
+| `--resume` | `false` | Resume from an existing compatible checkpoint in `--state-dir` re-reading recent telemetry that may have been published late |
 | `--max-sessions` | `200` | Maximum historical sessions to inspect per live scan (budget exhaustion marks coverage incomplete) |
 | `--max-event-bytes` | `20971520` (20 MiB) | Maximum cumulative `EventLogFile` bytes to download per live scan |
 | `--project-dir` | `.` | Salesforce DX project root for `.agentsecrc` config discovery |
@@ -787,6 +787,11 @@ Recommended two-tier CI setup:
   - **Scoped HMAC pseudonymization (`AGENTSEC_MONITOR_HMAC_KEY`):** Identifiers are hashed with HMAC-SHA256 scoped by `(org, dataSpace, idType)`. Disposable scans generate an ephemeral in-memory key; stateful `--state-dir` / `--resume` scans require a persistent `AGENTSEC_MONITOR_HMAC_KEY` environment variable (never accepted as a CLI flag). Only the key's short fingerprint (`hmacKeyId`) is persisted, and key mismatches fail closed.
   - **Atomic publication & crash-safe locking:** Stateful monitor scans acquire a PID/host lock in `--state-dir`, write outputs to a private staging directory (`0700`/`0600`), atomically publish the run directory, and advance independent per-source cursors (`completedThrough` / `pendingStart`) only for sources that succeeded — so failed partitions are automatically retried without duplicate alerts.
   - **Key rotation, retention & backfill:** To rotate `AGENTSEC_MONITOR_HMAC_KEY`, archive or delete the old `--state-dir` and start a fresh bounded `--since` scan with the new key. To backfill an uncovered historical window, run a separate bounded scan with explicit `--since` and `--until` into a fresh `--output-dir`. Delete local monitor run/state directories according to your organization's telemetry retention policy.
+  - **Late-published telemetry:** Salesforce publishes event logs hours after the event: usually 3–6 hours for hourly files, and the following day for daily files. A scan therefore treats the last **48 hours** of event logs (**24 hours** if it read only hourly files) and the last **24 hours** of session traces as possibly unpublished. That period is reported as a coverage gap, and `--resume` cursors never move into it, so the next run re-reads it without repeating unchanged alerts. Consequences:
+    - A scan that runs up to the present is always `INCOMPLETE` (exit `3` with `--fail-on-incomplete`, even when it also raises an alert), so check `alertThresholdReached` as well. For a scan that can be complete, set `--until` at least 48 hours in the past. Orgs that keep event logs for only 24–48 hours may have no logs left for such a window; `--sources traces` with `--until` 24 hours back still works.
+    - Resumed scans read more data than their schedule interval. Raise `--max-sessions` or `--max-event-bytes` if they report a budget cap.
+    - Data that arrives later than these periods is not picked up by `--resume`. Use a bounded `--since`/`--until` scan after a known Salesforce delay or outage.
+    - A `--state-dir` from v0.2.7 or earlier still resumes. Its first run steps back by the same periods and reports any older range that it does not re-read, because the earlier version could have skipped late data there.
   - **Quota & budget handling:** Keep `--max-sessions` and `--max-event-bytes` bounded for scheduled runs and align schedule cadence with your org's Data 360 query credit budget and `EventLogFile` retention. If a scan hits a row, byte, or session cap, coverage is marked `INCOMPLETE` (exit `3` with `--fail-on-incomplete`) and cursors for truncated sources do not advance past uncovered intervals — narrow `--since` or split by `--agent` / `--sources` rather than raising caps blindly.
   - **Schema changes & plugin upgrades:** If Salesforce changes STDM DMO columns or `EventLogFile` headers, `monitor discover` surfaces the exact schema status (`unsupported` / `inaccessible`) and `monitor scan` marks affected rules as skipped rather than clean. When upgrading the plugin across incompatible state fingerprints or scope changes (for example, upgrading from `v0.2.5` to `v0.2.6`, which adds `RT-LOGIN-001` defaults to the policy digest), preserve prior run directories for offline `monitor report` and start a fresh bounded scan (`--since`) in a new `--state-dir`.
   - **Rollback procedure:** To roll back a scheduled monitor, pause the scheduler/workflow, keep restricted `--state-dir` and run artifacts according to your retention policy, pin the previous `sf-plugin-agentsec` version (`sf plugins install sf-plugin-agentsec@<prev-version>`), and resume with compatible state (or run a bounded `--since`/`--until` backfill into a fresh `--output-dir` if the state schema changed). Existing `audit`, `sweep`, `test`, and `gate` workflows are completely unaffected.
@@ -814,7 +819,7 @@ Recommended two-tier CI setup:
 - **Unsigned plugin prompt in CI:** Add `"sf-plugin-agentsec"` to `~/.config/sf/unsignedPluginAllowList.json` before running `sf plugins install sf-plugin-agentsec`.
 - **`ExplicitOrgRequired` on `monitor` commands (exit `2`):** Live `monitor discover`, `monitor scan`, and `monitor session` never silently fall back to the Salesforce CLI default org. Pass `-o <org-alias>` explicitly.
 - **`MissingPersistentHmacKey` / `StateKeyMismatch` (exit `2`):** Stateful monitor scans (`--state-dir` / `--resume`) require `AGENTSEC_MONITOR_HMAC_KEY` in the environment. If you rotated the key or changed scope/policy, start a fresh bounded scan in a new `--state-dir`.
-- **`monitor scan` reports `INCOMPLETE` coverage (exit `3` with `--fail-on-incomplete`):** Check `coverage.incompleteReasons` in the output or run `sf agentsec monitor discover -o <org>`. Common causes are missing Data 360 STDM permissions, non-Shield `EventLogFile` publication lag (~14–15h), or hitting `--max-sessions` / `--max-event-bytes` budgets.
+- **`monitor scan` reports `INCOMPLETE` coverage (exit `3` with `--fail-on-incomplete`):** Check `coverage.incompleteReasons` in the output or run `sf agentsec monitor discover -o <org>`. Common causes are missing Data 360 STDM permissions, recent telemetry that Salesforce may not have published yet (see *Late-published telemetry* in Section 9), or hitting `--max-sessions` / `--max-event-bytes` budgets.
 
 ---
 

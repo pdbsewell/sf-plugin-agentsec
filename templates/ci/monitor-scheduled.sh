@@ -114,7 +114,12 @@ case "$RC" in
     fi
     ;;
   3)
-    echo "Monitor scan incomplete (coverage gap or budget cap reached). Review: ${RUN_DIR}/coverage.json" >&2
+    # Exit 3 outranks exit 1, and a scan up to "now" is always incomplete because recent telemetry may be
+    # unpublished, so say explicitly when the scan also raised an alert.
+    if grep -q '"alertThresholdReached": *true' "${RUN_DIR}/manifest.json" 2>/dev/null; then
+      echo "ALERT: monitor scan reached '${ALERT_ON}' (coverage is also incomplete). Review: ${RUN_DIR}/risk-report.md" >&2
+    fi
+    echo "Monitor scan incomplete (recent telemetry may be unpublished, or a coverage gap or budget cap was reached). Review: ${RUN_DIR}/coverage.json" >&2
     ;;
   *)
     echo "Monitor scan failed (exit ${RC}). Check permissions, state compatibility, or lock status." >&2

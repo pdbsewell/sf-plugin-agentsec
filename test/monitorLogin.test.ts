@@ -319,7 +319,7 @@ for arg in "$@"; do
 done
 if [[ "\${MOCK_WRITE_MANIFEST:-0}" == "1" && -n "$OUT_DIR" ]]; then
   mkdir -p "$OUT_DIR"
-  printf '{"schemaVersion":"1.0"}\\n' > "$OUT_DIR/manifest.json"
+  printf '{\n  "alertThresholdReached": %s\n}\\n' "\${MOCK_ALERT:-false}" > "$OUT_DIR/manifest.json"
 fi
 exit "\${MOCK_SF_EXIT:-0}"
 `,
@@ -391,6 +391,22 @@ exit "\${MOCK_SF_EXIT:-0}"
       },
     });
     assert.equal(alertRun.status, 1);
+
+    // 7. Incomplete coverage (exit 3) must not hide an alert raised by the same scan
+    for (const alert of ['true', 'false']) {
+      const incomplete = spawnSync('bash', [scriptPath, 'my-org'], {
+        encoding: 'utf8',
+        env: {
+          ...baseEnv,
+          AGENTSEC_MONITOR_HMAC_KEY: 'test-key-32-bytes-long-value',
+          MOCK_SF_EXIT: '3',
+          MOCK_WRITE_MANIFEST: '1',
+          MOCK_ALERT: alert,
+        },
+      });
+      assert.equal(incomplete.status, 3);
+      assert.equal(incomplete.stderr.includes('ALERT:'), alert === 'true');
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
