@@ -152,7 +152,9 @@ export interface ApiEventObservation extends BaseObservation {
 export interface LoginEventObservation extends BaseObservation {
   kind: 'login_event';
   eventType: string;
+  /** Strictly allowlisted uppercase status code (or 'UNKNOWN'). */
   status: string;
+  outcome: 'success' | 'failure' | 'challenge' | 'other' | 'unknown';
   isFailure: boolean;
   isChallenge: boolean;
   rowIndex: number;

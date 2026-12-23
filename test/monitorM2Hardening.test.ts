@@ -120,7 +120,26 @@ test('M2-02: failing traces retains pendingStart across retries while events adv
           if (tracesFail) throw new Error('TIMEOUT: transient Data Cloud error');
           return { records: [] as T[], done: true };
         }
+        if (soql.includes('FROM EventLogFile')) {
+          return {
+            records: [
+              {
+                Id: '0AT000000000001',
+                EventType: 'Login',
+                LogDate: '2026-12-18T00:00:00.000Z',
+                Interval: 'Hourly',
+                Sequence: 1,
+                LogFile: '/services/data/v66.0/sobjects/EventLogFile/0AT000000000001/LogFile',
+                LogFileLength: 128,
+              },
+            ] as T[],
+            done: true,
+          };
+        }
         return { records: [] as T[], done: true };
+      },
+      async request<T>() {
+        return 'EVENT_TYPE,TIMESTAMP_DERIVED,USER_ID,LOGIN_STATUS\nLogin,2026-12-18T02:00:00.000Z,005AA0000001111,LOGIN_NO_ERROR\n' as T;
       },
     });
 

@@ -15,6 +15,7 @@ import {
   ApiEventObservation,
   EvidenceProjection,
   GuardrailObservation,
+  LoginEventObservation,
   MessageObservation,
   MonitorDetection,
   RuleCoverage,
@@ -61,7 +62,8 @@ function addSkip(cov: RuleCoverage, reason: string): void {
 export function evaluateMonitorRules(
   timelines: SessionTimeline[],
   orgApiEvents: ApiEventObservation[],
-  policy: MonitorPolicy
+  policy: MonitorPolicy,
+  orgLoginEvents: LoginEventObservation[] = []
 ): RuleEvaluationOutput {
   const incidents: MonitorDetection[] = [];
   const evidence: EvidenceProjection[] = [];
@@ -110,6 +112,16 @@ export function evaluateMonitorRules(
     ruleVersion: '1.0',
     requiredEvidence: ['action_steps', 'api_events'],
     eligible: timelines.length + (orgApiEvents.length > 0 ? 1 : 0),
+    evaluated: 0,
+    skipped: 0,
+    findings: 0,
+    skipReasons: {},
+  };
+  const covLogin: RuleCoverage = {
+    ruleId: 'RT-LOGIN-001',
+    ruleVersion: '1.0',
+    requiredEvidence: ['login_events'],
+    eligible: orgLoginEvents.length > 0 ? 1 : 0,
     evaluated: 0,
     skipped: 0,
     findings: 0,
@@ -529,6 +541,215 @@ export function evaluateMonitorRules(
     }
   }
 
+  // --------------------------------------------------------------------------
+  // 5. RT-LOGIN-001 (org scope): Failed login burst followed by success per actor
+  // --------------------------------------------------------------------------
+  if (orgLoginEvents.length > 0) {
+    // Track per-row diagnostics honestly, deduplicate across overlapping exports/files,
+    // require strict temporal precedence (failMs < successMs), and scan in O(n) after sorting.
+    const seenWithRequest = new Set<string>();
+    const seenCrossFileNoReq = new Map<string, string>(); // key -> first fileId
+    const byScopedActor = new Map<
+      string,
+      Array<{ obs: LoginEventObservation; tsMs: number; outcome: 'success' | 'failure' }>
+    >();
+    let evaluableRows = 0;
+
+    for (const ev of orgLoginEvents) {
+      if (/^logout$/i.test(ev.eventType)) {
+        covLogin.skipReasons['logout_excluded'] = (covLogin.skipReasons['logout_excluded'] ?? 0) + 1;
+        continue;
+      }
+      if (!ev.actorRef) {
+        covLogin.skipReasons['missing_actor'] = (covLogin.skipReasons['missing_actor'] ?? 0) + 1;
+        continue;
+      }
+      if (!ev.eventTime) {
+        covLogin.skipReasons['invalid_timestamp'] =
+          (covLogin.skipReasons['invalid_timestamp'] ?? 0) + 1;
+        continue;
+      }
+      if (ev.timePrecision === 'day') {
+        covLogin.skipReasons['day_precision_timestamp'] =
+          (covLogin.skipReasons['day_precision_timestamp'] ?? 0) + 1;
+        continue;
+      }
+      const tsMs = Date.parse(ev.eventTime);
+      if (Number.isNaN(tsMs)) {
+        covLogin.skipReasons['invalid_timestamp'] =
+          (covLogin.skipReasons['invalid_timestamp'] ?? 0) + 1;
+        continue;
+      }
+
+      // Normalize outcome from explicit field (falling back safely if constructed directly in tests)
+      const normStatus = (ev.status || 'UNKNOWN').trim().toUpperCase();
+      const outcome =
+        ev.outcome ??
+        (ev.isFailure
+          ? 'failure'
+          : ev.isChallenge
+            ? 'challenge'
+            : /^LOGIN_NO_ERROR$|^SUCCESS$|^OK$/.test(normStatus)
+              ? 'success'
+              : 'unknown');
+
+      if (outcome === 'challenge') {
+        covLogin.skipReasons['challenge_excluded'] =
+          (covLogin.skipReasons['challenge_excluded'] ?? 0) + 1;
+        continue;
+      }
+      if (outcome === 'other') {
+        covLogin.skipReasons['other_status_excluded'] =
+          (covLogin.skipReasons['other_status_excluded'] ?? 0) + 1;
+        continue;
+      }
+      if (outcome === 'unknown') {
+        covLogin.skipReasons['unknown_status'] = (covLogin.skipReasons['unknown_status'] ?? 0) + 1;
+        continue;
+      }
+
+      // Deduplicate overlapping deliveries:
+      // 1) When requestRef is present: deduplicate by (orgScope, dataSpace, actorRef, requestRef, eventTime, normStatus)
+      // 2) When requestRef is absent: deduplicate across DIFFERENT fileIds by (orgScope, dataSpace, actorRef, eventTime, normStatus)
+      //    while preserving distinct rows within the same file via sourceId.
+      const canonicalTs = new Date(tsMs).toISOString();
+      if (ev.requestRef) {
+        const dedupKey = `${ev.orgScope}|${ev.dataSpace}|${ev.actorRef}|${ev.requestRef}|${canonicalTs}|${normStatus}`;
+        if (seenWithRequest.has(dedupKey)) {
+          covLogin.skipReasons['duplicate_delivery'] =
+            (covLogin.skipReasons['duplicate_delivery'] ?? 0) + 1;
+          continue;
+        }
+        seenWithRequest.add(dedupKey);
+      } else {
+        const crossFileKey = `${ev.orgScope}|${ev.dataSpace}|${ev.actorRef}|${canonicalTs}|${normStatus}`;
+        const firstFile = seenCrossFileNoReq.get(crossFileKey);
+        if (firstFile && firstFile !== ev.fileId) {
+          covLogin.skipReasons['duplicate_delivery'] =
+            (covLogin.skipReasons['duplicate_delivery'] ?? 0) + 1;
+          continue;
+        }
+        if (!firstFile) seenCrossFileNoReq.set(crossFileKey, ev.fileId);
+      }
+
+      evaluableRows += 1;
+      const scopeKey = `${ev.orgScope}|${ev.dataSpace}|${ev.actorRef}`;
+      const list = byScopedActor.get(scopeKey) ?? [];
+      list.push({ obs: ev, tsMs, outcome });
+      byScopedActor.set(scopeKey, list);
+    }
+
+    if (evaluableRows === 0) {
+      addSkip(covLogin, 'no_evaluable_login_events');
+    } else {
+      covLogin.evaluated += 1;
+      const windowMs = policy.loginWindowMinutes * 60 * 1000;
+      const minFailures = policy.maxFailedLoginsBeforeSuccess;
+
+      for (const entries of byScopedActor.values()) {
+        // Sort strictly by parsed timestamp, then sourceId (never manufacturing failure-before-success)
+        entries.sort((a, b) => {
+          if (a.tsMs !== b.tsMs) return a.tsMs - b.tsMs;
+          return a.obs.sourceId.localeCompare(b.obs.sourceId);
+        });
+
+        // Sliding window over failures with O(1) amortized head pointer advancement
+        let recentFailures: Array<{ obs: LoginEventObservation; tsMs: number }> = [];
+        let head = 0;
+
+        let idx = 0;
+        while (idx < entries.length) {
+          const groupTs = entries[idx].tsMs;
+          const groupSuccesses: LoginEventObservation[] = [];
+          const groupFailures: Array<{ obs: LoginEventObservation; tsMs: number }> = [];
+
+          while (idx < entries.length && entries[idx].tsMs === groupTs) {
+            if (entries[idx].outcome === 'success') {
+              groupSuccesses.push(entries[idx].obs);
+            } else {
+              groupFailures.push({ obs: entries[idx].obs, tsMs: entries[idx].tsMs });
+            }
+            idx += 1;
+          }
+
+          // Advance head to drop failures outside the rolling window
+          while (head < recentFailures.length && groupTs - recentFailures[head].tsMs > windowMs) {
+            head += 1;
+          }
+
+          // Evaluate successes ONLY against strictly earlier failures (tsMs < groupTs)
+          if (groupSuccesses.length > 0) {
+            const activeFailCount = recentFailures.length - head;
+            if (activeFailCount >= minFailures) {
+              const firstFail = recentFailures[head].obs;
+              const successEv = groupSuccesses[0];
+              const actorRef = successEv.actorRef!;
+              const evIds = [firstFail, successEv].map((e) =>
+                pushEvidence({
+                  sourceId: e.sourceId,
+                  sourceKind: 'events',
+                  eventTime: e.eventTime,
+                  actorRef,
+                  category: e.eventType,
+                  details: {
+                    eventType: e.eventType,
+                    status: e.status,
+                    outcome: e.outcome,
+                    isFailure: e.isFailure,
+                    failedCountInWindow: activeFailCount,
+                    windowMinutes: policy.loginWindowMinutes,
+                  },
+                })
+              );
+              incidents.push({
+                id: makeIncidentId(
+                  'RT-LOGIN-001',
+                  `org_login:${successEv.orgScope}:${successEv.dataSpace}:${actorRef}:${successEv.eventTime ?? ''}`
+                ),
+                ruleId: 'RT-LOGIN-001',
+                ruleVersion: '1.0',
+                relatedAuditRules: ['ORG-A1', 'ORG-B3'],
+                title: `Failed login burst followed by success: ${activeFailCount} failures then login by actor ${actorRef} within ${policy.loginWindowMinutes}m`,
+                severity: 'high',
+                confidence: 'medium',
+                controlResponse: 'allowed',
+                execution: 'succeeded',
+                impact: 'unknown',
+                scope: 'org',
+                orgScope: successEv.orgScope,
+                dataSpace: successEv.dataSpace,
+                actorRef,
+                firstSeen: firstFail.eventTime,
+                lastSeen: successEv.eventTime,
+                observed: `Observed ${activeFailCount} distinct failed Login event(s) strictly preceding a successful login ('${successEv.status}') for pseudonymous actor '${actorRef}' within ${policy.loginWindowMinutes} minute(s) (threshold: ${minFailures}).`,
+                expected: `Repeated authentication failures (>= ${minFailures} within ${policy.loginWindowMinutes}m) should not culminate in a successful login without review.`,
+                uncertainty:
+                  'Org-level Login events are not attributed to an Agentforce session and cannot distinguish credential stuffing from a user recovering from forgotten credentials without IP/device corroboration.',
+                alternatives: [
+                  'Legitimate user or integration recovering after a password rotation, expired credential, or typo burst.',
+                ],
+                evidenceIds: evIds,
+                remediation:
+                  'Review LoginHistory for this actor during the flagged UTC window, verify source IP/location and MFA completion, and reset credentials or tighten Login IP Ranges / session policies if unauthorized.',
+              });
+              covLogin.findings += 1;
+            }
+            // Reset failure buffer after any successful login so a subsequent normal login does not re-trigger
+            recentFailures = [];
+            head = 0;
+          }
+
+          // Enqueue failures from this timestamp group for strictly later successes
+          if (groupFailures.length > 0) {
+            for (const f of groupFailures) {
+              recentFailures.push(f);
+            }
+          }
+        }
+      }
+    }
+  }
+
   // Sort deterministically by severity (desc), confidence (desc), then ID
   const confRank = { high: 3, medium: 2, low: 1 };
   incidents.sort((a, b) => {
@@ -539,7 +760,7 @@ export function evaluateMonitorRules(
     return a.id.localeCompare(b.id);
   });
 
-  const ruleCoverage = [covExposure, covInj, covRetry, covAbuse];
+  const ruleCoverage = [covExposure, covInj, covRetry, covAbuse, covLogin];
   return {
     incidents,
     evidence,

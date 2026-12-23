@@ -231,7 +231,7 @@ interface PlainEnglishRuleCopy {
   whyItMatters: string;
   example: string;
   benignAlternative: string;
-  howToInvestigate: (sessionRef?: string) => string;
+  howToInvestigate: (sessionRef?: string, window?: { firstSeen?: string; lastSeen?: string }) => string;
   developerFix: string;
 }
 
@@ -278,6 +278,25 @@ const PLAIN_ENGLISH_RULES: Record<string, PlainEnglishRuleCopy> = {
     developerFix:
       'Protect sensitive or data-changing actions with enforceable system preconditions (`available when` guards in AgentScript) rather than relying on written instructions alone, keep Einstein Trust Layer prompt defense enabled, and generate a regression test with `sf agentsec monitor regression` so this pattern stays blocked.',
   },
+  'RT-LOGIN-001': {
+    whyItMatters:
+      'An account experienced a burst of failed login attempts immediately followed by a successful login. This pattern is a classic indicator of credential stuffing, brute-force password guessing, or a compromised integration credential.',
+    example:
+      'For example, an attacker trying a list of leaked passwords against a Salesforce user or integration account until one succeeds.',
+    benignAlternative:
+      'It can also be a legitimate user who mistyped their password several times or an integration retrying with a stale token right before a credential rotation completed.',
+    howToInvestigate: (_sessionRef, window) => {
+      const range =
+        window?.firstSeen && window?.lastSeen
+          ? ` (${window.firstSeen} to ${window.lastSeen} UTC)`
+          : window?.lastSeen
+            ? ` (around ${window.lastSeen} UTC)`
+            : '';
+      return `Check Salesforce Login History for the flagged UTC window${range} to inspect source IP, geolocation, client application, and whether MFA succeeded.`;
+    },
+    developerFix:
+      'Enforce MFA and strict Login IP Ranges / Transaction Security policies on human and integration profiles, and rotate credentials immediately if the successful login cannot be verified as legitimate.',
+  },
   'RT-EXPOSURE-001': {
     whyItMatters:
       'A backend action pulled sensitive information (such as personal details, contact info, or credentials) that is not on the approved list for this agent. Even if the agent did not repeat that data directly to the user, loading unnecessary sensitive fields into the AI’s workspace raises the risk of accidental leaks.',
@@ -294,12 +313,14 @@ const PLAIN_ENGLISH_RULES: Record<string, PlainEnglishRuleCopy> = {
   },
 };
 
-function plainControlStatus(control: string): string {
+function plainControlStatus(control: string, ruleId?: string): string {
   switch (control) {
     case 'blocked':
       return 'Yes — blocked by a safety guardrail';
     case 'allowed':
-      return 'No — the action was allowed to run';
+      return ruleId === 'RT-LOGIN-001'
+        ? 'No — login succeeded after repeated authentication failures'
+        : 'No — the action was allowed to run';
     default:
       return 'Unclear from the available logs';
   }
@@ -362,14 +383,21 @@ export function toMonitorRiskReport(result: MonitorScanResult): string {
     lines.push(
       `- **Agent / Scope:** ${inc.agentName ? `\`${inc.agentName}\`` : 'Org-wide (not tied to a single agent)'}${inc.sessionRef ? ` | **Session Ref:** \`${inc.sessionRef}\`` : ''}`
     );
-    lines.push(`- **Was It Blocked?** ${plainControlStatus(inc.controlResponse)}`);
+    if (inc.firstSeen || inc.lastSeen) {
+      lines.push(
+        `- **Observed Window (UTC):** \`${inc.firstSeen ?? 'unknown'}\` to \`${inc.lastSeen ?? 'unknown'}\``
+      );
+    }
+    lines.push(`- **Was It Blocked?** ${plainControlStatus(inc.controlResponse, inc.ruleId)}`);
     lines.push(`- **Did Real Data Change?** ${plainImpactStatus(inc.impact)}`);
     lines.push(`- **What Happened:** ${inc.observed}`);
     if (plain) {
       lines.push(`- **Why This Matters:** ${plain.whyItMatters}`);
       lines.push(`- **Example Scenario:** ${plain.example}`);
       lines.push(`- **Could This Be Harmless?** ${plain.benignAlternative}`);
-      lines.push(`- **How To Investigate:** ${plain.howToInvestigate(inc.sessionRef)}`);
+      lines.push(
+        `- **How To Investigate:** ${plain.howToInvestigate(inc.sessionRef, { firstSeen: inc.firstSeen, lastSeen: inc.lastSeen })}`
+      );
       lines.push(`- **What Developers Should Fix:** ${plain.developerFix}`);
     } else {
       lines.push(`- **Why This Matters:** ${inc.uncertainty}`);

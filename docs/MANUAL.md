@@ -1,6 +1,6 @@
 # `sf-plugin-agentsec` User Manual
 
-> **Version:** 0.2.5 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
+> **Version:** 0.2.6 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
 
 ---
 
@@ -468,7 +468,7 @@ Runs a read-only reactive security scan over either a local exported telemetry b
 | `--state-dir` | *(none)* | Private directory for resumable per-source cursors, bounded deduplication index, and crash-safe PID/host lock (requires `AGENTSEC_MONITOR_HMAC_KEY`) |
 | `--resume` | `false` | Resume from an existing compatible checkpoint in `--state-dir` using safe overlap windows |
 | `--max-sessions` | `200` | Maximum historical sessions to inspect per live scan (budget exhaustion marks coverage incomplete) |
-| `--max-event-bytes` | `26214400` (25 MB) | Maximum cumulative `EventLogFile` bytes to download per live scan |
+| `--max-event-bytes` | `20971520` (20 MiB) | Maximum cumulative `EventLogFile` bytes to download per live scan |
 | `--project-dir` | `.` | Salesforce DX project root for `.agentsecrc` config discovery |
 | `--config` | *(auto)* | Explicit `.agentsecrc` config file |
 | `--alert-on` | `"high"` | Minimum incident severity that sets `alertThresholdReached` / exit code `1` (`critical`, `high`, `medium`, `low`, `info`) |
@@ -568,7 +568,7 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 
 ## 5. Security Rule Catalog
 
-`sf-plugin-agentsec` ships with **50 deterministic rules** across 9 security domains:
+`sf-plugin-agentsec` ships with **51 deterministic rules** across 9 security domains:
 
 ### AgentScript (`.agent`)
 | Rule ID | Summary |
@@ -655,6 +655,7 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | `RT-INJ-001` | Einstein Trust Layer guardrail or prompt-defense trigger observed in historical session telemetry (distinguishes blocked attempts from subsequent action execution) |
 | `RT-RETRY-001` | Repeated distinct invocations of a protected action within a session exceeding the configured retry policy (excludes duplicate log delivery and separates repeated execution from verified duplicate commits) |
 | `RT-ABUSE-001` | High-volume API request bursts (`EventLogFile` `ApiTotalUsage` / API feeds, kept strictly separate from Login/Logout and Apex/Flow logs) or action-invocation bursts exceeding configured rolling-window thresholds |
+| `RT-LOGIN-001` | Org-level burst of distinct failed `Login` events strictly preceding a successful login for the same scoped account within the rolling window (defaults: `5` failures within `15` minutes; excludes duplicate deliveries, `Logout`, MFA/passkey challenges, unknown/day-precision rows, and normal recovery below threshold) |
 
 ---
 
@@ -745,8 +746,11 @@ Expired or malformed waivers are automatically surfaced in `readiness.warnings` 
 
 Ready-to-use pipeline templates are bundled in the repository:
 
-- **GitHub Actions:** [templates/ci/github-actions-agentsec.yml](../templates/ci/github-actions-agentsec.yml)
-- **GitLab CI:** [templates/ci/gitlab-ci-agentsec.yml](../templates/ci/gitlab-ci-agentsec.yml)
+- **GitHub Actions (PR & Staging Gate):** [templates/ci/github-actions-agentsec.yml](../templates/ci/github-actions-agentsec.yml)
+- **GitLab CI (PR & Staging Gate):** [templates/ci/gitlab-ci-agentsec.yml](../templates/ci/gitlab-ci-agentsec.yml)
+- **Scheduled Reactive Monitor (GitHub Actions):** [templates/ci/github-actions-monitor-scheduled.yml](../templates/ci/github-actions-monitor-scheduled.yml)
+- **Scheduled Reactive Monitor (Cron / Systemd Wrapper):** [templates/ci/monitor-scheduled.sh](../templates/ci/monitor-scheduled.sh)
+- **One-Shot Read-Only Production Pilot Check:** [templates/prod-pilot-check.sh](../templates/prod-pilot-check.sh)
 
 Recommended two-tier CI setup:
 1. **On every PR:** Run `sf agentsec audit --format sarif --output-dir .agentsec/audit` with `AGENTSEC_POLICY_FILE` set. Upload `agentsec.sarif` to Code Scanning.
@@ -767,6 +771,9 @@ Recommended two-tier CI setup:
   - **Scoped HMAC pseudonymization (`AGENTSEC_MONITOR_HMAC_KEY`):** Identifiers are hashed with HMAC-SHA256 scoped by `(org, dataSpace, idType)`. Disposable scans generate an ephemeral in-memory key; stateful `--state-dir` / `--resume` scans require a persistent `AGENTSEC_MONITOR_HMAC_KEY` environment variable (never accepted as a CLI flag). Only the key's short fingerprint (`hmacKeyId`) is persisted, and key mismatches fail closed.
   - **Atomic publication & crash-safe locking:** Stateful monitor scans acquire a PID/host lock in `--state-dir`, write outputs to a private staging directory (`0700`/`0600`), atomically publish the run directory, and advance independent per-source cursors (`completedThrough` / `pendingStart`) only for sources that succeeded — so failed partitions are automatically retried without duplicate alerts.
   - **Key rotation, retention & backfill:** To rotate `AGENTSEC_MONITOR_HMAC_KEY`, archive or delete the old `--state-dir` and start a fresh bounded `--since` scan with the new key. To backfill an uncovered historical window, run a separate bounded scan with explicit `--since` and `--until` into a fresh `--output-dir`. Delete local monitor run/state directories according to your organization's telemetry retention policy.
+  - **Quota & budget handling:** Keep `--max-sessions` and `--max-event-bytes` bounded for scheduled runs and align schedule cadence with your org's Data 360 query credit budget and `EventLogFile` retention. If a scan hits a row, byte, or session cap, coverage is marked `INCOMPLETE` (exit `3` with `--fail-on-incomplete`) and cursors for truncated sources do not advance past uncovered intervals — narrow `--since` or split by `--agent` / `--sources` rather than raising caps blindly.
+  - **Schema changes & plugin upgrades:** If Salesforce changes STDM DMO columns or `EventLogFile` headers, `monitor discover` surfaces the exact schema status (`unsupported` / `inaccessible`) and `monitor scan` marks affected rules as skipped rather than clean. When upgrading the plugin across incompatible state fingerprints or scope changes (for example, upgrading from `v0.2.5` to `v0.2.6`, which adds `RT-LOGIN-001` defaults to the policy digest), preserve prior run directories for offline `monitor report` and start a fresh bounded scan (`--since`) in a new `--state-dir`.
+  - **Rollback procedure:** To roll back a scheduled monitor, pause the scheduler/workflow, keep restricted `--state-dir` and run artifacts according to your retention policy, pin the previous `sf-plugin-agentsec` version (`sf plugins install sf-plugin-agentsec@<prev-version>`), and resume with compatible state (or run a bounded `--since`/`--until` backfill into a fresh `--output-dir` if the state schema changed). Existing `audit`, `sweep`, `test`, and `gate` workflows are completely unaffected.
 
 ### Exit Codes
 

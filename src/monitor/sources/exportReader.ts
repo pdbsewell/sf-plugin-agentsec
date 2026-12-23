@@ -44,7 +44,9 @@ import {
   sha256Hex,
 } from '../privacy.js';
 import {
+  canonicalizeActorIdentifier,
   classifyEventLogType,
+  classifyLoginStatus,
   validateEventLogHeaders,
 } from './eventRegistry.js';
 
@@ -203,9 +205,9 @@ function readJsonFileSafe(filePath: string, rootDir: string): unknown {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
+  } catch {
     throw usageError(
-      `Malformed JSON in monitor input '${path.basename(filePath)}': ${err instanceof Error ? err.message : String(err)}`,
+      'Malformed JSON in monitor input file (JSON_PARSE_ERROR).',
       'InvalidMonitorInput'
     );
   }
@@ -283,8 +285,13 @@ export function readMonitorExports(
     );
   }
 
-  const orgScope = options.orgScopeOverride ?? exportManifest?.orgScope ?? 'offline-export';
-  const dataSpace = options.dataSpaceOverride ?? exportManifest?.dataSpace ?? 'default';
+  const rawOrgScope = options.orgScopeOverride ?? exportManifest?.orgScope ?? 'offline-export';
+  const orgScope =
+    /^[a-zA-Z0-9_-]{1,64}$/.test(rawOrgScope)
+      ? rawOrgScope
+      : pseudonymizer.pseudonymize('offline-export', 'default', 'org', rawOrgScope);
+  const rawDataSpace = options.dataSpaceOverride ?? exportManifest?.dataSpace ?? 'default';
+  const dataSpace = /^[a-zA-Z0-9_-]{1,64}$/.test(rawDataSpace) ? rawDataSpace : 'default';
   const allowedSources = options.allowedSources ?? new Set<MonitorSourceKind>(['traces', 'otel', 'events']);
 
   const traceCov = makeEmptySourceCoverage('traces');
@@ -341,7 +348,7 @@ export function readMonitorExports(
       const csvText = fs.readFileSync(filePath, 'utf8');
       const { headers, rows } = parseRfc4180Csv(csvText);
       if (headers.length === 0) {
-        eventCov.errors.push(`Empty CSV file: ${path.basename(filePath)}`);
+        eventCov.errors.push('Empty EventLogFile CSV input (EMPTY_CSV)');
         continue;
       }
       const headerIndex = new Map<string, number>();
@@ -362,15 +369,16 @@ export function readMonitorExports(
           return idx !== undefined ? normalizeSentinel(cols[idx]) : undefined;
         };
 
-        const eventType = get('EVENT_TYPE') ?? path.basename(filePath, '.csv');
-        eventTypesObserved.add(eventType);
-        const category = classifyEventLogType(eventType);
+        const rawEventType = get('EVENT_TYPE') ?? path.basename(filePath, '.csv');
+        const category = classifyEventLogType(rawEventType);
         if (category === 'execution' || category === 'unsupported') {
           eventCov.rowsSkipped += 1;
           continue;
         }
+        const eventType = rawEventType.trim();
+        eventTypesObserved.add(eventType);
         if (rIdx === 0) {
-          const missingHeaders = validateEventLogHeaders(headers, category);
+          const missingHeaders = validateEventLogHeaders(headers, category, eventType);
           if (missingHeaders.length > 0) {
             eventCov.errors.push(
               `EventLogFile '${eventType}' missing required header(s): ${missingHeaders.join(', ')}`
@@ -378,9 +386,13 @@ export function readMonitorExports(
           }
         }
         const ts = normalizeTimestamp(get('TIMESTAMP_DERIVED') ?? get('TIMESTAMP'));
+        if (!ts.iso) {
+          eventCov.malformedRows += 1;
+          continue;
+        }
         const rawUser = get('USER_ID_DERIVED') ?? get('USER_ID') ?? get('USER_NAME');
         const actorRef = rawUser
-          ? pseudonymizer.pseudonymize(orgScope, dataSpace, 'actor', rawUser)
+          ? pseudonymizer.pseudonymize(orgScope, dataSpace, 'actor', canonicalizeActorIdentifier(rawUser))
           : undefined;
         const rawReq = get('REQUEST_ID');
         const requestRef = rawReq
@@ -391,9 +403,10 @@ export function readMonitorExports(
 
         if (category === 'login') {
           eventEvidenceSet.add('login_events');
-          const status = get('LOGIN_STATUS') ?? get('REQUEST_STATUS') ?? 'UNKNOWN';
-          const isChallenge = /passkey|challenge|mfa|verification|otp|two[_-]?factor/i.test(status);
-          const isSuccess = /^login_no_error$|^success$|^ok$/i.test(status) || /^logout$/i.test(eventType);
+          const classified = classifyLoginStatus(
+            get('LOGIN_STATUS') ?? get('REQUEST_STATUS'),
+            eventType
+          );
           const obs: LoginEventObservation = {
             kind: 'login_event',
             sourceId,
@@ -406,9 +419,10 @@ export function readMonitorExports(
             actorRef,
             requestRef,
             eventType,
-            status,
-            isChallenge,
-            isFailure: !isSuccess && !isChallenge && !/^unknown$/i.test(status),
+            status: classified.normalizedStatus,
+            outcome: classified.outcome,
+            isChallenge: classified.outcome === 'challenge',
+            isFailure: classified.outcome === 'failure',
             rowIndex: rIdx + 1,
             fileId: fileRef,
           };

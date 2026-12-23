@@ -39,7 +39,9 @@ import {
   sha256Hex,
 } from '../privacy.js';
 import {
+  canonicalizeActorIdentifier,
   classifyEventLogType,
+  classifyLoginStatus,
   evidenceClassForEventLogType,
   MONITORED_EVENT_LOG_TYPES,
   validateEventLogHeaders,
@@ -587,6 +589,12 @@ export async function discoverOrgMonitorCapabilities(
       eventObservedEvidence.has('api_events'),
     'Requires populated action steps or verified API EventLogFile types'
   );
+  const hasLoginEventType = eventTypes.some((et) => et.trim().toLowerCase() === 'login');
+  checkRule(
+    'RT-LOGIN-001',
+    hasLoginEventType,
+    'Requires observed Login EventLogFile metadata (Logout-only telemetry is insufficient)'
+  );
 
   // 4. Plain-English permission and Data Space guidance
   if (resolved.ambiguous && !options.dataSpace) {
@@ -1108,7 +1116,7 @@ export async function readLiveTelemetry(
           }
           const rawUser = get('USER_ID_DERIVED') ?? get('USER_ID') ?? get('USER_NAME');
           const actorRef = rawUser
-            ? pseudonymizer.pseudonymize(orgScope, dataSpace, 'actor', rawUser)
+            ? pseudonymizer.pseudonymize(orgScope, dataSpace, 'actor', canonicalizeActorIdentifier(rawUser))
             : undefined;
           const rawReq = get('REQUEST_ID');
           const requestRef = rawReq
@@ -1118,9 +1126,10 @@ export async function readLiveTelemetry(
 
           if (category === 'login') {
             eventEvidence.add('login_events');
-            const status = get('LOGIN_STATUS') ?? get('REQUEST_STATUS') ?? 'UNKNOWN';
-            const isChallenge = /passkey|challenge|mfa|verification|otp|two[_-]?factor/i.test(status);
-            const isSuccess = /^login_no_error$|^success$|^ok$/i.test(status) || /^logout$/i.test(et);
+            const classified = classifyLoginStatus(
+              get('LOGIN_STATUS') ?? get('REQUEST_STATUS'),
+              et
+            );
             const obs: LoginEventObservation = {
               kind: 'login_event',
               sourceId,
@@ -1133,9 +1142,10 @@ export async function readLiveTelemetry(
               actorRef,
               requestRef,
               eventType: et,
-              status,
-              isChallenge,
-              isFailure: !isSuccess && !isChallenge && !/^unknown$/i.test(status),
+              status: classified.normalizedStatus,
+              outcome: classified.outcome,
+              isChallenge: classified.outcome === 'challenge',
+              isFailure: classified.outcome === 'failure',
               rowIndex,
               fileId: fileRef,
             };

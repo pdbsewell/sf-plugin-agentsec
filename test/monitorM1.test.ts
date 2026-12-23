@@ -281,6 +281,75 @@ test('M1 CSV & OTLP & rules: handles multiline CSV, duplicate REQUEST_IDs, RT-RE
   }
 });
 
+test('M1 RT-LOGIN-001: flags failed login burst followed by success while excluding duplicates, MFA challenges, and normal recovery', () => {
+  const dir = makeTmp('agentsec-m1-login-');
+  try {
+    // File 1:
+    // - actorA (005AA0000001111): 3 distinct failures + 1 success within 15m (triggers with threshold=3),
+    //   followed by another normal login (must not re-trigger)
+    // - actorB (005BB0000002222): 2 distinct failures + 1 MFA challenge + 1 success (normal recovery -> no finding)
+    // - actorC (005CC0000003333): 4 distinct failures with NO success (blocked -> no finding)
+    // - actorD (005DD0000004444): 2 failures in File 1 + exact duplicate rows in File 2 + 1 success (deduped to 2 < 3 -> no finding)
+    const loginCsv1 = [
+      'EVENT_TYPE,TIMESTAMP_DERIVED,REQUEST_ID,USER_ID,LOGIN_STATUS,CLIENT_IP',
+      'Login,2026-12-20T10:00:00.000Z,REQ-A1,005AA0000001111,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.10',
+      'Login,2026-12-20T10:01:00.000Z,REQ-A2,005AA0000001111,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.10',
+      'Login,2026-12-20T10:02:00.000Z,REQ-A3,005AA0000001111,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.10',
+      'Login,2026-12-20T10:03:00.000Z,REQ-A4,005AA0000001111,LOGIN_NO_ERROR,203.0.113.10',
+      'Login,2026-12-20T10:04:00.000Z,REQ-A5,005AA0000001111,LOGIN_NO_ERROR,203.0.113.10',
+      'Login,2026-12-20T10:00:00.000Z,REQ-B1,005BB0000002222,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.11',
+      'Login,2026-12-20T10:01:00.000Z,REQ-B2,005BB0000002222,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.11',
+      'Login,2026-12-20T10:02:00.000Z,REQ-B3,005BB0000002222,LOGIN_CHALLENGE_ISSUED,203.0.113.11',
+      'Login,2026-12-20T10:03:00.000Z,REQ-B4,005BB0000002222,LOGIN_NO_ERROR,203.0.113.11',
+      'Login,2026-12-20T10:00:00.000Z,REQ-C1,005CC0000003333,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.12',
+      'Login,2026-12-20T10:01:00.000Z,REQ-C2,005CC0000003333,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.12',
+      'Login,2026-12-20T10:02:00.000Z,REQ-C3,005CC0000003333,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.12',
+      'Login,2026-12-20T10:03:00.000Z,REQ-C4,005CC0000003333,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.12',
+      'Login,2026-12-20T10:00:00.000Z,REQ-D1,005DD0000004444,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.13',
+      'Login,2026-12-20T10:01:00.000Z,REQ-D2,005DD0000004444,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.13',
+      'Login,2026-12-20T10:02:00.000Z,REQ-D3,005DD0000004444,LOGIN_NO_ERROR,203.0.113.13',
+    ].join('\n');
+
+    // Overlapping duplicate export containing the exact same actorD failures
+    const loginCsv2 = [
+      'EVENT_TYPE,TIMESTAMP_DERIVED,REQUEST_ID,USER_ID,LOGIN_STATUS,CLIENT_IP',
+      'Login,2026-12-20T10:00:00.000Z,REQ-D1,005DD0000004444,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.13',
+      'Login,2026-12-20T10:01:00.000Z,REQ-D2,005DD0000004444,LOGIN_ERROR_INVALID_PASSWORD,203.0.113.13',
+    ].join('\n');
+
+    fs.writeFileSync(path.join(dir, 'events-login-1.csv'), loginCsv1);
+    fs.writeFileSync(path.join(dir, 'events-login-2.csv'), loginCsv2);
+
+    const res = runOfflineMonitorScan({
+      inputPath: dir,
+      sources: ['events'],
+      policyOverrides: {
+        maxFailedLoginsBeforeSuccess: 3,
+        loginWindowMinutes: 15,
+      },
+    });
+
+    const loginIncidents = res.incidents.filter((i) => i.ruleId === 'RT-LOGIN-001');
+    assert.equal(loginIncidents.length, 1, 'expected exactly 1 RT-LOGIN-001 incident (actorA only)');
+    assert.equal(loginIncidents[0].scope, 'org');
+    assert.equal(loginIncidents[0].agentName, undefined);
+    assert.equal(loginIncidents[0].execution, 'succeeded');
+    assert.equal(loginIncidents[0].evidenceIds.length, 2);
+
+    const loginCov = res.coverage.rules.find((r) => r.ruleId === 'RT-LOGIN-001');
+    assert.ok(loginCov);
+    assert.equal(loginCov.evaluated, 1);
+    assert.equal(loginCov.findings, 1);
+
+    // Privacy check: raw User IDs and IPs must never leak into serialized output
+    const serialized = JSON.stringify(res);
+    assert.ok(!serialized.includes('005AA0000001111'));
+    assert.ok(!serialized.includes('203.0.113.10'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('M1 CLI commands expose expected flags without mutating orgs', () => {
   assert.ok(AgentsecMonitorScan.flags.input);
   assert.ok(AgentsecMonitorScan.flags['risk-report']);

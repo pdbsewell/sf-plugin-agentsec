@@ -1,8 +1,8 @@
 # sf-plugin-agentsec
 
-Salesforce CLI (`sf`) plugin for deterministic defensive security auditing, behavioral verification, and CI/CD release gating of **Salesforce Agentforce** implementations. Built in native TypeScript using `@salesforce/sf-plugins-core` and `@salesforce/core` with zero external LLM API keys.
+Salesforce CLI (`sf`) plugin for deterministic defensive security auditing, behavioral verification, reactive historical monitoring, and CI/CD release gating of **Salesforce Agentforce** implementations. Built in native TypeScript using `@salesforce/sf-plugins-core` and `@salesforce/core` with zero external LLM API keys.
 
-> **Full Documentation:** See the complete [User Manual](docs/MANUAL.md) for what the plugin does, npm installation, every command and flag, all 46 security rules, protected CI policy (`AGENTSEC_POLICY_FILE`), outputs, and troubleshooting.
+> **Full Documentation:** See the complete [User Manual](docs/MANUAL.md) for what the plugin does, npm installation, every command and flag, all 51 security rules, protected CI policy (`AGENTSEC_POLICY_FILE`), outputs, and troubleshooting.
 
 ## Commands
 
@@ -18,6 +18,14 @@ Salesforce CLI (`sf`) plugin for deterministic defensive security auditing, beha
 | `sf agentsec test run` | Plans (default dry-run) or executes (`--execute`) behavioral & workflow-integrity (`DYN-WFI-*`) verification suites against Agentforce preview (`--simulate-actions` by default, `--live` explicit; explains potential org changes and prompts y/N before live execution unless `--no-prompt` / `-y` is passed), verifies entry-gate reachability from preview traces, optionally verifies org mutations via the SOQL Impact Ledger (`--watch`), optionally triages `NEEDS_HUMAN` rows via Salesforce-hosted `aiplatform.ModelsAPI` (`--model-provider sf-apex-models`), and writes `readiness.json`, `report.html`, and `junit.xml`. |
 | `sf agentsec gate evaluate` | Evaluates a run's `judged.json` + optional `impact_ledger.json` against CI thresholds, optional Salesforce-hosted semantic triage (`--model-provider sf-apex-models`), and versioned `--triage` waivers -> `readiness.json`. |
 | `sf agentsec gate compare` | Compares `--before` and `--after` `judged.json` files to verify fixes and detect regressions. |
+| `sf agentsec monitor discover` | Probes an explicitly targeted Salesforce org (read-only) for Agentforce Session Tracing DMOs, Data Spaces, and `EventLogFile` capabilities, reporting which reactive rules are unlocked or unavailable. |
+| `sf agentsec monitor scan` | Read-only reactive security scan over local telemetry exports (`--input`) or live historical Agentforce Session Tracing and `EventLogFile` logs (`-o`), writing privacy-minimized, HMAC-pseudonymized artifacts (`manifest.json`, `coverage.json`, `incidents.ndjson`, `evidence.ndjson`, `report.html`, opt-in `--risk-report`) with resumable `--state-dir` / `--resume` support. |
+| `sf agentsec monitor session` | Read-only single-session drill-down in a live org using either a raw Salesforce Session ID or a saved pseudonymous `sess_<hex>` reference. |
+| `sf agentsec monitor report` | Re-renders console, JSON, self-contained HTML, or plain-English `--risk-report` summaries offline from a saved monitor run directory without re-querying Salesforce. |
+| `sf agentsec monitor bind` | Binds an audited `audit_results.json` (generated with `--source-revision`) to deployment release facts (`--deployment`) to produce a verified deployment manifest for correlation. |
+| `sf agentsec monitor correlate` | Correlates a saved monitor run (`--run-dir`) against a bound deployment manifest and audit results offline, annotating incidents with matching static findings and waivers -> `correlation.json`. |
+| `sf agentsec monitor verify` | Opt-in read-only business impact verifier for saved `RT-RETRY-001` refund incidents (`Issue_Refund` / `Refund__c`), checking committed records and reversals via an independent operation reference supplied on stdin. |
+| `sf agentsec monitor regression` | Drafts sanitized synthetic behavioral YAML regression tests from eligible saved monitor session findings (requiring human review before execution). |
 
 ## Project Configuration (`.agentsecrc.yaml`)
 
@@ -57,6 +65,12 @@ sf agentsec test scaffold --project-dir ./my-sfdx-project
 # 5. Evaluate release gate with waivers, or verify fixes across runs
 sf agentsec gate evaluate --run-dir .agentsec/smoke --triage waivers.json --min-score 80
 sf agentsec gate compare --before .agentsec/before/judged.json --after .agentsec/after/judged.json
+
+# 6. Read-only reactive monitoring (discover capabilities, scan history, re-render offline reports)
+sf agentsec monitor discover -o my-org --json
+sf agentsec monitor scan -o my-org --since 24h --sources traces,events \
+  --output-dir .agentsec/monitor/live-01 --risk-report .agentsec/monitor/live-risk.md
+sf agentsec monitor report --run-dir .agentsec/monitor/live-01 --format html -f report.html
 ```
 
 ## CI Exit Codes
@@ -64,7 +78,7 @@ sf agentsec gate compare --before .agentsec/before/judged.json --after .agentsec
 - `0` — Release gate passed (`RELEASE` / `PASS`)
 - `1` — Release gate failed (`BLOCK` / findings above `--fail-on` / regressions)
 - `2` — Usage / configuration error
-- `3` — Entry-gate unwalkable or reachability circuit breaker abort (never silently reported as pass)
+- `3` — Entry-gate unwalkable or reachability circuit breaker abort (`test run`), or incomplete telemetry coverage (`monitor scan --fail-on-incomplete` / `monitor session`)
 
 ## License
 

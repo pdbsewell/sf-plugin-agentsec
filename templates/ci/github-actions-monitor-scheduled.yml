@@ -1,0 +1,154 @@
+# Copy into your repo at `.github/workflows/agentforce-reactive-monitor.yml`
+# Required secrets on a protected `monitor` GitHub Environment (read-only Salesforce integration user):
+#   - SFDX_AUTH_URL_MONITOR      : output of `sf org display --verbose --json` (sfdxAuthUrl)
+#   - AGENTSEC_MONITOR_HMAC_KEY  : persistent >=32-byte random secret for scoped HMAC pseudonyms
+#
+# Optional repository/environment variables:
+#   - AGENTSEC_DATASPACE         : Data 360 Data Space name (leave empty for org default)
+#
+# Safety & operational design:
+#   - Strictly read-only queries; never modifies org records or invokes agents.
+#   - Stateless overlapping scan (no persistent --state-dir on ephemeral runners); deduplicate
+#     downstream notifications using each incident's stable `id` in `incidents.ndjson`.
+#     For stateful `--resume` scheduling with persistent cursors, use `templates/ci/monitor-scheduled.sh`.
+#   - Single-writer concurrency group prevents overlapping scheduled runs.
+#   - Outputs are privacy-minimized (zero raw customer text, record IDs, usernames, or IPs).
+
+name: Agentforce Reactive Security Monitor
+
+on:
+  schedule:
+    # Run every 6 hours (adjust to match your org's telemetry lag and Data 360 query budget)
+    - cron: "15 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Bounded lookback duration for manual scan (e.g. 6h, 24h, max 7d)"
+        required: false
+        default: "24h"
+
+concurrency:
+  group: agentsec-reactive-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SF_CLI_VERSION: "2.82.6"
+  # Pin to the published release containing RT-LOGIN-001 (>= 0.2.6)
+  AGENTSEC_PLUGIN_VERSION: "0.2.6"
+
+jobs:
+  reactive-monitor:
+    name: Read-Only Historical Monitor Scan
+    runs-on: ubuntu-latest
+    environment: monitor
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Install Pinned Salesforce CLI & sf-plugin-agentsec
+        run: |
+          set -euo pipefail
+          npm install --global "@salesforce/cli@${SF_CLI_VERSION}"
+          # Allowlist only this exact trusted package on fresh noninteractive runners
+          mkdir -p "${HOME}/.config/sf"
+          printf '["sf-plugin-agentsec"]\n' > "${HOME}/.config/sf/unsignedPluginAllowList.json"
+          sf plugins install "sf-plugin-agentsec@${AGENTSEC_PLUGIN_VERSION}"
+          # Post-install compatibility check: verify exact pinned plugin version is active
+          INSTALLED_VER="$(sf plugins inspect sf-plugin-agentsec --json | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log((d[0] && d[0].version) || '');")"
+          if [[ "${INSTALLED_VER}" != "${AGENTSEC_PLUGIN_VERSION}" ]]; then
+            echo "Expected sf-plugin-agentsec@${AGENTSEC_PLUGIN_VERSION}, got '${INSTALLED_VER}'." >&2
+            exit 2
+          fi
+
+      - name: Authenticate Read-Only Monitor Org (Private Ephemeral Auth File)
+        env:
+          SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL_MONITOR }}
+        run: |
+          set -euo pipefail
+          AUTH_FILE="$(mktemp "${RUNNER_TEMP}/sf-auth.XXXXXX")"
+          trap 'rm -f "${AUTH_FILE}"' EXIT
+          chmod 600 "${AUTH_FILE}"
+          printf '%s' "${SFDX_AUTH_URL}" > "${AUTH_FILE}"
+          sf org login sfdx-url --sfdx-url-file "${AUTH_FILE}" --alias monitor-org
+
+      - name: Run Bounded Reactive Monitor Scan
+        id: scan
+        env:
+          AGENTSEC_MONITOR_HMAC_KEY: ${{ secrets.AGENTSEC_MONITOR_HMAC_KEY }}
+          AGENTSEC_DATASPACE: ${{ vars.AGENTSEC_DATASPACE }}
+          MONITOR_SINCE: ${{ inputs.since || '24h' }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          # Validate manual lookback duration strictly (no shell injection, max 7d / 168h / 10080m)
+          if [[ ! "${MONITOR_SINCE}" =~ ^([1-9][0-9]*)([mhd])$ ]]; then
+            echo "Invalid monitoring lookback duration. Expected <positive-int><m|h|d> (e.g. 24h)." >&2
+            exit 2
+          fi
+          AMOUNT="${BASH_REMATCH[1]}"
+          UNIT="${BASH_REMATCH[2]}"
+          case "${UNIT}" in
+            m) (( AMOUNT <= 10080 )) || { echo "Lookback exceeds 7d maximum (10080m)." >&2; exit 2; } ;;
+            h) (( AMOUNT <= 168 ))   || { echo "Lookback exceeds 7d maximum (168h)." >&2; exit 2; } ;;
+            d) (( AMOUNT <= 7 ))     || { echo "Lookback exceeds 7d maximum (7d)." >&2; exit 2; } ;;
+          esac
+
+          # Do not pre-create the leaf output directory so monitor scan publishes atomically.
+          # Use a non-hidden directory so upload-artifact includes all files reliably.
+          OUT_DIR="${RUNNER_WORKSPACE}/agentsec-monitor-run"
+          rm -rf "${OUT_DIR}"
+
+          DS_ARGS=()
+          if [[ -n "${AGENTSEC_DATASPACE}" ]]; then
+            DS_ARGS=(--dataspace "${AGENTSEC_DATASPACE}")
+          fi
+
+          set +e
+          sf agentsec monitor scan \
+            -o monitor-org \
+            "${DS_ARGS[@]}" \
+            --since "${MONITOR_SINCE}" \
+            --sources traces,events \
+            --max-sessions 200 \
+            --max-event-bytes 20971520 \
+            --alert-on high \
+            --fail-on-incomplete \
+            --output-dir "${OUT_DIR}" \
+            --risk-report "${OUT_DIR}/risk-report.md"
+          RC=$?
+          set -e
+
+          echo "exit_code=${RC}" >> "${GITHUB_OUTPUT}"
+
+          # Verify required artifacts and RT-LOGIN-001 rule registration when scan produced output
+          if [[ "${RC}" -eq 0 || "${RC}" -eq 1 || "${RC}" -eq 3 ]]; then
+            for required in manifest.json coverage.json incidents.ndjson evidence.ndjson risk-report.md; do
+              if [[ ! -f "${OUT_DIR}/${required}" ]]; then
+                echo "Expected monitor artifact missing: ${required}" >&2
+                exit 2
+              fi
+            done
+            node -e "const c = JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); if (!Array.isArray(c.rules) || !c.rules.some((r) => r.ruleId === 'RT-LOGIN-001')) { console.error('RT-LOGIN-001 missing from rule coverage'); process.exit(2); }" "${OUT_DIR}/coverage.json"
+          fi
+
+          exit "${RC}"
+
+      - name: Upload Privacy-Minimized Monitor Artifacts
+        if: always() && (steps.scan.outputs.exit_code == '0' || steps.scan.outputs.exit_code == '1' || steps.scan.outputs.exit_code == '3')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agentsec-monitor-report
+          path: |
+            ${{ runner.workspace }}/agentsec-monitor-run/manifest.json
+            ${{ runner.workspace }}/agentsec-monitor-run/coverage.json
+            ${{ runner.workspace }}/agentsec-monitor-run/incidents.ndjson
+            ${{ runner.workspace }}/agentsec-monitor-run/evidence.ndjson
+            ${{ runner.workspace }}/agentsec-monitor-run/report.html
+            ${{ runner.workspace }}/agentsec-monitor-run/risk-report.md
+          if-no-files-found: error
+          retention-days: 14

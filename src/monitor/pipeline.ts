@@ -129,8 +129,26 @@ function buildSharedCoverage(params: {
   };
 }
 
+let cachedPluginVersion: string | undefined;
+function getDefaultPluginVersion(): string {
+  if (cachedPluginVersion) return cachedPluginVersion;
+  try {
+    const pkgPath = new URL('../../package.json', import.meta.url);
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
+    cachedPluginVersion = typeof parsed.version === 'string' && parsed.version.trim()
+      ? parsed.version.trim()
+      : '0.2.5';
+  } catch {
+    cachedPluginVersion = '0.2.5';
+  }
+  return cachedPluginVersion;
+}
+
 function isSourceCleanForCursor(src: SourceCoverage): boolean {
-  return src.errors.length === 0 && !src.truncated && src.malformedRows === 0;
+  if (src.errors.length > 0 || src.truncated || src.malformedRows > 0) return false;
+  // Do not advance the EventLogFile cursor across a 0-file window (delayed publication gap)
+  if (src.source === 'events' && src.filesRead === 0) return false;
+  return true;
 }
 
 function computeIncidentEvidenceHash(inc: MonitorDetection): string {
@@ -210,7 +228,12 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
     }
   );
 
-  const evalOut = evaluateMonitorRules(reconstructed.timelines, reconstructed.orgApiEvents, policy);
+  const evalOut = evaluateMonitorRules(
+    reconstructed.timelines,
+    reconstructed.orgApiEvents,
+    policy,
+    reconstructed.orgLoginEvents
+  );
 
   for (const obs of imported.observations) {
     if (obs.kind === 'message') delete obs._transientText;
@@ -237,7 +260,7 @@ export function runOfflineMonitorScan(options: OfflineMonitorScanOptions): Monit
 
   const manifest: MonitorRunManifest = {
     schemaVersion: MONITOR_SCHEMA_VERSION,
-    pluginVersion: options.pluginVersion ?? '0.1.2',
+    pluginVersion: options.pluginVersion ?? getDefaultPluginVersion(),
     createdAt: now.toISOString(),
     mode: 'offline_export',
     orgScope: imported.orgScope,
@@ -384,7 +407,7 @@ export async function runLiveMonitorScan(
 
   try {
     // Fix 02 & 10: Independent per-source start times & overlap sized to longest rule lookback (>= 60m)
-    const overlapMs = Math.max(policy.apiWindowMinutes, 60) * 60_000;
+    const overlapMs = Math.max(policy.apiWindowMinutes, policy.loginWindowMinutes, 60) * 60_000;
     let initialStart = options.since ?? resolvedUntil;
     let priorSources: Partial<Record<MonitorSourceKind, SourceCursorState>> = {};
     let priorRevisions: Record<string, IncidentRevisionEntry> = {};
@@ -459,7 +482,12 @@ export async function runLiveMonitorScan(
       }
     );
 
-    const evalOut = evaluateMonitorRules(reconstructed.timelines, reconstructed.orgApiEvents, policy);
+    const evalOut = evaluateMonitorRules(
+      reconstructed.timelines,
+      reconstructed.orgApiEvents,
+      policy,
+      reconstructed.orgLoginEvents
+    );
 
     // Scrub transient raw text/payloads immediately after rule evaluation
     for (const obs of live.observations) {
@@ -504,7 +532,7 @@ export async function runLiveMonitorScan(
 
     const manifest: MonitorRunManifest = {
       schemaVersion: MONITOR_SCHEMA_VERSION,
-      pluginVersion: options.pluginVersion ?? '0.1.2',
+      pluginVersion: options.pluginVersion ?? getDefaultPluginVersion(),
       createdAt: now.toISOString(),
       mode: 'live_historical',
       orgScope: live.orgScope,
@@ -643,7 +671,7 @@ export async function runSingleSessionMonitor(options: {
 
   const manifest: MonitorRunManifest = {
     schemaVersion: MONITOR_SCHEMA_VERSION,
-    pluginVersion: options.pluginVersion ?? '0.1.2',
+    pluginVersion: options.pluginVersion ?? getDefaultPluginVersion(),
     createdAt: now.toISOString(),
     mode: 'single_session',
     orgScope: live.orgScope,
