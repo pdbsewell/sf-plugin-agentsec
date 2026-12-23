@@ -68,3 +68,14 @@ failOnUnreached: true
 #     Contact.CustomSSN__c: Restricted
 #   sensitiveFieldNames:
 #     - taxFileNumber
+
+# Optional reactive monitor thresholds for `sf agentsec monitor scan` / `monitor session` (defaults shown).
+# Under protected policy, a candidate can only tighten these (lower a max*, lengthen a window).
+# Changing any value requires a fresh `--state-dir` for resumable scans.
+# monitor:
+#   maxSameActionPerSession: 5
+#   maxActionsPerSession: 25
+#   maxApiRequestsPerActorWindow: 500
+#   apiWindowMinutes: 60
+#   maxFailedLoginsBeforeSuccess: 5
+#   loginWindowMinutes: 15

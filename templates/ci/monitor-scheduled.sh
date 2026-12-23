@@ -18,6 +18,9 @@
 #   MAX_SESSIONS     : per-run session budget (default: 200)
 #   MAX_EVENT_BYTES  : per-run EventLogFile byte cap (default: 20971520 = 20 MiB)
 #   ALERT_ON         : minimum alert severity (default: high)
+#   CONFIG_FILE      : absolute path to an .agentsecrc.yaml with custom `monitor:` thresholds.
+#                      Without it, config is only found in the working directory of the cron/systemd job.
+#                      Changing any threshold requires a new STATE_DIR; the old one can no longer resume.
 
 set -euo pipefail
 umask 077
@@ -41,6 +44,12 @@ MAX_SESSIONS="${MAX_SESSIONS:-200}"
 MAX_EVENT_BYTES="${MAX_EVENT_BYTES:-20971520}"
 ALERT_ON="${ALERT_ON:-high}"
 DATASPACE="${DATASPACE:-}"
+CONFIG_FILE="${CONFIG_FILE:-}"
+
+if [[ -n "$CONFIG_FILE" && ! -f "$CONFIG_FILE" ]]; then
+  echo "Error: CONFIG_FILE ($CONFIG_FILE) does not exist or is not a file." >&2
+  exit 2
+fi
 
 # Ensure private state and output parent directories exist; fail closed on any setup error.
 if [[ ! -d "$STATE_DIR" ]]; then
@@ -73,6 +82,10 @@ COMMON_ARGS=(
 
 if [[ -n "$DATASPACE" ]]; then
   COMMON_ARGS+=(--dataspace "$DATASPACE")
+fi
+
+if [[ -n "$CONFIG_FILE" ]]; then
+  COMMON_ARGS+=(--config "$CONFIG_FILE")
 fi
 
 # Resume if a compatible state checkpoint already exists; otherwise start a bounded initial scan.

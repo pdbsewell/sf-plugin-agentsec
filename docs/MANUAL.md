@@ -1,6 +1,6 @@
 # `sf-plugin-agentsec` User Manual
 
-> **Version:** 0.2.6 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
+> **Version:** 0.2.7 · **CLI Namespace:** `sf agentsec` · **License:** Apache-2.0
 
 ---
 
@@ -16,7 +16,7 @@
 8. [CI/CD Integration](#8-cicd-integration)
 9. [Safety Guarantees, Redaction & Exit Codes](#9-safety-guarantees-redaction--exit-codes)
 10. [Troubleshooting](#10-troubleshooting)
-11. [Planned Enhancements (v0.2.0 Roadmap)](#11-planned-enhancements-v020-roadmap)
+11. [Planned Enhancements (Roadmap)](#11-planned-enhancements-roadmap)
 
 ---
 
@@ -677,8 +677,23 @@ Key sections:
   - `allowedOutputPaths`: map of `ActionName -> [dot.path, ...]` for `DYN-DATA-001` and `RT-EXPOSURE-001`
   - `policyClassifications`: map of `SObject.Field -> Classification`
   - `sensitiveFieldNames`: custom field names treated as sensitive by `DYN-DATA-001`, `RT-EXPOSURE-001`, and redaction
-- **`monitor` policy block (optional):**
-  - `alertOnSeverity`, `failOnIncomplete`, `retryThreshold`, `abuseApiThreshold`, `abuseActionThreshold`, `abuseWindowMinutes`, `protectedActions`, `requiredSources`, `overlapMinutes`, `maxSessions`, `maxEventBytes`
+- **`monitor` threshold block (optional):** tunes the reactive rules used by `monitor scan`. `monitor session` reads no org event logs, so only `maxSameActionPerSession` and `maxActionsPerSession` apply there. Every value must be a whole number between 1 and the listed maximum.
+
+  | Key | Default | Maximum | Effect |
+  |---|---|---|---|
+  | `maxSameActionPerSession` | `5` | `10000` | `RT-RETRY-001` fires when one action runs more than this many times in a session |
+  | `maxActionsPerSession` | `25` | `10000` | `RT-ABUSE-001` fires when a session runs more than this many actions in total |
+  | `maxApiRequestsPerActorWindow` | `500` | `1000000` | `RT-ABUSE-001` fires when one actor makes more than this many API requests within `apiWindowMinutes` |
+  | `apiWindowMinutes` | `60` | `10080` | Rolling window for the API request limit |
+  | `maxFailedLoginsBeforeSuccess` | `5` | `10000` | `RT-LOGIN-001` fires when at least this many failed logins precede a success within `loginWindowMinutes` |
+  | `loginWindowMinutes` | `15` | `10080` | Rolling window for failed logins |
+
+  - Unknown keys and invalid values are rejected with exit `2`. Because the config file is shared, this applies to every command that loads it, including `audit`.
+  - Changing a threshold changes the policy digest, so an existing `--state-dir` can no longer be resumed. Start a fresh bounded scan (`--since`) in a new `--state-dir`.
+  - If the scanned event window is shorter than `apiWindowMinutes` or `loginWindowMinutes`, the affected rule can't see a full window. The scan then reports `INCOMPLETE` coverage and a `scan_window_shorter_than_rule_window` skip reason (exit `3` with `--fail-on-incomplete`). Keep `--since` at least as long as your longest window.
+  - The cron/systemd wrapper reads custom thresholds from the file named in `CONFIG_FILE`. The scheduled GitHub Actions template needs an added checkout step to see your `.agentsecrc.yaml`.
+  - Windows longer than 60 minutes also lengthen the overlap that `--resume` re-reads, which uses more query and download budget.
+  - Alert severity, incomplete-coverage handling, and scan budgets are set with the `monitor scan` flags `--alert-on`, `--fail-on-incomplete`, `--max-sessions`, and `--max-event-bytes`, not in this block.
   - *Note:* Static `ignoreRules`, inline Apex suppressions, and CI `--triage` waivers **never** suppress reactive runtime incidents.
 
 ### Inline Apex Suppressions
@@ -701,6 +716,7 @@ export AGENTSEC_POLICY_FILE=/ci/trusted-policy/agentsec-policy.yaml
 Under a protected policy, candidate checkouts **cannot** (exits with code `2`, `ProtectedPolicyViolation`):
 - Lower `failOn`, disable `failOnGaps`, or weaken behavioral thresholds (`maxFails`, `minScore`, `allow*`, `failOnUnreached`)
 - Add unapproved `ignoreRules` or `ignorePaths`
+- Weaken a `monitor` threshold by raising a `max*` limit or shortening a window. Thresholds the protected policy omits are held to the built-in defaults, so set any looser value you want to permit in the protected policy itself. Candidate values that are stricter do take effect
 - Introduce a candidate `triage` waiver file when protected policy omits `triage`, or point a relative/symlinked `triage` path inside the candidate checkout (protected relative `triage` paths resolve against the protected policy directory)
 - Add unapproved `agentSecurity.publicActions` (or any `publicActions` when protected policy omits it or sets `[]`) or widen `allowedSensitiveFields`, `allowedDataSpaces`, `allowedAdminCapabilities`, or `allowedOutputPaths`
 

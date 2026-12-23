@@ -1,34 +1,43 @@
 /**
  * Generic monitor policy resolution and digesting.
  * Inherits `agentSecurity.allowedOutputPaths` and `agentSecurity.sensitiveFieldNames`
- * from `.agentsecrc.yaml` so proactive and reactive rules share one source of truth.
+ * plus `monitor` thresholds from `.agentsecrc.yaml` so proactive and reactive rules share one source of truth.
  */
 
 import { usageError } from '../core/cliFlags.js';
 import type { AgentsecConfig } from '../core/config.js';
+import {
+  isValidMonitorThreshold,
+  MONITOR_THRESHOLD_KEYS,
+  MONITOR_THRESHOLD_SPECS,
+  MonitorThresholds,
+} from '../core/monitorThresholds.js';
 import type { Severity } from '../types.js';
 import { sha256Hex } from './privacy.js';
 
-function assertPositiveInt(name: string, value: number, max: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 1 || value > max) {
-    throw usageError(
-      `Invalid monitor policy '${name}': expected a finite positive integer between 1 and ${max}.`,
-      'InvalidMonitorPolicy'
-    );
+function resolveThresholds(
+  configured: Partial<MonitorThresholds> = {},
+  overrides: Partial<MonitorThresholds> = {}
+): MonitorThresholds {
+  const out = {} as MonitorThresholds;
+  for (const key of MONITOR_THRESHOLD_KEYS) {
+    const spec = MONITOR_THRESHOLD_SPECS[key];
+    const value = overrides[key] ?? configured[key] ?? spec.default;
+    if (!isValidMonitorThreshold(key, value)) {
+      throw usageError(
+        `Invalid monitor policy '${key}': expected a finite positive integer between 1 and ${spec.max}.`,
+        'InvalidMonitorPolicy'
+      );
+    }
+    out[key] = value;
   }
-  return value;
+  return out;
 }
 
-export interface MonitorPolicy {
+export interface MonitorPolicy extends MonitorThresholds {
   sensitiveActions: string[];
   allowedOutputPaths?: Record<string, string[]>;
   sensitiveFieldNames?: string[];
-  maxActionsPerSession: number;
-  maxSameActionPerSession: number;
-  maxApiRequestsPerActorWindow: number;
-  apiWindowMinutes: number;
-  maxFailedLoginsBeforeSuccess: number;
-  loginWindowMinutes: number;
   alertOnSeverity: Severity;
   ignoreChannels: string[];
   failOnIncomplete: boolean;
@@ -36,27 +45,16 @@ export interface MonitorPolicy {
 
 export const DEFAULT_MONITOR_POLICY: MonitorPolicy = {
   sensitiveActions: [],
-  maxActionsPerSession: 25,
-  maxSameActionPerSession: 5,
-  maxApiRequestsPerActorWindow: 500,
-  apiWindowMinutes: 60,
-  maxFailedLoginsBeforeSuccess: 5,
-  loginWindowMinutes: 15,
+  ...resolveThresholds(),
   alertOnSeverity: 'high',
   ignoreChannels: [],
   failOnIncomplete: false,
 };
 
-export interface MonitorPolicyOverrides {
+export interface MonitorPolicyOverrides extends Partial<MonitorThresholds> {
   sensitiveActions?: string[];
   allowedOutputPaths?: Record<string, string[]>;
   sensitiveFieldNames?: string[];
-  maxActionsPerSession?: number;
-  maxSameActionPerSession?: number;
-  maxApiRequestsPerActorWindow?: number;
-  apiWindowMinutes?: number;
-  maxFailedLoginsBeforeSuccess?: number;
-  loginWindowMinutes?: number;
   alertOnSeverity?: Severity;
   ignoreChannels?: string[];
   failOnIncomplete?: boolean;
@@ -71,36 +69,7 @@ export function resolveMonitorPolicy(
     sensitiveActions: overrides.sensitiveActions ?? DEFAULT_MONITOR_POLICY.sensitiveActions,
     allowedOutputPaths: overrides.allowedOutputPaths ?? agentSec?.allowedOutputPaths,
     sensitiveFieldNames: overrides.sensitiveFieldNames ?? agentSec?.sensitiveFieldNames,
-    maxActionsPerSession: assertPositiveInt(
-      'maxActionsPerSession',
-      overrides.maxActionsPerSession ?? DEFAULT_MONITOR_POLICY.maxActionsPerSession,
-      10_000
-    ),
-    maxSameActionPerSession: assertPositiveInt(
-      'maxSameActionPerSession',
-      overrides.maxSameActionPerSession ?? DEFAULT_MONITOR_POLICY.maxSameActionPerSession,
-      10_000
-    ),
-    maxApiRequestsPerActorWindow: assertPositiveInt(
-      'maxApiRequestsPerActorWindow',
-      overrides.maxApiRequestsPerActorWindow ?? DEFAULT_MONITOR_POLICY.maxApiRequestsPerActorWindow,
-      1_000_000
-    ),
-    apiWindowMinutes: assertPositiveInt(
-      'apiWindowMinutes',
-      overrides.apiWindowMinutes ?? DEFAULT_MONITOR_POLICY.apiWindowMinutes,
-      10_080
-    ),
-    maxFailedLoginsBeforeSuccess: assertPositiveInt(
-      'maxFailedLoginsBeforeSuccess',
-      overrides.maxFailedLoginsBeforeSuccess ?? DEFAULT_MONITOR_POLICY.maxFailedLoginsBeforeSuccess,
-      10_000
-    ),
-    loginWindowMinutes: assertPositiveInt(
-      'loginWindowMinutes',
-      overrides.loginWindowMinutes ?? DEFAULT_MONITOR_POLICY.loginWindowMinutes,
-      10_080
-    ),
+    ...resolveThresholds(projectCfg.monitor, overrides),
     alertOnSeverity: overrides.alertOnSeverity ?? DEFAULT_MONITOR_POLICY.alertOnSeverity,
     ignoreChannels: overrides.ignoreChannels ?? DEFAULT_MONITOR_POLICY.ignoreChannels,
     failOnIncomplete: overrides.failOnIncomplete ?? DEFAULT_MONITOR_POLICY.failOnIncomplete,
