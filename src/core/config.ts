@@ -4,7 +4,7 @@
  *
  * - CLI flags take precedence over local project config defaults.
  * - Protected CI policy cannot be weakened by a candidate checkout's `.agentsecrc.yaml`.
- * - Invalid types, unknown nested `agentSecurity` keys, non-string list entries,
+ * - Invalid types, unknown nested `agentSecurity` / `monitor` keys, non-string list entries,
  *   conflicting camelCase/kebab-case aliases, and oversized/deep YAML fail closed (exit code 2).
  */
 
@@ -15,6 +15,12 @@ import yaml from 'js-yaml';
 import { ModelProviderKind } from '../models/modelProvider.js';
 import { Finding, SEVERITY_RANK, Severity } from '../types.js';
 import { usageError } from './cliFlags.js';
+import {
+  isValidMonitorThreshold,
+  MONITOR_THRESHOLD_KEYS,
+  MONITOR_THRESHOLD_SPECS,
+  MonitorThresholds,
+} from './monitorThresholds.js';
 
 export const MAX_CONFIG_BYTES = 1024 * 1024; // 1 MiB
 export const MAX_CONFIG_DEPTH = 16;
@@ -55,6 +61,7 @@ export interface AgentsecConfig {
   allowIncompleteImpact?: boolean;
   failOnUnreached?: boolean;
   agentSecurity?: AgentSecurityPolicy;
+  monitor?: Partial<MonitorThresholds>;
 }
 
 export interface ProtectedPolicyProvenance {
@@ -91,6 +98,7 @@ const KNOWN_KEYS = new Set([
   'allowIncompleteImpact', 'allow-incomplete-impact',
   'failOnUnreached', 'fail-on-unreached',
   'agentSecurity', 'agent-security',
+  'monitor',
 ]);
 
 const KNOWN_AGENT_SEC_KEYS = new Set([
@@ -209,6 +217,36 @@ function pickStrict(
   if (hasCamel) return { key: camel, val: obj[camel] };
   if (hasKebab && kebab) return { key: kebab, val: obj[kebab] };
   return undefined;
+}
+
+function parseMonitorThresholds(raw: unknown, source: string): Partial<MonitorThresholds> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw usageError(`Invalid config in ${source}: 'monitor' must be an object`, 'InvalidConfig');
+  }
+  const obj = raw as Record<string, unknown>;
+  const known = new Set(MONITOR_THRESHOLD_KEYS.flatMap((k) => [k, MONITOR_THRESHOLD_SPECS[k].kebab]));
+  for (const k of Object.keys(obj)) {
+    if (!known.has(k)) {
+      throw usageError(
+        `Invalid config in ${source}: unknown key 'monitor.${k}' (supported: ${MONITOR_THRESHOLD_KEYS.join(', ')})`,
+        'InvalidConfig'
+      );
+    }
+  }
+  const out: Partial<MonitorThresholds> = {};
+  for (const key of MONITOR_THRESHOLD_KEYS) {
+    const spec = MONITOR_THRESHOLD_SPECS[key];
+    const entry = pickStrict(obj, `${source} (monitor)`, key, spec.kebab);
+    if (!entry) continue;
+    if (!isValidMonitorThreshold(key, entry.val)) {
+      throw usageError(
+        `Invalid config in ${source}: 'monitor.${entry.key}' must be an integer between 1 and ${spec.max}`,
+        'InvalidConfig'
+      );
+    }
+    out[key] = entry.val;
+  }
+  return out;
 }
 
 export function parseAgentsecConfig(
@@ -417,6 +455,9 @@ export function parseAgentsecConfig(
     out.agentSecurity = policy;
   }
 
+  const monitorEntry = pick('monitor');
+  if (monitorEntry) out.monitor = parseMonitorThresholds(monitorEntry.val, source);
+
   return { config: out, warnings };
 }
 
@@ -598,6 +639,21 @@ export function enforceProtectedPolicy(
     rejectWeakening('allowInconclusive', 'cannot allow INCONCLUSIVE under protected policy');
   }
 
+  // Thresholds the protected policy omits are held to the built-in defaults, so a candidate can only tighten them.
+  for (const key of MONITOR_THRESHOLD_KEYS) {
+    const cand = candidate.monitor?.[key];
+    if (cand === undefined) continue;
+    const spec = MONITOR_THRESHOLD_SPECS[key];
+    const prot = protectedCfg.monitor?.[key];
+    const baseline = prot ?? spec.default;
+    if (spec.weakerWhen === 'higher' ? cand > baseline : cand < baseline) {
+      rejectWeakening(
+        `monitor.${key}`,
+        `candidate ${cand} is weaker than ${prot === undefined ? 'built-in default' : 'protected'} ${baseline}`
+      );
+    }
+  }
+
   // 01: Prevent candidate-only publicActions exemptions under protected policy (case-insensitive comparison)
   const candPublic = candidate.agentSecurity?.publicActions;
   const protPublic = protectedCfg.agentSecurity?.publicActions;
@@ -643,6 +699,10 @@ export function enforceProtectedPolicy(
     ...protectedCfg,
     ...(protectedCfg.triage !== undefined ? { triage: protectedCfg.triage } : {}),
     ...(mergedAgentSec ? { agentSecurity: mergedAgentSec } : {}),
+    // Candidate thresholds were verified above to be at least as strict, so tighter values take effect.
+    ...(protectedCfg.monitor || candidate.monitor
+      ? { monitor: { ...protectedCfg.monitor, ...candidate.monitor } }
+      : {}),
   };
 }
 
