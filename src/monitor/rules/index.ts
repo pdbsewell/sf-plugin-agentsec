@@ -500,7 +500,6 @@ export function evaluateMonitorRules(
         const first = events[burst.start];
         const last = events[burst.end];
         const peakCount = burst.peakEnd - burst.peakStart + 1;
-        const totalCount = burst.end - burst.start + 1;
         const evIds = [events[burst.peakStart], events[burst.peakEnd]].map((e) =>
           pushEvidence({
             sourceId: e.sourceId,
@@ -534,9 +533,8 @@ export function evaluateMonitorRules(
           actorRef,
           firstSeen: first.eventTime,
           lastSeen: last.eventTime,
-          observed: `Observed ${peakCount} distinct EventLogFile API rows for pseudonymous actor '${actorRef}' within ${policy.apiWindowMinutes} minute(s).${
-            totalCount > peakCount ? ` The whole burst had ${totalCount} rows.` : ''
-          }`,
+          // `--resume` alerts again when this text changes, so it holds only the peak, not a running total.
+          observed: `Observed ${peakCount} distinct EventLogFile API rows for pseudonymous actor '${actorRef}' within ${policy.apiWindowMinutes} minute(s).`,
           expected: `API requests per actor per ${policy.apiWindowMinutes}-minute window should stay at or below ${policy.maxApiRequestsPerActorWindow}.`,
           uncertainty:
             'Org-level EventLogFile rows are not attributed to a specific Agentforce session and may belong to a shared integration user or scheduled batch job.',
