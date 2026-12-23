@@ -32,6 +32,7 @@ import { computePolicyDigest, MonitorPolicy, MonitorPolicyOverrides, resolveMoni
 import { createPseudonymizer, sha256Hex } from './privacy.js';
 import { toMonitorHtmlReport, toMonitorRiskReport } from './reports.js';
 import { evaluateMonitorRules } from './rules/index.js';
+import { evidenceClassForEventLogType } from './sources/eventRegistry.js';
 import { readMonitorExports } from './sources/exportReader.js';
 import {
   readLiveSingleSession,
@@ -163,6 +164,21 @@ function recordShortEventWindowGaps(
     );
   }
   return reasons;
+}
+
+/** Marks the rules whose event logs were left unread at a scan limit, so a quiet result is not read as clean. */
+function recordUnreadEventFiles(ruleCoverage: MonitorCoverage['rules'], sources: SourceCoverage[]): void {
+  for (const src of sources) {
+    for (const [eventType, count] of Object.entries(src.unreadEventFiles ?? {})) {
+      const evidence = evidenceClassForEventLogType(eventType);
+      const ruleId =
+        evidence === 'api_events' ? 'RT-ABUSE-001' : evidence === 'login_events' ? 'RT-LOGIN-001' : undefined;
+      const cov = ruleCoverage.find((r) => r.ruleId === ruleId);
+      if (cov) {
+        cov.skipReasons['event_log_files_not_read'] = (cov.skipReasons['event_log_files_not_read'] ?? 0) + count;
+      }
+    }
+  }
 }
 
 let cachedPluginVersion: string | undefined;
@@ -541,6 +557,7 @@ export async function runLiveMonitorScan(
     const windowGaps = allowedSources.has('events')
       ? recordShortEventWindowGaps(evalOut.ruleCoverage, policy, sinceBySource.events, resolvedUntil)
       : [];
+    recordUnreadEventFiles(evalOut.ruleCoverage, live.sourceCoverage);
     const coverage = buildSharedCoverage({
       requestedWindow: { start: earliestSince, end: resolvedUntil },
       reconstructed,

@@ -39,10 +39,12 @@ import {
   sanitizeDisplayText,
   sha256Hex,
 } from '../privacy.js';
+import { dropDuplicateApiRows } from './apiDuplicates.js';
 import {
   canonicalizeActorIdentifier,
   classifyEventLogType,
   classifyLoginStatus,
+  type EventLogCategory,
   evidenceClassForEventLogType,
   MONITORED_EVENT_LOG_TYPES,
   validateEventLogHeaders,
@@ -51,7 +53,8 @@ import { parseRfc4180Csv } from './exportReader.js';
 
 export const DEFAULT_MAX_SESSIONS = 200;
 export const DEFAULT_MAX_SOQL_PAGES = 25;
-export const DEFAULT_MAX_REQUESTS = 120;
+/** Leaves room for one request per event log file (see DEFAULT_MAX_EVENT_FILES) besides the trace queries. */
+export const DEFAULT_MAX_REQUESTS = 400;
 export const DEFAULT_MAX_EVENT_FILES = 300;
 export const DEFAULT_MAX_EVENT_BYTES = 20 * 1024 * 1024; // 20 MiB total CSV budget
 /** Action steps sampled by discovery to find one with an output; some actions return none. */
@@ -697,6 +700,61 @@ export async function discoverOrgMonitorCapabilities(
   };
 }
 
+interface PlannedEventFile {
+  f: AnyRecord;
+  et: string;
+  category: EventLogCategory;
+  rawFileId?: string;
+  iv: string;
+  seq: string;
+  logUrl: string;
+}
+
+function countByType(types: string[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const t of types) counts[t] = (counts[t] ?? 0) + 1;
+  return counts;
+}
+
+/** Coverage gap for files left unread at a limit: how many, of which types, and the period they span. */
+function describeUnreadFiles(
+  unread: PlannedEventFile[],
+  limit: string,
+  since: string | undefined,
+  until: string
+): string {
+  const types = Object.entries(countByType(unread.map((p) => p.et)))
+    .map(([type, count]) => `${type} ${count}`)
+    .join(', ');
+  let from = Infinity;
+  let to = -Infinity;
+  for (const { f, iv } of unread) {
+    const start = Date.parse(normalizeTimestamp(f.LogDate).iso ?? '');
+    if (Number.isNaN(start)) continue;
+    from = Math.min(from, start);
+    to = Math.max(to, start + (iv === 'hourly' ? 3_600_000 : 86_400_000));
+  }
+  if (since) from = Math.max(from, Date.parse(since));
+  to = Math.min(to, Date.parse(until));
+  const period =
+    Number.isFinite(from) && from < to
+      ? `, covering ${new Date(from).toISOString()} to ${new Date(to).toISOString()}`
+      : '';
+  return `${unread.length} EventLogFile file(s) not read (${types})${period}: scan stopped at ${limit}`;
+}
+
+/**
+ * Size of a CSV that the client library has already decoded into records. Serializing the records as JSON would
+ * repeat every column name on every row and roughly double the size.
+ */
+function decodedCsvBytes(rows: unknown[]): number {
+  const lineBytes = (cells: unknown[]): number =>
+    cells.reduce<number>((sum, c) => sum + Buffer.byteLength(String(c ?? ''), 'utf8') + 3, 0);
+  const records = rows.filter((r): r is AnyRecord => Boolean(r) && typeof r === 'object');
+  if (records.length === 0) return 0;
+  return records.reduce((sum, r) => sum + lineBytes(Object.values(r)), lineBytes(Object.keys(records[0])));
+}
+
 export interface LiveReadResult {
   orgScope: string;
   dataSpace: string;
@@ -964,7 +1022,6 @@ export async function readLiveTelemetry(
     const observedTypes = new Set<string>();
     const eventSince = options.sinceBySource.events;
     const until = options.until;
-    const seenCrossFeedApiReqs = new Set<string>();
 
     try {
       const desc = await conn.sobject('EventLogFile').describe();
@@ -1033,6 +1090,7 @@ export async function readLiveTelemetry(
 
       const apiVer = conn.getApiVersion();
       const seenFileKeys = new Set<string>();
+      const plan: PlannedEventFile[] = [];
 
       for (const f of mergedFileRecords) {
         const et = normalizeSentinel(f.EventType) ?? '';
@@ -1068,18 +1126,27 @@ export async function readLiveTelemetry(
           continue;
         }
 
+        plan.push({ f, et, category, rawFileId, iv, seq, logUrl });
+      }
+
+      // Login logs are small, so read them first: large API logs must not use up the budget they share.
+      plan.sort((x, y) => Number(y.category === 'login') - Number(x.category === 'login'));
+
+      const stopReading = (firstUnread: number, limit: string): void => {
+        cov.truncated = true;
+        cov.unreadEventFiles = countByType(plan.slice(firstUnread).map((p) => p.et));
+        incompleteReasons.push(describeUnreadFiles(plan.slice(firstUnread), limit, eventSince, until));
+      };
+
+      for (const [index, { f, et, category, rawFileId, iv, seq, logUrl }] of plan.entries()) {
         // Pre-check declared length before downloading
         const declaredLen = Number(f.LogFileLength ?? 0);
         if (declaredLen > 0 && budget.bytesUsed + declaredLen > budget.maxBytes) {
-          cov.truncated = true;
-          incompleteReasons.push(
-            `EventLogFile download reached byte budget (${budget.maxBytes} bytes); remaining log file(s) skipped`
-          );
+          stopReading(index, `${budget.maxBytes}-byte download limit`);
           break;
         }
         if (!consumeRequest(budget)) {
-          cov.truncated = true;
-          incompleteReasons.push(budget.exceededReason ?? 'EventLogFile download hit request/deadline budget');
+          stopReading(index, budget.exceededReason ?? 'request or time limit');
           break;
         }
 
@@ -1090,13 +1157,10 @@ export async function readLiveTelemetry(
           typeof csvBody === 'string'
             ? Buffer.byteLength(csvBody, 'utf8')
             : Array.isArray(csvBody)
-              ? Buffer.byteLength(JSON.stringify(csvBody), 'utf8')
+              ? decodedCsvBytes(csvBody)
               : 0;
         if (budget.bytesUsed + actualBytes > budget.maxBytes) {
-          cov.truncated = true;
-          incompleteReasons.push(
-            `EventLogFile payload exceeded actual byte budget (${budget.maxBytes} bytes); file skipped`
-          );
+          stopReading(index, `${budget.maxBytes}-byte download limit`);
           break;
         }
         budget.bytesUsed += actualBytes;
@@ -1208,17 +1272,6 @@ export async function readLiveTelemetry(
             pushObs(obs, cov);
           } else {
             eventEvidence.add('api_events');
-            // Fix 09: Deduplicate overlapping API feeds (e.g. ApiTotalUsage + RestApi) across DIFFERENT files
-            if (requestRef) {
-              const crossFeedKey = `${requestRef}|${ts.iso}|${actorRef ?? ''}`;
-              const sameFileKey = `${fileRef}|${crossFeedKey}`;
-              if (seenCrossFeedApiReqs.has(crossFeedKey) && !seenCrossFeedApiReqs.has(sameFileKey)) {
-                cov.duplicateRows += 1;
-                continue;
-              }
-              seenCrossFeedApiReqs.add(crossFeedKey);
-              seenCrossFeedApiReqs.add(sameFileKey);
-            }
             const statusNum = get('STATUS_CODE') ? Number(get('STATUS_CODE')) : undefined;
             const obs: ApiEventObservation = {
               kind: 'api_event',
@@ -1276,6 +1329,7 @@ export async function readLiveTelemetry(
         reasonCode: safe.code,
       });
     }
+    cov.duplicateRows += dropDuplicateApiRows(observations);
     sourceCoverage.push(cov);
   }
 

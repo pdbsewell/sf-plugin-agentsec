@@ -25,6 +25,13 @@ export function describeCoverageGap(reason: string): CoverageGapAdvice {
         "Confirm Agentforce Session Tracing is enabled in Data 360 and allow time for recent turns to finish ingesting (an agent's opening greeting is not counted). Re-run with `--resume` after ingestion catches up.",
     };
   }
+  if (lower.includes('file(s) not read')) {
+    return {
+      reason,
+      howToClose:
+        'Run separate scans over shorter periods (`--since` / `--until`), or raise `--max-event-bytes` if the download limit was reached.',
+    };
+  }
   if (lower.includes('unrecognized type')) {
     return {
       reason,
