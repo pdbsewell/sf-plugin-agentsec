@@ -274,6 +274,8 @@ export interface SourceCoverage {
   duplicateRows: number;
   truncated: boolean;
   errors: string[];
+  /** Event log files left unread at a scan limit, by event type. Reported as a coverage gap. */
+  unreadEventFiles?: Record<string, number>;
   /** Row counts for recognized step types that no rule evaluates. */
   unevaluatedStepTypes?: Record<string, number>;
   /** Rows whose step type is not recognized. Reported as a coverage gap. */

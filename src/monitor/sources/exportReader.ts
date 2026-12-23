@@ -44,6 +44,7 @@ import {
   sanitizeDisplayText,
   sha256Hex,
 } from '../privacy.js';
+import { dropDuplicateApiRows } from './apiDuplicates.js';
 import {
   canonicalizeActorIdentifier,
   classifyEventLogType,
@@ -356,7 +357,6 @@ export function readMonitorExports(
       headers.forEach((h, idx) => headerIndex.set(h.toUpperCase(), idx));
       const rawFileId = sha256Hex(`${path.basename(filePath)}:${csvText.slice(0, 512)}`).slice(0, 12);
       const fileRef = pseudonymizeSourceRef(pseudonymizer, orgScope, dataSpace, 'elffile', rawFileId);
-      const seenApiReqs = new Set<string>();
 
       for (let rIdx = 0; rIdx < rows.length; rIdx++) {
         const cols = rows[rIdx];
@@ -430,21 +430,6 @@ export function readMonitorExports(
           pushObs(obs, eventCov);
         } else {
           eventEvidenceSet.add('api_events');
-          // Deduplicate identical requests across overlapping API feeds (e.g. ApiTotalUsage + RestApi)
-          if (requestRef && ts.iso) {
-            const crossFeedKey = `${requestRef}|${ts.iso}|${actorRef ?? ''}`;
-            if (seenApiReqs.has(crossFeedKey)) {
-              // Keep distinct rows within the SAME file (M0 duplicate REQUEST_ID finding),
-              // only deduplicate across DIFFERENT event types/files
-              const sameFileKey = `${fileRef}|${crossFeedKey}`;
-              if (!seenApiReqs.has(sameFileKey)) {
-                eventCov.duplicateRows += 1;
-                continue;
-              }
-            }
-            seenApiReqs.add(crossFeedKey);
-            seenApiReqs.add(`${fileRef}|${crossFeedKey}`);
-          }
           const statusNum = get('STATUS_CODE') ? Number(get('STATUS_CODE')) : undefined;
           const obs: ApiEventObservation = {
             kind: 'api_event',
@@ -686,6 +671,8 @@ export function readMonitorExports(
       else if (base.includes('session')) ingestSessions(recs);
     }
   }
+
+  eventCov.duplicateRows += dropDuplicateApiRows(observations);
 
   // Pass 2: Materialize STDM messages, steps, and guardrail categories with resolved session/agent metadata
   for (const r of rawMessages) {
