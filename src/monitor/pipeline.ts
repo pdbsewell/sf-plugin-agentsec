@@ -109,6 +109,11 @@ function buildSharedCoverage(params: {
     if (src.truncated) {
       reasons.add(`Source '${src.source}' reached a row, page, byte, or request budget cap`);
     }
+    if (src.unrecognizedSteps) {
+      reasons.add(
+        `Source '${src.source}' had ${src.unrecognizedSteps} execution step(s) of an unrecognized type that no rule evaluated`
+      );
+    }
     for (const err of src.errors) {
       reasons.add(`Source '${src.source}' error: ${err}`);
     }

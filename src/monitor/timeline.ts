@@ -14,6 +14,7 @@ import {
   ApiEventObservation,
   EvidenceClass,
   LoginEventObservation,
+  MessageObservation,
   MonitorObservation,
   SessionTimeline,
 } from './contracts.js';
@@ -43,6 +44,36 @@ function inWindow(iso: string | undefined, sinceMs?: number, untilMs?: number): 
   if (sinceMs !== undefined && ms < sinceMs) return false;
   if (untilMs !== undefined && ms >= untilMs) return false;
   return true;
+}
+
+/**
+ * Returns, per session, the opening interaction when it holds only agent messages. An agent's greeting runs no
+ * steps, so it is not a tracing gap. Needs every message in the session to be timestamped and tied to an
+ * interaction, and is computed before window filtering so a mid-session turn never looks like the opening one.
+ */
+function findGreetingInteractions(observations: MonitorObservation[]): Map<string, string> {
+  const messagesBySession = new Map<string, MessageObservation[]>();
+  for (const o of observations) {
+    if (o.kind !== 'message' || !o.sessionRef) continue;
+    const list = messagesBySession.get(o.sessionRef) ?? [];
+    list.push(o);
+    messagesBySession.set(o.sessionRef, list);
+  }
+
+  const greetings = new Map<string, string>();
+  for (const [sessionRef, messages] of messagesBySession) {
+    if (messages.some((m) => !m.eventTime || !m.interactionRef)) continue;
+    const first = messages.reduce((a, b) => (b.eventTime! < a.eventTime! ? b : a));
+    const opening = messages.filter((m) => m.interactionRef === first.interactionRef);
+    const others = messages.filter((m) => m.interactionRef !== first.interactionRef);
+    if (
+      opening.every((m) => m.direction === 'output') &&
+      others.every((m) => m.eventTime! > first.eventTime!)
+    ) {
+      greetings.set(sessionRef, first.interactionRef!);
+    }
+  }
+  return greetings;
 }
 
 export function reconstructTimelines(
@@ -88,6 +119,7 @@ export function reconstructTimelines(
     bySessionKey.set(key, list);
   }
 
+  const greetings = findGreetingInteractions(observations);
   const timelines: SessionTimeline[] = [];
   let truncatedSessions = 0;
 
@@ -171,7 +203,8 @@ export function reconstructTimelines(
     const turnInts = turnInteractionsBySession.get(first.sessionRef!) ?? new Set<string>();
     let missingStepTurns = 0;
     for (const intRef of turnInts) {
-      if (!interactionsWithSteps.has(intRef)) missingStepTurns += 1;
+      if (interactionsWithSteps.has(intRef) || greetings.get(first.sessionRef!) === intRef) continue;
+      missingStepTurns += 1;
     }
 
     timelines.push({

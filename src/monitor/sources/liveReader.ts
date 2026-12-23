@@ -25,6 +25,7 @@ import {
   MonitorSourceKind,
   normalizeSentinel,
   normalizeTimestamp,
+  recordUnevaluatedStep,
   SessionEndObservation,
   SourceCapability,
   SourceCoverage,
@@ -53,6 +54,8 @@ export const DEFAULT_MAX_SOQL_PAGES = 25;
 export const DEFAULT_MAX_REQUESTS = 120;
 export const DEFAULT_MAX_EVENT_FILES = 300;
 export const DEFAULT_MAX_EVENT_BYTES = 20 * 1024 * 1024; // 20 MiB total CSV budget
+/** Action steps sampled by discovery to find one with an output; some actions return none. */
+const ACTION_PROBE_ROWS = 25;
 export const DEFAULT_DEADLINE_MS = 120_000;
 
 type AnyRecord = Record<string, unknown>;
@@ -347,6 +350,18 @@ async function queryStdmTable(
   };
 }
 
+/**
+ * `shield_hourly_or_full`: Hourly files were observed. `daily_only`: the org can hold Hourly files but only Daily
+ * ones were observed. `standard_free_daily`: the org has no `Interval` field, so files are daily.
+ * `none_observed`: `EventLogFile` is readable but returned no files.
+ */
+export type EventLogTier =
+  | 'shield_hourly_or_full'
+  | 'daily_only'
+  | 'standard_free_daily'
+  | 'none_observed'
+  | 'unavailable';
+
 export interface DiscoveryReport {
   orgScope: string;
   apiVersion: string;
@@ -354,7 +369,9 @@ export interface DiscoveryReport {
   activeDataSpace: string;
   /** Data Spaces where `ssot__AiAgentSession__dlm` was accessible (populated when probing multi-space orgs). */
   tracesDataSpaces?: string[];
-  eventLogTier: 'shield_hourly_or_full' | 'standard_free_daily' | 'unavailable';
+  eventLogTier: EventLogTier;
+  /** File intervals actually observed. Empty when no files were returned or the org has no `Interval` field. */
+  eventLogIntervals: Array<'Hourly' | 'Daily'>;
   capabilities: SourceCapability[];
   unlockedRules: string[];
   unavailableRules: Array<{ ruleId: string; reason: string }>;
@@ -416,53 +433,80 @@ export async function discoverOrgMonitorCapabilities(
   let interactionsAccessible = false;
   let anyStdmRows = false;
 
+  const stepTypeOf = (r: AnyRecord): string =>
+    (normalizeSentinel(r.ssot__AiAgentInteractionStepType__c) ?? '').toUpperCase();
+
   const stdmChecks: Array<{
     name: string;
     soql: string;
-    evidenceWhenRows: EvidenceClass[];
-    requiredForHydration?: boolean;
+    /** Evidence credited for the rows returned; returns nothing when no row proves it. */
+    evidence: (rows: AnyRecord[]) => EvidenceClass[];
+    maxRows?: number;
   }> = [
     {
       name: 'session',
       soql: 'SELECT ssot__Id__c, ssot__StartTimestamp__c FROM ssot__AiAgentSession__dlm LIMIT 1',
-      evidenceWhenRows: ['session_metadata'],
-      requiredForHydration: true,
+      evidence: () => ['session_metadata'],
     },
     {
       name: 'participant',
       soql: 'SELECT ssot__AiAgentSessionId__c, ssot__AiAgentApiName__c FROM ssot__AiAgentSessionParticipant__dlm LIMIT 1',
-      evidenceWhenRows: ['agent_attribution'],
+      evidence: () => ['agent_attribution'],
     },
     {
       name: 'interaction',
       soql: 'SELECT ssot__Id__c, ssot__AiAgentSessionId__c FROM ssot__AiAgentInteraction__dlm LIMIT 1',
-      evidenceWhenRows: [],
-      requiredForHydration: true,
+      evidence: () => [],
     },
     {
       name: 'message',
       soql: 'SELECT ssot__Id__c, ssot__ContentText__c FROM ssot__AiAgentInteractionMessage__dlm LIMIT 1',
-      evidenceWhenRows: ['messages'],
+      evidence: () => ['messages'],
     },
+    // Each kind of step evidence needs its own probe: one arbitrary step row proves only its own type.
     {
       name: 'step',
-      soql: 'SELECT ssot__Id__c, ssot__AiAgentInteractionStepType__c, ssot__OutputValueText__c FROM ssot__AiAgentInteractionStep__dlm LIMIT 1',
-      evidenceWhenRows: ['action_steps', 'action_payloads', 'llm_steps', 'guardrails', 'variable_updates'],
+      soql: `SELECT ssot__Id__c, ssot__AiAgentInteractionStepType__c, ssot__OutputValueText__c FROM ssot__AiAgentInteractionStep__dlm WHERE ssot__AiAgentInteractionStepType__c IN ('ACTION_STEP', 'PLATFORM_ACTION_STEP') LIMIT ${ACTION_PROBE_ROWS}`,
+      maxRows: ACTION_PROBE_ROWS,
+      evidence: (rows) => {
+        const actions = rows.filter((r) => ['ACTION_STEP', 'PLATFORM_ACTION_STEP'].includes(stepTypeOf(r)));
+        if (actions.length === 0) return [];
+        return actions.some((r) => tryParseJsonTransient(r.ssot__OutputValueText__c) !== undefined)
+          ? ['action_steps', 'action_payloads']
+          : ['action_steps'];
+      },
     },
+    ...(
+      [
+        ['LLM_STEP', 'llm_steps'],
+        ['TRUST_GUARDRAILS_STEP', 'guardrails'],
+        ['VARIABLE_UPDATE_STEP', 'variable_updates'],
+      ] as const
+    ).map(([stepType, evidenceClass]) => ({
+      name: 'step',
+      soql: `SELECT ssot__Id__c, ssot__AiAgentInteractionStepType__c FROM ssot__AiAgentInteractionStep__dlm WHERE ssot__AiAgentInteractionStepType__c = '${stepType}' LIMIT 1`,
+      evidence: (rows: AnyRecord[]): EvidenceClass[] =>
+        rows.some((r) => stepTypeOf(r) === stepType) ? [evidenceClass] : [],
+    })),
   ];
 
   for (const chk of stdmChecks) {
     try {
-      const r = await queryStdmTable(conn, activeSpace, chk.soql, { maxRows: 1, maxPages: 1, budget });
+      const r = await queryStdmTable(conn, activeSpace, chk.soql, {
+        maxRows: chk.maxRows ?? 1,
+        maxPages: 1,
+        budget,
+      });
       traceSchemaAvailable.add(chk.name);
       if (chk.name === 'interaction') interactionsAccessible = true;
       if (r.records.length > 0) {
         anyStdmRows = true;
-        for (const ev of chk.evidenceWhenRows) traceObservedEvidence.add(ev);
+        for (const ev of chk.evidence(r.records)) traceObservedEvidence.add(ev);
       }
     } catch (err) {
       const safe = classifySafeMonitorError(err);
-      traceErrors.push(`${chk.name}:${safe.code}`);
+      const reason = `${chk.name}:${safe.code}`;
+      if (!traceErrors.includes(reason)) traceErrors.push(reason);
     }
   }
 
@@ -496,7 +540,9 @@ export async function discoverOrgMonitorCapabilities(
   });
 
   // 2. Probe EventLogFile using shared verified eventRegistry (Fix 09 & 13)
-  let eventLogTier: DiscoveryReport['eventLogTier'] = 'unavailable';
+  let eventLogTier: EventLogTier = 'unavailable';
+  let eventLogHasInterval = false;
+  const eventLogIntervals: DiscoveryReport['eventLogIntervals'] = [];
   const eventObservedEvidence = new Set<EvidenceClass>();
   const eventTypes: string[] = [];
   let eventStatus: SourceCapability['status'] = 'unavailable';
@@ -507,26 +553,32 @@ export async function discoverOrgMonitorCapabilities(
   try {
     const desc = await conn.sobject('EventLogFile').describe();
     const fieldSet = new Set(desc.fields.map((f) => f.name));
-    const hasInterval = fieldSet.has('Interval');
-    eventLogTier = hasInterval ? 'shield_hourly_or_full' : 'standard_free_daily';
+    eventLogHasInterval = fieldSet.has('Interval');
 
     // Salesforce EventLogFile omits Hourly rows unless Interval = 'Hourly' is queried explicitly.
-    const aggQueries = hasInterval
+    const aggQueries: Array<{ interval?: 'Hourly' | 'Daily'; soql: string }> = eventLogHasInterval
       ? [
-          "SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile WHERE Interval = 'Hourly' GROUP BY EventType ORDER BY EventType",
-          "SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile WHERE Interval = 'Daily' GROUP BY EventType ORDER BY EventType",
+          {
+            interval: 'Hourly',
+            soql: "SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile WHERE Interval = 'Hourly' GROUP BY EventType ORDER BY EventType",
+          },
+          {
+            interval: 'Daily',
+            soql: "SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile WHERE Interval = 'Daily' GROUP BY EventType ORDER BY EventType",
+          },
         ]
       : [
-          'SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile GROUP BY EventType ORDER BY EventType',
+          { soql: 'SELECT EventType, MIN(LogDate) earliest, MAX(LogDate) latest FROM EventLogFile GROUP BY EventType ORDER BY EventType' },
         ];
 
     const seenEventTypes = new Set<string>();
-    for (const q of aggQueries) {
-      const agg = await queryBounded(conn, q, { maxRows: 100, maxPages: 2, budget });
+    for (const { interval, soql } of aggQueries) {
+      const agg = await queryBounded(conn, soql, { maxRows: 100, maxPages: 2, budget });
       for (const r of agg.records) {
         const et = normalizeSentinel(r.EventType);
         if (!et) continue;
         seenEventTypes.add(et);
+        if (interval && !eventLogIntervals.includes(interval)) eventLogIntervals.push(interval);
         const evClass = evidenceClassForEventLogType(et);
         if (evClass) eventObservedEvidence.add(evClass);
         const eIso = normalizeTimestamp(r.earliest).iso;
@@ -537,6 +589,9 @@ export async function discoverOrgMonitorCapabilities(
     }
     eventTypes.push(...[...seenEventTypes].sort());
     eventStatus = eventTypes.length > 0 ? 'available' : 'no_rows';
+    if (eventTypes.length === 0) eventLogTier = 'none_observed';
+    else if (!eventLogHasInterval) eventLogTier = 'standard_free_daily';
+    else eventLogTier = eventLogIntervals.includes('Hourly') ? 'shield_hourly_or_full' : 'daily_only';
   } catch (err) {
     const safe = classifySafeMonitorError(err);
     eventReason = safe.code;
@@ -621,7 +676,7 @@ export async function discoverOrgMonitorCapabilities(
     );
   } else if (eventStatus === 'no_rows') {
     permissionHints.push(
-      eventLogTier === 'shield_hourly_or_full'
+      eventLogHasInterval
         ? 'EventLogFile is accessible but returned 0 Hourly or Daily rows. Confirm Event Monitoring log file generation is enabled in Setup -> Event Monitoring Settings.'
         : 'EventLogFile is accessible but returned 0 rows. Non-Shield orgs have a ~14–15h publication lag and 24–48h retention, or Event Monitoring log generation may be disabled.'
     );
@@ -634,6 +689,7 @@ export async function discoverOrgMonitorCapabilities(
     activeDataSpace: activeSpace,
     ...(tracesDataSpaces.length > 0 ? { tracesDataSpaces } : {}),
     eventLogTier,
+    eventLogIntervals,
     capabilities,
     unlockedRules,
     unavailableRules,
@@ -1584,6 +1640,8 @@ async function hydrateStdmChildren(
             endType: subType ?? 'SESSION_END',
           };
           pushObs(obs);
+        } else {
+          recordUnevaluatedStep(cov, stepType);
         }
       }
     } catch (err) {

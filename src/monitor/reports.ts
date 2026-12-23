@@ -22,7 +22,14 @@ export function describeCoverageGap(reason: string): CoverageGapAdvice {
     return {
       reason,
       howToClose:
-        'Confirm Agentforce Session Tracing is enabled in Data 360 and allow time for recent turns to finish ingesting (simple greeting/empty turns may also have no steps). Re-run with `--resume` after ingestion catches up.',
+        "Confirm Agentforce Session Tracing is enabled in Data 360 and allow time for recent turns to finish ingesting (an agent's opening greeting is not counted). Re-run with `--resume` after ingestion catches up.",
+    };
+  }
+  if (lower.includes('unrecognized type')) {
+    return {
+      reason,
+      howToClose:
+        'Update sf-plugin-agentsec to the latest version. If the gap remains, Salesforce has added a trace step type that the plugin does not support yet; please report it.',
     };
   }
   if (
@@ -113,6 +120,11 @@ export function toMonitorHtmlReport(result: MonitorScanResult): string {
       </tr>`
     )
     .join('\n');
+
+  const unevaluatedSteps = coverage.sources
+    .flatMap((s) => Object.entries(s.unevaluatedStepTypes ?? {}))
+    .map(([type, count]) => `<code>${escapeHtml(type)}</code> (${count})`)
+    .join(', ');
 
   const ruleRows = coverage.rules
     .map(
@@ -216,6 +228,7 @@ export function toMonitorHtmlReport(result: MonitorScanResult): string {
     <thead><tr><th>Source</th><th>Files</th><th>Rows Read</th><th>Malformed</th><th>Duplicates</th><th>Truncated</th></tr></thead>
     <tbody>${sourceRows}</tbody>
   </table>
+  ${unevaluatedSteps ? `<p>Trace steps read but not used by any rule: ${unevaluatedSteps}</p>` : ''}
   <table>
     <thead><tr><th>Rule</th><th>Eligible</th><th>Evaluated</th><th>Skipped</th><th>Findings</th><th>Skip Reasons</th></tr></thead>
     <tbody>${ruleRows}</tbody>

@@ -69,6 +69,14 @@ test('M2 discoverOrgMonitorCapabilities: detects free vs Shield EventLogFile tie
     getApiVersion: () => '68.0',
     async query<T>(soql: string) {
       if (soql.includes('FROM DataSpace')) return { records: [{ DataSpaceApiName: 'default' }] as T[], done: true };
+      if (soql.includes('FROM ssot__AiAgentInteractionStep__dlm') && soql.includes("'ACTION_STEP'")) {
+        return {
+          records: [
+            { ssot__Id__c: 'ST1', ssot__AiAgentInteractionStepType__c: 'ACTION_STEP', ssot__OutputValueText__c: '{"ok":true}' },
+          ] as T[],
+          done: true,
+        };
+      }
       if (soql.includes('FROM ssot__AiAgent')) return { records: [{ ssot__Id__c: 'S1' }] as T[], done: true };
       if (soql.includes('FROM EventLogFile')) {
         return {
@@ -524,6 +532,8 @@ test('EventLogFile queries Hourly and Daily separately when Interval exists, omi
   {
     const { conn, downloadedUrls } = makeEventOrg('hourly_only');
     const disc = await discoverOrgMonitorCapabilities(conn, '00D000000000001');
+    assert.equal(disc.eventLogTier, 'shield_hourly_or_full');
+    assert.deepEqual(disc.eventLogIntervals, ['Hourly']);
     const evCap = disc.capabilities.find((c) => c.source === 'events');
     assert.equal(evCap?.status, 'available');
     assert.deepEqual(evCap?.supportedEventTypes, ['RestApi']);
@@ -544,6 +554,8 @@ test('EventLogFile queries Hourly and Daily separately when Interval exists, omi
   {
     const { conn, downloadedUrls } = makeEventOrg('daily_only');
     const disc = await discoverOrgMonitorCapabilities(conn, '00D000000000001');
+    assert.equal(disc.eventLogTier, 'daily_only');
+    assert.deepEqual(disc.eventLogIntervals, ['Daily']);
     assert.equal(disc.capabilities.find((c) => c.source === 'events')?.status, 'available');
     const scan = await runLiveMonitorScan({
       connection: conn,
@@ -590,6 +602,9 @@ test('EventLogFile queries Hourly and Daily separately when Interval exists, omi
   // 5. 0 files returned -> explicit coverage gap in scan & risk report
   {
     const { conn } = makeEventOrg('zero_files');
+    const disc = await discoverOrgMonitorCapabilities(conn, '00D000000000001');
+    assert.equal(disc.eventLogTier, 'none_observed');
+    assert.deepEqual(disc.eventLogIntervals, []);
     const scan = await runLiveMonitorScan({
       connection: conn,
       orgScope: '00D000000000001',
