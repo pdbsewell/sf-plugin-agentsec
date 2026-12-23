@@ -80,6 +80,14 @@ sf agentsec monitor report --run-dir .agentsec/monitor/live-01 --format html -f 
 - `2` — Usage / configuration error
 - `3` — Entry-gate unwalkable or reachability circuit breaker abort (`test run`), or incomplete telemetry coverage (`monitor scan --fail-on-incomplete` / `monitor session`)
 
+## Releasing
+
+Merging a version bump to `main` publishes it. The [release workflow](.github/workflows/release.yml) runs the tests, creates the `vX.Y.Z` tag, and publishes to npm. Merges that do not change the version publish nothing, and nobody pushes tags by hand.
+
+To prepare a release, set the same new `X.Y.Z` version in `package.json`, `package-lock.json`, `oclif.manifest.json`, and the `docs/MANUAL.md` header in your pull request. `npm test` fails if they differ.
+
+If a release run fails, use **Re-run all jobs** on that run. It picks up where the release stopped, even if the tag already exists. If the code needs a fix after the tag was created, bump to the next version.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
