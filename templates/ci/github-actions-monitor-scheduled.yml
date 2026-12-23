@@ -36,8 +36,8 @@ permissions:
 
 env:
   SF_CLI_VERSION: "2.82.6"
-  # Pin to the published release containing RT-LOGIN-001 (>= 0.2.6)
-  AGENTSEC_PLUGIN_VERSION: "0.2.6"
+  # Pin to the published release that reads `monitor:` thresholds from .agentsecrc.yaml (>= 0.2.7)
+  AGENTSEC_PLUGIN_VERSION: "0.2.7"
 
 jobs:
   reactive-monitor:
