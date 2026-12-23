@@ -683,7 +683,7 @@ Key sections:
   |---|---|---|---|
   | `maxSameActionPerSession` | `5` | `10000` | `RT-RETRY-001` fires when one action runs more than this many times in a session |
   | `maxActionsPerSession` | `25` | `10000` | `RT-ABUSE-001` fires when a session runs more than this many actions in total |
-  | `maxApiRequestsPerActorWindow` | `500` | `1000000` | `RT-ABUSE-001` fires when one actor makes more than this many API requests within `apiWindowMinutes` |
+  | `maxApiRequestsPerActorWindow` | `500` | `1000000` | `RT-ABUSE-001` fires when one actor makes more than this many API requests within `apiWindowMinutes`. Each separate burst is its own incident; windows over the limit that share requests count as one burst |
   | `apiWindowMinutes` | `60` | `10080` | Rolling window for the API request limit |
   | `maxFailedLoginsBeforeSuccess` | `5` | `10000` | `RT-LOGIN-001` fires when at least this many failed logins precede a success within `loginWindowMinutes` |
   | `loginWindowMinutes` | `15` | `10080` | Rolling window for failed logins |

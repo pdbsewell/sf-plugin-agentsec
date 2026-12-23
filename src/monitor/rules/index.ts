@@ -476,24 +476,32 @@ export function evaluateMonitorRules(
 
     for (const [actorRef, events] of byActor.entries()) {
       events.sort((a, b) => (a.eventTime ?? '').localeCompare(b.eventTime ?? ''));
+      // Windows over the limit that share requests are one burst, so sustained traffic is one incident.
+      const bursts: Array<{ start: number; end: number; peakStart: number; peakEnd: number }> = [];
       let left = 0;
-      let peakCount = 0;
-      let peakSlice: ApiEventObservation[] = [];
       for (let right = 0; right < events.length; right++) {
         const rightMs = Date.parse(events[right].eventTime!);
         while (left < right && rightMs - Date.parse(events[left].eventTime!) > windowMs) {
           left += 1;
         }
-        const count = right - left + 1;
-        if (count > peakCount) {
-          peakCount = count;
-          peakSlice = events.slice(left, right + 1);
+        if (right - left + 1 <= policy.maxApiRequestsPerActorWindow) continue;
+        const current = bursts[bursts.length - 1];
+        if (!current || left > current.end) {
+          bursts.push({ start: left, end: right, peakStart: left, peakEnd: right });
+          continue;
+        }
+        current.end = right;
+        if (right - left > current.peakEnd - current.peakStart) {
+          current.peakStart = left;
+          current.peakEnd = right;
         }
       }
-      if (peakCount > policy.maxApiRequestsPerActorWindow) {
-        const first = peakSlice[0];
-        const last = peakSlice[peakSlice.length - 1];
-        const evIds = [first, last].map((e) =>
+      for (const burst of bursts) {
+        const first = events[burst.start];
+        const last = events[burst.end];
+        const peakCount = burst.peakEnd - burst.peakStart + 1;
+        const totalCount = burst.end - burst.start + 1;
+        const evIds = [events[burst.peakStart], events[burst.peakEnd]].map((e) =>
           pushEvidence({
             sourceId: e.sourceId,
             sourceKind: 'events',
@@ -509,6 +517,7 @@ export function evaluateMonitorRules(
           })
         );
         incidents.push({
+          // Keyed to the burst's start, so the ID holds while the burst grows.
           id: makeIncidentId('RT-ABUSE-001', `org_api:${first.orgScope}:${actorRef}:${first.eventTime ?? ''}`),
           ruleId: 'RT-ABUSE-001',
           ruleVersion: '1.0',
@@ -525,7 +534,9 @@ export function evaluateMonitorRules(
           actorRef,
           firstSeen: first.eventTime,
           lastSeen: last.eventTime,
-          observed: `Observed ${peakCount} distinct EventLogFile API rows for pseudonymous actor '${actorRef}' within ${policy.apiWindowMinutes} minute(s).`,
+          observed: `Observed ${peakCount} distinct EventLogFile API rows for pseudonymous actor '${actorRef}' within ${policy.apiWindowMinutes} minute(s).${
+            totalCount > peakCount ? ` The whole burst had ${totalCount} rows.` : ''
+          }`,
           expected: `API requests per actor per ${policy.apiWindowMinutes}-minute window should stay at or below ${policy.maxApiRequestsPerActorWindow}.`,
           uncertainty:
             'Org-level EventLogFile rows are not attributed to a specific Agentforce session and may belong to a shared integration user or scheduled batch job.',
