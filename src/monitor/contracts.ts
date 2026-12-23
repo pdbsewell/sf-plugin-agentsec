@@ -244,6 +244,27 @@ export interface RuleCoverage {
   skipReasons: Record<string, number>;
 }
 
+/**
+ * Session Tracing step types that are recognized but that no rule evaluates. They are counted in coverage so
+ * that they are never dropped silently. Any type outside this list and the evaluated types is a coverage gap.
+ */
+const UNEVALUATED_STEP_TYPES: ReadonlySet<string> = new Set([
+  'CLASSIFIER_STEP',
+  'RELATED_AGENT_STEP',
+  'TOPIC_STEP',
+  'TRANSITION_STEP',
+]);
+
+/** Records a step that no rule evaluates. Unrecognized type names are only counted, never retained. */
+export function recordUnevaluatedStep(cov: SourceCoverage, stepType: string): void {
+  if (UNEVALUATED_STEP_TYPES.has(stepType)) {
+    const counts = (cov.unevaluatedStepTypes ??= {});
+    counts[stepType] = (counts[stepType] ?? 0) + 1;
+  } else {
+    cov.unrecognizedSteps = (cov.unrecognizedSteps ?? 0) + 1;
+  }
+}
+
 export interface SourceCoverage {
   source: MonitorSourceKind;
   filesRead: number;
@@ -253,6 +274,10 @@ export interface SourceCoverage {
   duplicateRows: number;
   truncated: boolean;
   errors: string[];
+  /** Row counts for recognized step types that no rule evaluates. */
+  unevaluatedStepTypes?: Record<string, number>;
+  /** Rows whose step type is not recognized. Reported as a coverage gap. */
+  unrecognizedSteps?: number;
 }
 
 export interface MonitorCoverage {

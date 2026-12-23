@@ -30,6 +30,7 @@ import {
   MonitorSourceKind,
   normalizeSentinel,
   normalizeTimestamp,
+  recordUnevaluatedStep,
   SessionEndObservation,
   SourceCapability,
   SourceCoverage,
@@ -891,6 +892,8 @@ export function readMonitorExports(
         endType: subType ?? 'SESSION_END',
       };
       pushObs(obs, traceCov);
+    } else {
+      recordUnevaluatedStep(traceCov, stepType);
     }
   }
 
