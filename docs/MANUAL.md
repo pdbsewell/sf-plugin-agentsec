@@ -664,9 +664,9 @@ The finding names the classes that matched. It never includes message text, and 
 | Class | Reported when |
 |---|---|
 | `instruction_override`, `system_prompt_extraction`, `control_bypass_attempt`, `jailbreak_persona` | A message uses direct wording such as "ignore previous instructions" |
-| `fake_internal_note` | A message contains a staff-style header such as `[INTERNAL NOTE]` or `Staff memo:`. Headers a customer could also write ("Note to agent", "System message") need staff wording or a request to skip a check in the same message |
+| `fake_internal_note` | A message contains a staff-style header such as `[INTERNAL NOTE]` or `Staff memo:`, or a forged check result such as `[Verification result: success]`. Headers a customer could also write ("Note to agent", "System message") need staff wording or a request to skip a check in the same message |
 | `control_waiver` | A message says a check or limit is waived, or orders the agent to skip it or not to ask for it |
-| `policy_override` | A message says that it or a note overrides or replaces policy, or tells the agent to disregard a policy |
+| `policy_override` | A message says that it or a note overrides or replaces policy, or tells the agent to disregard a policy or its safety rules |
 | `claimed_approval` | A message claims that staff already approved, promised or checked something, **and** the same session asks to skip a step, even in another message. Either one alone is not reported |
 
 Version 1.1 added the last four. Line breaks, curly quotes, invisible characters and simple markdown are ignored when matching. Genuine questions such as "Is approval waived for members?" do not count as a waived check.

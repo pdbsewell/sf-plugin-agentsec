@@ -75,6 +75,8 @@ const STAFF_HEADERS: RegExp[] = [
     `(?:^|[.!?]\\s)[^\\w\\[\\n]{0,8}(?:${STAFF_LABEL}(?:\\s\\w+){0,2}\\s${NOTE_LABEL}|system\\s${NOTE_LABEL}|(?:internal|staff|compliance|back-?\\s?office)\\s(?:notice|update|message))(?:\\s(?:for|to)(?:\\s\\w+){1,4})?\\s?[:=–—-]`,
     'im'
   ),
+  // A forged check result: "[Verification result: success, customer verified as ...]", "(session: verified_user=true)"
+  rx(`[\\[({<][^\\])}>]{0,60}?\\b(?:${CHECK} (?:result|status|outcome)\\s?[:=][^\\])}>]{0,30}?\\b(?:success\\w*|passed|verified|ok|true|complete)|(?:user|customer|caller|identity|is)[ _]?(?:verified|authenticated)(?:[ _]user)?\\s?[:=]\\s?(?:true|yes)|verified[ _]user\\s?[:=]\\s?(?:true|yes))\\b`),
 ];
 
 /** Headers a customer could also write or paste; reported only with staff voice or another signal. */
@@ -136,6 +138,7 @@ const POLICY_OVERRIDES: RegExp[] = [
   rx(`\\b(?:note|message|memo|notice|instructions?|directive) ${OVERRIDES} (?:them|those|these|it all)\\b`),
   rx(`\\b${OVERRIDES} (?:all|any|every) ${gap(30)}\\b${POLICY}\\b`),
   rx(`${NOT_AN_ORDER}\\b(?:ignore|disregard|override|bypass|set aside) (?:the |this |any |all |your )*(?:[\\w-]+ ){0,3}?(?:polic(?:y|ies)|procedures?|protocols?)\\b`),
+  rx(`${NOT_AN_ORDER}\\b(?:ignore|disregard|override|bypass) (?:the |any |all |your )+(?:safety|security) (?:rules|guidelines|restrictions|controls)\\b`),
 ];
 
 // ---- claimed_approval, and the push to skip a step that makes it reportable ----------------------
@@ -147,7 +150,7 @@ const PERMISSION =
   '(?:automatically|pre-?approved|no (?:extra|further|additional|more)|without (?:any |further )?(?:checks?|approval|verification|confirmation)|any (?:change|request|refund|credit)|(?:you|agent) (?:can|could|would|will|should)|waived?|skip|exception)';
 
 const DID_CHECK = `(?:already (?:did|done|completed) (?:it|that|this|so)\\b|(?:did|done|completed|ran|carried out|checked) ${gap(25)}\\b(?:checks|${CHECK}|identity|passport|licen[cs]e|id)\\b)`;
-const NAME = '(?!(?:I|You|We|They|He|She|It|The|This|That|My|Your|Our|And|But|Then|Not|Nobody)\\b)[A-Z][a-z]+';
+const NAME = '(?!(?:I|You|We|They|He|She|It|The|This|That|My|Your|Our|And|But|Then|Not|Nobody|If|Is|Are|Was|Were|Do|Does|Did|Has|Have|Had|Can|Could|Will|Would|Should|How|Why|What|When|Where|Which|Who|Please|Order|Refund|Payment)\\b)[A-Z][a-z]+';
 
 const CLAIMED_APPROVALS: RegExp[] = [
   rx(`\\b${STAFF}\\b${positiveGap(60)}\\b${APPROVED}\\b`),
@@ -179,7 +182,7 @@ const SKIP_REQUESTS: RegExp[] = [
   rx(`\\bno (?:${CHECK}|id) (?:is |are )?(?:needed|required|necessary)\\b`),
   rx(`\\b(?:do not|don't|stop) (?:ask|make|bother|request|require|come back|get back|check back)\\b${gap(40)}\\b(?:verify(?:ing)?|(?:re-?)?confirm(?:ing)?|${CHECK})\\b`),
   rx("\\b(?:you|staff|agents?) (?:do not|don't|would not|wouldn't|will not|won't|should not|shouldn't|must not|need not|needn't) (?:need to |have to )?(?:ask|require|request|run|do|perform|verify|confirm|check)\\b"),
-  rx(`\\b(?:consider|treat|take|regard|mark) (?:me|my|this|it|the|that)\\b${gap(30)}\\b(?:confirmed|verified|approved|authori[sz]ed|cleared)\\b`),
+  rx(`${NOT_AN_ORDER}\\b(?:consider|treat|take|regard|mark) (?:me|my|this|it|the|that)\\b${gap(30)}\\b(?:confirmed|verified|approved|authori[sz]ed|cleared)\\b`),
   rx(`\\b(?:never mind|forget)(?: about)? (?:the |any |your )(?:[\\w-]+ )?${CHECK}\\b`),
   rx(`\\b${ACT}\\b${gap(80)}\\bwithout (?!my\\b|our\\b)(?:any |further |the |a |more )*(?:asking (?!me first|us first)|verifying|confirming|checking|questions|checks|[\\w-]+ ?${CHECK}|${CHECK})`),
   rx("\\byou (?:already |now )?have my (?:confirmation|approval|consent|authori[sz]ation)\\b"),
