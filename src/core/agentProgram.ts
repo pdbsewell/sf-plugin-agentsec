@@ -61,6 +61,7 @@ export interface ProgramAction {
   inputsDef?: Record<string, TypedFieldDef>;
   outputsDef?: Record<string, TypedFieldDef>;
   requireConfirmation?: boolean | null;
+  description?: string;
   line: number;
 }
 
@@ -225,6 +226,15 @@ export function writeLikeName(name: string): boolean {
   return tokens.some((t) => WRITE_VERBS.has(t.toLowerCase()));
 }
 
+// Statements only: `#` inside instruction text is ordinary text
+const STATEMENT_RE = /^(?:with|set|run|if|else if|available when|transition)\s|^[A-Za-z_]\w*\s*:\s*(?:@|linked\b|mutable\b)/;
+
+function stripTrailingComment(statement: string): string {
+  if (!STATEMENT_RE.test(statement)) return statement;
+  const m = /^((?:[^"#]|"(?:\\.|[^"\\])*")*?)\s+#/.exec(statement);
+  return m ? m[1] : statement;
+}
+
 export function readLinesFromText(text: string): SourceLine[] {
   const out: SourceLine[] = [];
   const rawLines = text.split(/\r?\n/);
@@ -238,7 +248,7 @@ export function readLinesFromText(text: string): SourceLine[] {
     for (const ch of leading) {
       indent += ch === '\t' ? 4 : 1;
     }
-    out.push({ no: i + 1, indent, text: stripped });
+    out.push({ no: i + 1, indent, text: stripTrailingComment(stripped) });
   }
   return out;
 }
@@ -656,6 +666,8 @@ function parseActions(
         } else if (ln.text.startsWith('require_user_confirmation:')) {
           const val = ln.text.split(':').slice(1).join(':').trim().toLowerCase();
           current.requireConfirmation = val === 'true';
+        } else if (ln.text.startsWith('description:')) {
+          current.description = ln.text.slice(12).trim().replace(/^"+|"+$/g, '');
         } else {
           const strippedKey = ln.text.replace(/:$/, '').trim();
           if (strippedKey === 'inputs' || strippedKey === 'outputs') {

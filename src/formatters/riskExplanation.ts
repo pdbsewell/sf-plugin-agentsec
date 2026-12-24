@@ -38,9 +38,9 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Enforce verification and authorization with a deterministic `available when` precondition backed by a verified state variable rather than relying on natural-language instructions alone.',
   },
   'AGS-G2': {
-    plainTitle: 'State-Changing Agent Action Has No Protective Guard',
+    plainTitle: 'Risky Agent Action Has No Protective Guard',
     whatItMeans:
-      'An action that creates, updates, deletes, or submits Salesforce data can be triggered by the AI agent without a deterministic precondition (`available when`) or explicit user confirmation.',
+      'An action that changes Salesforce data or returns sensitive data can be triggered by the AI agent with no deterministic precondition (`available when`) or user confirmation, or its precondition is already true or can be made true from the chat.',
     whyItIsARisk:
       'An attacker (or a confused AI model) can trigger unauthorized data changes, cancellations, or transactions immediately, causing data corruption, financial loss, or unauthorized account modifications.',
     fixGuidance:
@@ -69,7 +69,7 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
   'AXJ-D2': {
     plainTitle: 'Database Query Does Not Enforce Field- or Object-Level Permissions',
     whatItMeans:
-      'A SOQL query runs without `WITH USER_MODE`, `WITH SECURITY_ENFORCED`, or `Security.stripInaccessible`, so restricted fields and objects may be returned to the agent.',
+      'A SOQL query runs without `WITH USER_MODE` or `Security.stripInaccessible`, so restricted fields and objects may be returned to the agent.',
     whyItIsARisk:
       'Confidential fields (such as PII, financial data, or internal notes) that the user is not allowed to see can be fetched by the action and disclosed in the agent’s reply.',
     fixGuidance:
@@ -280,7 +280,7 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
   'CONF-001': {
     plainTitle: 'User Confirmation Can Be Reused or Mutated Before Action Execution',
     whatItMeans:
-      'A confirmation flag is not reset after execution or is not bound to the exact arguments the user confirmed.',
+      'A confirmation can be skipped on another route, is already on when the conversation starts, or is not reset after the action runs or its details change.',
     whyItIsARisk:
       'After confirming one benign action, the agent (or an injection payload) can execute additional actions or silently change action parameters (such as amount or destination) without re-asking the user.',
     fixGuidance:

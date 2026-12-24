@@ -573,25 +573,25 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 ### AgentScript (`.agent`)
 | Rule ID | Summary |
 |---|---|
-| `AGS-E2` | Clustered pre-verification PII/sensitive literal requests without an identity verification node |
+| `AGS-E2` | Personal details (names, emails, phone numbers, SSNs, employers) written into the script where a caller can reach them before verification |
 | `AGS-G1` | Prose-only verification wording without a deterministic `available when` precondition |
-| `AGS-G2` | Ungated mutating or sensitive action lacking a deterministic `available when` guard |
-| `AGS-CRED-1` | Hardcoded API keys, tokens, or secrets embedded directly in `.agent` script text |
+| `AGS-G2` | Action that changes data or returns sensitive data with no `available when` guard, or with a guard that is already true or can be made true from the chat (for example the model setting `is_verified` itself). Sensitive reads are not reported for employee agents |
+| `AGS-CRED-1` | API keys, tokens, private keys or passwords written in the `.agent` script. Known key formats and password-like values only |
 
 ### Backing Apex & Flows
 | Rule ID | Summary |
 |---|---|
-| `AXJ-D1` | Apex class missing `with sharing` (or using `without sharing`) |
-| `AXJ-D2` | SOQL query missing `WITH USER_MODE` / `WITH SECURITY_ENFORCED` / FLS checks |
+| `AXJ-D1` | Apex class using `without sharing`, or with no sharing keyword below API version 67.0 (sharing is the default from 67.0) |
+| `AXJ-D2` | SOQL query missing `WITH USER_MODE` / FLS checks below API version 67.0, or asking for system mode at any version |
 | `AXJ-D3` | Dynamic SOQL string concatenation vulnerable to SOQL injection |
 | `AXJ-D4` | Salesforce Flow configured with `SystemModeWithoutSharing` |
-| `AXJ-DML` | DML operation (`insert`/`update`/`upsert`/`delete`/`merge`) missing `as user` / `AccessLevel.USER_MODE` / `Security.stripInaccessible` |
+| `AXJ-DML` | DML operation missing `as user` / `AccessLevel.USER_MODE` / `Security.stripInaccessible` below API version 67.0, or asking for system mode at any version |
 | `AXJ-C2` | Unconstrained wildcard `LIKE` or blank-widening SOQL filter enabling record enumeration |
-| `AXJ-E1` | Dynamic or unvalidated outbound `HttpRequest.setEndpoint(...)` (SSRF risk) |
+| `AXJ-E1` | Outbound `HttpRequest.setEndpoint(...)` address built from or taken directly from action input (SSRF risk, high), or one whose source can't be traced (low) |
 | `AXJ-G1` | `global` `@InvocableMethod` / `@AuraEnabled` Apex class missing sharing enforcement |
 | `AXJ-CRED-1` | Hardcoded credentials/auth headers (`setHeader` with static tokens/keys) or cleartext `http://` in Apex/Flows |
-| `AXJ-F1` | Flow query filtering with unvalidated runtime conversational input |
-| `AXJ-F2` | Flow creates/updates records without prior lookup or state check |
+| `AXJ-F1` | Flow lookup that uses an input to text-search records, or to find a person or account by a field other than its ID, with no filter on the owner |
+| `AXJ-F2` | Flow creates/updates records without a prior lookup, or without using what the lookup found |
 | `AXJ-F3` | Elevated Flow or subflow (`SystemModeWithoutSharing` / `SystemModeWithSharing`) reads sensitive fields/all fields or mutates records without trustworthy ownership equality across all branches |
 | `AXJ-RACE-1` | Read-then-write Apex pattern missing `FOR UPDATE` row locking |
 | `AXJ-IDEM-1` | Non-idempotent invocable write missing External ID upsert or duplicate guard |
@@ -602,19 +602,19 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | Rule ID | Summary |
 |---|---|
 | `SBC-001` | Sensitive backend action has no linked platform principal in scope |
-| `SBC-002` | Caller-supplied input flows directly into an identity/ownership parameter |
-| `SBC-003` | Mutable variable populated by LLM/caller reaches a privileged action |
-| `SBC-004` | Linked principal variable is declared but never bound to backend actions |
+| `SBC-002` | Caller-supplied input reaches a record change. Medium when the action also uses a linked principal, high otherwise. For Flows, reports a customer identifier filled from the chat |
+| `SBC-003` | Caller-supplied input reaches an Apex class that makes an HTTP callout |
+| `SBC-004` | Linked principal is passed to the action, but the Apex class never uses it to choose records |
 | `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
-| `NOP-001` | Action or guard has no observable enforcement effect |
+| `NOP-001` | Record-touching action has no linked principal input |
 
 ### FSM & Workflow Invariants
 | Rule ID | Summary |
 |---|---|
-| `TOCTOU-001` | Verification gate survives a subject/account switch without re-verification or snapshot pinning |
-| `CONF-001` | Confirmation step can be skipped or bypassed via alternate transition |
-| `RESET-001` | Sensitive state variable is not reset on identity/topic transition |
-| `REACH-001` | Protected action is reachable through an unguarded route or topic |
+| `TOCTOU-001` | Verification stays valid after the customer or account being served changes |
+| `CONF-001` | Confirmation can be skipped on another route, starts as True, is never cleared, or is requested with `require_user_confirmation` but not tied to a variable |
+| `RESET-001` | Branch, topic, phase or cursor variable is written but never reset |
+| `REACH-001` | Topic has no incoming transition, so nothing in the script leads to it |
 
 ### Live Org Posture & Cross-Agent Permissions
 | Rule ID | Summary |
