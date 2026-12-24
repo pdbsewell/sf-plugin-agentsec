@@ -6,7 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { findAction, ProgramModel, taintFacts } from '../core/agentProgram.js';
+import { findAction, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
 import { AuditGap, Finding } from '../types.js';
 import { collectApexDmlOperations, stripComments } from './staticApex.js';
 
@@ -25,6 +25,7 @@ export interface ParsedApexForTaint {
 }
 
 export interface TaintEdge {
+  scope: string;
   action: string;
   arg: string;
   trusted: boolean | null;
@@ -55,8 +56,12 @@ const CALLOUT_RE = /new\s+HttpRequest|setEndpoint\s*\(/i;
 const SHARING_RE = /^\s*(?:@\w+(?:\s*\([^)]*\))?\s*)*(?:global|public|private)?\s*(?:with sharing|without sharing|inherited sharing)/im;
 const DECLARATION_STRIP_RE = /@InvocableVariable[^;{]*?[A-Za-z_][A-Za-z0-9_]*\s*(?:=[^;]*)?;/gis;
 
+const EMPTY_CHECK_RE =
+  /String\.is(?:Not)?(?:Blank|Empty)\s*\(\s*[\w.]+\s*\)|\b[\w.]+\s*[!=]=\s*null\b|\bnull\s*[!=]=\s*[\w.]+/gi;
+
 function nameUsedOutsideDeclarations(text: string, name: string): boolean {
-  const body = text.replace(DECLARATION_STRIP_RE, '');
+  // A null or blank check alone does not limit which records are read or written.
+  const body = text.replace(DECLARATION_STRIP_RE, '').replace(EMPTY_CHECK_RE, ' ');
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return new RegExp(`\\b${escaped}\\b`).test(body);
 }
@@ -169,6 +174,39 @@ function intersects(a: Set<string>, b: Set<string>): boolean {
   return false;
 }
 
+interface TaintSlot extends TaintFact {
+  /** Topic and action the input belongs to, so one topic's binding never vouches for another's. */
+  scope: string;
+}
+
+/**
+ * Reduces taint facts to one slot per topic, action and input.
+ * A `with` binding replaces the declared input only when every call to that action binds it.
+ * When calls disagree, the least trusted source wins.
+ */
+function resolveTaintSlots(program: ProgramModel): TaintSlot[] {
+  const ownerOf = (where: string): string => (where ?? '').split(':', 1)[0];
+  const boundByEveryCall = (fact: TaintFact): boolean => {
+    const def = findAction(program, fact.action, fact.owner);
+    const calls = program.actionUses.filter(
+      (u) => def !== undefined && findAction(program, u.ref ?? u.action, ownerOf(u.where)) === def
+    );
+    return calls.length > 0 && calls.every((u) => fact.arg in u.args);
+  };
+
+  const slots = new Map<string, TaintSlot>();
+  for (const fact of taintFacts(program)) {
+    if (fact.source.startsWith('declared') && boundByEveryCall(fact)) continue;
+    const scope = `${ownerOf(fact.owner)}::${fact.action}`;
+    const key = `${scope}::${fact.arg}`;
+    const existing = slots.get(key);
+    if (!existing || (existing.trusted === true && fact.trusted !== true)) {
+      slots.set(key, { ...fact, scope });
+    }
+  }
+  return [...slots.values()];
+}
+
 export function analyzeTaint(
   program: ProgramModel,
   apexClasses: Record<string, ParsedApexForTaint>
@@ -177,20 +215,16 @@ export function analyzeTaint(
   for (const [k, v] of Object.entries(apexClasses)) {
     apexByLower.set(k.toLowerCase(), v);
   }
-  const facts = taintFacts(program);
-  const seen = new Set<string>();
-  const slots = facts.filter((f) => {
-    const k = `${f.action}::${f.arg}`;
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
+  const slots = resolveTaintSlots(program);
 
   const edges: TaintEdge[] = [];
   const gaps: AuditGap[] = [];
   const reportedMissing = new Set<string>();
   for (const slot of slots) {
-    const action = findAction(program, slot.action, slot.owner);
+    const owner = slot.owner.split(':', 1)[0];
+    const call = findAction(program, slot.action, owner);
+    // A call under another name (`tidy: @actions.Cancel_Order`) takes its target from the definition
+    const action = call?.type === 'use' ? (findAction(program, call.target, owner) ?? call) : call;
     const rawTarget = slot.defTarget || action?.target || '';
     const actionType = action?.type ?? '';
     const isFlowTarget = rawTarget.startsWith('flow://') || actionType === 'flow';
@@ -235,6 +269,7 @@ export function analyzeTaint(
     }
 
     edges.push({
+      scope: slot.scope,
       action: slot.action,
       arg: slot.arg,
       trusted: slot.trusted,
@@ -256,15 +291,15 @@ export function analyzeTaint(
   const actionAnyTrusted: Record<string, boolean> = {};
   const actionTrustedControls: Record<string, boolean> = {};
   for (const e of edges) {
-    actionAnyTrusted[e.action] ??= false;
+    actionAnyTrusted[e.scope] ??= false;
     if (e.trusted === true) {
-      actionAnyTrusted[e.action] = true;
-      if (e.argOnlyReachesBindings) actionTrustedControls[e.action] = true;
+      actionAnyTrusted[e.scope] = true;
+      if (e.argOnlyReachesBindings) actionTrustedControls[e.scope] = true;
     }
   }
   for (const e of edges) {
-    e.actionHasLinkedPrincipal = actionAnyTrusted[e.action] ?? false;
-    e.trustedInputControlsSelection = actionTrustedControls[e.action] ?? false;
+    e.actionHasLinkedPrincipal = actionAnyTrusted[e.scope] ?? false;
+    e.trustedInputControlsSelection = actionTrustedControls[e.scope] ?? false;
   }
 
   const findings: Finding[] = [];
@@ -335,12 +370,14 @@ export function analyzeTaint(
       findings.push({
         ruleId: 'SBC-002',
         layer: 'taint',
-        severity: 'high',
+        severity: e.trustedInputControlsSelection ? 'medium' : 'high',
         title: `Untrusted slot ${e.action}.${e.arg} reaches DML`,
         location: locationOf(e),
         file: program.file,
         line: e.line,
-        evidence: `${chain} — untrusted input flows to write/DML path`,
+        evidence:
+          `${chain} — untrusted input flows to write/DML path` +
+          (e.trustedInputControlsSelection ? '; the action also uses a linked principal' : ''),
         remediation: 'Validate and constrain conversational write inputs server-side and require explicit confirmation + caller scoping.',
         metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
       });
@@ -378,9 +415,10 @@ export function analyzeTaint(
   }
 
   // NOP-001: record-touching action with no linked input at all (if not already SBC-001)
-  const actionsSeen = [...new Set(edges.map((e) => e.action))].sort();
-  for (const act of actionsSeen) {
-    const actEdges = edges.filter((e) => e.action === act);
+  const scopesSeen = [...new Set(edges.map((e) => e.scope))].sort();
+  for (const scope of scopesSeen) {
+    const actEdges = edges.filter((e) => e.scope === scope);
+    const act = actEdges[0].action;
     const hasLinked = actEdges.some((e) => e.actionHasLinkedPrincipal);
     const touches = actEdges.some((e) => e.soqlObjects.length > 0 || e.dml.length > 0);
     const alreadySbc1 = findings.some((f) => f.ruleId === 'SBC-001' && f.metadata?.action === act);
