@@ -106,18 +106,18 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
         this.log('No Guest-to-Agent or Cross-Agent write->read object overlaps detected.');
       } else {
         this.table({
-          data: report.overlaps.map((o) => ({
-            Severity: o.severity.toUpperCase(),
-            SObject: o.sobject,
-            Writer: `${o.writer} (${o.writerKind})`,
-            Reader: o.reader,
+          data: report.findings.map((f) => ({
+            Severity: f.severity.toUpperCase(),
+            SObject: String(f.metadata?.sobject ?? ''),
+            Writers: (f.metadata?.writers as string[]).join(', '),
+            'Agent readers': (f.metadata?.readers as string[]).join(', '),
           })),
-          columns: ['Severity', 'SObject', 'Writer', 'Reader'],
+          columns: ['Severity', 'SObject', 'Writers', 'Agent readers'],
         });
       }
       this.log('');
       this.log(
-        `Summary: ${report.overlaps.length} overlap(s) ` +
+        `Summary: ${report.findings.length} finding(s) covering ${report.overlaps.length} writer/reader pair(s) ` +
           `(critical=${summary.bySeverity.critical}, high=${summary.bySeverity.high}) | ` +
           `gaps=${report.gaps.length} | gate=${summary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
       );
