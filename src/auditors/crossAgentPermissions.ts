@@ -6,6 +6,9 @@
  * Purely defensive, read-only SOQL posture audit:
  *   - ORG-XA1 (CRITICAL): Guest user Create/Edit -> Agent user Read overlap
  *   - ORG-XA2 (HIGH):     Agent A Create/Edit -> Agent B Read overlap
+ *                         (LOW when only Salesforce's own default grants create it)
+ *
+ * `overlaps` lists every writer -> reader pair; `findings` has one entry per rule and object.
  */
 
 import { isBusinessSObject, objectLabel } from './orgPosture.js';
@@ -36,6 +39,20 @@ export interface CrossAgentPermissionReport {
   inspectedAnything: boolean;
 }
 
+/**
+ * Platform objects that every Einstein Agent User can write and read through the standard
+ * agent profile or the standard Data Cloud User permission set. An overlap that comes only
+ * from those grants says nothing about how the customer set up its agents.
+ */
+const DEFAULT_GRANT_OBJECTS = new Set(['SurveyResponse', 'UserExternalCredential']);
+
+interface PrincipalPerms {
+  writable: Set<string>;
+  readable: Set<string>;
+  /** Objects granted by at least one permission set or profile not shipped by Salesforce. */
+  customerGranted: Set<string>;
+}
+
 function inList(ids: string[]): string {
   return `(${ids.filter(Boolean).map((id) => `'${id.replace(/'/g, '')}'`).join(',')})`;
 }
@@ -45,15 +62,17 @@ export async function auditCrossAgentPermissions(
 ): Promise<CrossAgentPermissionReport> {
   const gaps: AuditGap[] = [];
   const principals: PrincipalPermSummary[] = [];
+  const customerGrantedByPrincipal = new Map<PrincipalPermSummary, Set<string>>();
 
   const loadPermsForPsIds = async (
     psIds: string[]
-  ): Promise<{ writable: Set<string>; readable: Set<string> }> => {
+  ): Promise<PrincipalPerms> => {
     const writable = new Set<string>();
     const readable = new Set<string>();
-    if (psIds.length === 0) return { writable, readable };
+    const customerGranted = new Set<string>();
+    if (psIds.length === 0) return { writable, readable, customerGranted };
     const rows = await client.query(
-      `SELECT SObjectType, PermissionsRead, PermissionsCreate, PermissionsEdit FROM ObjectPermissions WHERE ParentId IN ${inList(
+      `SELECT SObjectType, Parent.IsCustom, PermissionsRead, PermissionsCreate, PermissionsEdit FROM ObjectPermissions WHERE ParentId IN ${inList(
         psIds
       )} AND (PermissionsRead = true OR PermissionsCreate = true OR PermissionsEdit = true)`
     );
@@ -62,8 +81,26 @@ export async function auditCrossAgentPermissions(
       if (!isBusinessSObject(obj)) continue;
       if (r.PermissionsCreate || r.PermissionsEdit) writable.add(obj);
       if (r.PermissionsRead) readable.add(obj);
+      // Anything not positively marked as Salesforce's own counts as a customer grant.
+      const parent = (r.Parent as Record<string, unknown> | undefined) ?? {};
+      if (parent.IsCustom !== false) customerGranted.add(obj);
     }
-    return { writable, readable };
+    return { writable, readable, customerGranted };
+  };
+
+  const addPrincipal = (
+    principal: string,
+    kind: PrincipalPermSummary['kind'],
+    perms: PrincipalPerms
+  ): void => {
+    const summary: PrincipalPermSummary = {
+      principal,
+      kind,
+      writableObjects: [...perms.writable].sort(),
+      readableObjects: [...perms.readable].sort(),
+    };
+    principals.push(summary);
+    customerGrantedByPrincipal.set(summary, perms.customerGranted);
   };
 
   let inspectedAnything = false;
@@ -87,12 +124,7 @@ export async function auditCrossAgentPermissions(
     }
     for (const [user, psSet] of byUser.entries()) {
       const perms = await loadPermsForPsIds([...psSet]);
-      principals.push({
-        principal: user,
-        kind: 'agent_user',
-        writableObjects: [...perms.writable].sort(),
-        readableObjects: [...perms.readable].sort(),
-      });
+      addPrincipal(user, 'agent_user', perms);
     }
     if (byUser.size === 0) {
       try {
@@ -174,12 +206,7 @@ export async function auditCrossAgentPermissions(
 
     for (const [name, psSet] of guestPsByName.entries()) {
       const perms = await loadPermsForPsIds([...psSet]);
-      principals.push({
-        principal: name,
-        kind: 'guest_user',
-        writableObjects: [...perms.writable].sort(),
-        readableObjects: [...perms.readable].sort(),
-      });
+      addPrincipal(name, 'guest_user', perms);
     }
   } catch (err) {
     gaps.push({
@@ -191,7 +218,8 @@ export async function auditCrossAgentPermissions(
 
   // 3. Compute writer -> reader permission overlaps across distinct principals
   const overlaps: PermissionOverlap[] = [];
-  const findings: Finding[] = [];
+  const isDefaultGrant = (principal: PrincipalPermSummary, obj: string): boolean =>
+    DEFAULT_GRANT_OBJECTS.has(obj) && !customerGrantedByPrincipal.get(principal)?.has(obj);
 
   for (const writer of principals) {
     for (const reader of principals) {
@@ -201,40 +229,67 @@ export async function auditCrossAgentPermissions(
       for (const obj of writer.writableObjects) {
         if (!readSet.has(obj)) continue;
         const isGuest = writer.kind === 'guest_user';
-        const severity: Severity = isGuest ? 'critical' : 'high';
-        const rationale = isGuest
-          ? `Unauthenticated Guest '${writer.principal}' can Create/Edit ${obj}, which agent '${reader.principal}' can Read — untrusted external data flows into agent context.`
-          : `Agent '${writer.principal}' can Create/Edit ${obj}, which agent '${reader.principal}' can Read — cross-agent data boundary overlap.`;
-
+        const defaultOnly = isDefaultGrant(writer, obj) && isDefaultGrant(reader, obj);
         overlaps.push({
           sobject: obj,
           writer: writer.principal,
           writerKind: writer.kind,
           reader: reader.principal,
-          severity,
-          rationale,
-        });
-
-        findings.push({
-          ruleId: isGuest ? 'ORG-XA1' : 'ORG-XA2',
-          layer: 'org',
-          severity,
-          title: isGuest
-            ? `Guest-writable ${obj} is readable by agent ${reader.principal}`
-            : `Cross-agent write->read overlap on ${obj} (${writer.principal} -> ${reader.principal})`,
-          location: `org:${client.username}:ObjectPermissions/${obj}`,
-          evidence: rationale,
-          remediation: isGuest
-            ? `Revoke Guest Create/Edit on ${obj} if unnecessary, or isolate guest-created records via sharing rules / record types and sanitize/strip untrusted free-text fields before agent actions read them.`
-            : `Scope ${obj} access per agent using dedicated Permission Sets, Field-Level Security, and record ownership sharing rules so one agent cannot modify records another agent trusts.`,
-          metadata: { sobject: obj, writer: writer.principal, writerKind: writer.kind, reader: reader.principal },
+          severity: isGuest ? 'critical' : defaultOnly ? 'low' : 'high',
+          rationale: isGuest
+            ? `Unauthenticated Guest '${writer.principal}' can Create/Edit ${obj}, which agent '${reader.principal}' can Read — untrusted external data flows into agent context.`
+            : `Agent '${writer.principal}' can Create/Edit ${obj}, which agent '${reader.principal}' can Read — ${defaultOnly ? "both through Salesforce's default grants" : 'cross-agent data boundary overlap'}.`,
         });
       }
     }
   }
 
-  overlaps.sort((a, b) =>
-    a.severity === b.severity ? a.sobject.localeCompare(b.sobject) : a.severity === 'critical' ? -1 : 1
+  const rank = (severity: Severity): number => ['critical', 'high', 'medium', 'low'].indexOf(severity);
+  overlaps.sort(
+    (a, b) => rank(a.severity) - rank(b.severity) || a.sobject.localeCompare(b.sobject)
   );
-  return { principals, overlaps, findings, gaps, inspectedAnything };
+  return {
+    principals,
+    overlaps,
+    findings: overlapFindings(overlaps, client.username),
+    gaps,
+    inspectedAnything,
+  };
+}
+
+/** One finding per rule and object, at the highest severity among its pairs (`overlaps` is sorted). */
+function overlapFindings(overlaps: PermissionOverlap[], orgUsername: string | undefined): Finding[] {
+  const groups = new Map<string, PermissionOverlap[]>();
+  for (const o of overlaps) {
+    const key = `${o.writerKind}:${o.sobject}`;
+    groups.set(key, [...(groups.get(key) ?? []), o]);
+  }
+
+  return [...groups.values()].map((pairs) => {
+    const { sobject: obj, severity, writerKind } = pairs[0];
+    const isGuest = writerKind === 'guest_user';
+    const writers = [...new Set(pairs.map((p) => p.writer))].sort();
+    const readers = [...new Set(pairs.map((p) => p.reader))].sort();
+    const quoted = (names: string[]): string => names.map((n) => `'${n}'`).join(', ');
+    return {
+      ruleId: isGuest ? 'ORG-XA1' : 'ORG-XA2',
+      layer: 'org',
+      severity,
+      title: isGuest
+        ? `Guest-writable ${obj} is readable by ${readers.length} agent user(s)`
+        : `Cross-agent write->read overlap on ${obj} (${writers.length} writer(s), ${readers.length} reader(s))`,
+      location: `org:${orgUsername}:ObjectPermissions/${obj}`,
+      evidence:
+        (isGuest
+          ? `Unauthenticated Guest user(s) ${quoted(writers)} can Create/Edit ${obj}, which agent user(s) ${quoted(readers)} can Read — untrusted external data flows into agent context.`
+          : `Agent user(s) ${quoted(writers)} can Create/Edit ${obj}, which other agent user(s) among ${quoted(readers)} can Read — cross-agent data boundary overlap.`) +
+        (severity === 'low'
+          ? " Rated low because the access comes only from Salesforce's standard agent profile and permission sets."
+          : ''),
+      remediation: isGuest
+        ? `Revoke Guest Create/Edit on ${obj} if unnecessary, or isolate guest-created records via sharing rules / record types and sanitize/strip untrusted free-text fields before agent actions read them.`
+        : `Scope ${obj} access per agent using dedicated Permission Sets, Field-Level Security, and record ownership sharing rules so one agent cannot modify records another agent trusts.`,
+      metadata: { sobject: obj, writers, writerKind, readers, pairs: pairs.length },
+    };
+  });
 }

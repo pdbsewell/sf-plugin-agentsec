@@ -627,13 +627,13 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | `ORG-B2` | Site Guest User holds excessive object-level permissions (including via custom PermissionSetAssignments) |
 | `ORG-B3` | Site Guest User holds `PermissionsApiEnabled` |
 | `ORG-XA1` | **Guest-to-Agent** write-to-read `ObjectPermissions` overlap (indirect prompt injection path) |
-| `ORG-XA2` | **Cross-Agent** write-to-read `ObjectPermissions` overlap (lateral movement path) |
+| `ORG-XA2` | **Cross-Agent** write-to-read `ObjectPermissions` overlap (lateral movement path). Reported once per object, listing the writers and readers. Rated low when the access to `SurveyResponse` or `UserExternalCredential` comes only from Salesforce's standard agent profile and permission sets |
 
 ### Data Cloud
 | Rule ID | Summary |
 |---|---|
 | `DC-001` | Einstein Agent User holds verified Data Cloud administrative capabilities (`manage_data_streams`, `manage_identity_resolution`, `manage_data_spaces`, `manage_activations`) |
-| `DC-002` | Data Cloud Data Space boundary violation (access outside `allowedDataSpaces` or unpartitioned multi-space sprawl) |
+| `DC-002` | Data Cloud Data Space boundary violation (access outside `allowedDataSpaces` or unpartitioned multi-space sprawl). Salesforce doesn't let queries read which permission sets can use a Data Space, so this reports a coverage gap when the org has a Data Space outside `allowedDataSpaces`, or more than one Data Space and no policy |
 
 ### Channels, CSP & Remote Sites
 | Rule ID | Summary |

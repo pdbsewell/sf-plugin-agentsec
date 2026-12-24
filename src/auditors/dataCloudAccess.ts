@@ -275,6 +275,11 @@ export async function auditDataSpaceBoundaries(
     .map((ds) => String(ds.DataSpaceApiName ?? ds.Name ?? ds.Id ?? '').trim())
     .filter(Boolean);
 
+  const allowedSet =
+    options.allowedDataSpaces !== undefined
+      ? new Set(options.allowedDataSpaces.map((s) => s.toLowerCase()))
+      : undefined;
+
   // Attempt to resolve PermissionSet -> DataSpace grants if DataSpacePermissionSet exists
   let grantedSpacesByPs = new Map<string, Set<string>>();
   let resolvedPerPsSpaces = false;
@@ -297,12 +302,19 @@ export async function auditDataSpaceBoundaries(
     resolvedPerPsSpaces = false;
     const rawErr = err instanceof Error ? err.message : String(err);
     psSpacesErr = /sObject type 'DataSpacePermissionSet' is not supported|INVALID_TYPE/i.test(rawErr)
-      ? 'DataSpacePermissionSet sObject is not exposed by this org API'
+      ? 'Salesforce does not expose these assignments to queries in this org. Check them in Setup, under Data Space Management on each agent permission set'
       : rawErr.replace(/\s+/g, ' ').trim();
   }
 
-  // DC-1: When Data Spaces exist in the org but per-PermissionSet assignments cannot be read, emit ONE scoped gap
-  if (!resolvedPerPsSpaces) {
+  // Assignments only matter when some Data Space could be off limits: one outside the policy,
+  // or, with no policy, a second Data Space.
+  const assignmentsMatter =
+    allowedSet !== undefined
+      ? allSpaceNames.some((name) => !allowedSet.has(name.toLowerCase()))
+      : dataSpaces.length > 1;
+
+  // DC-1: When those assignments cannot be read, emit ONE scoped gap
+  if (!resolvedPerPsSpaces && assignmentsMatter) {
     gaps.push({
       layer: 'org',
       reason: `DC-002: org has ${allSpaceNames.length} Data Space(s) (${allSpaceNames.join(', ')}), but per-PermissionSet Data Space assignments could not be queried`,
@@ -310,10 +322,6 @@ export async function auditDataSpaceBoundaries(
     });
   }
 
-  const allowedSet =
-    options.allowedDataSpaces !== undefined
-      ? new Set(options.allowedDataSpaces.map((s) => s.toLowerCase()))
-      : undefined;
   const retrieverSpaces = new Set(
     (options.retrieverDataSpaces ?? []).map((s) => s.toLowerCase())
   );
@@ -362,13 +370,6 @@ export async function auditDataSpaceBoundaries(
             metadata: { username: principal.username, dataSpace: sp, reachable: isReachable },
           });
         }
-      }
-
-      if (!resolvedPerPsSpaces && principalSpaces.size === 0 && retrieverSpaces.size === 0) {
-        gaps.push({
-          layer: 'org',
-          reason: `DC-002: org has ${allSpaceNames.length} Data Space(s) (${allSpaceNames.join(', ')}), but per-PermissionSet Data Space grants could not be queried via SOQL`,
-        });
       }
     } else if (principalSpaces.size > 1) {
       // Zero-config review finding when an agent user spans multiple Data Spaces
