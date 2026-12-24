@@ -62,6 +62,37 @@ export function isBusinessSObject(sobject: string): boolean {
   return !PLATFORM_METADATA_PREFIXES.some((prefix) => sobject.startsWith(prefix));
 }
 
+/**
+ * Network returns only the sites the audit user may see, and no error for the rest.
+ * Each Experience Cloud site also has one Site row of type ChatterNetwork (its
+ * ChatterNetworkPicasso companion is not a separate site), so a shortfall means hidden sites.
+ */
+async function recordHiddenExperienceSites(
+  client: OrgClient,
+  visibleNetworks: number,
+  gaps: AuditGap[]
+): Promise<void> {
+  try {
+    const sites = await client.query(
+      "SELECT Id, MasterLabel FROM Site WHERE SiteType = 'ChatterNetwork'"
+    );
+    const hidden = sites.length - visibleNetworks;
+    if (hidden > 0) {
+      gaps.push({
+        layer: 'org',
+        reason: `ORG-B1: ${hidden} of ${sites.length} Experience Cloud site(s) are not visible to the audit user, so their public exposure was not checked`,
+        detail: `Sites in this org: ${sites.map((s) => String(s.MasterLabel ?? '')).sort().join(', ')}`,
+      });
+    }
+  } catch (err) {
+    gaps.push({
+      layer: 'org',
+      reason: `ORG-B1: could not confirm that all Experience Cloud sites are visible to the audit user`,
+      detail: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 export interface OrgPostureResult {
   runningUsers: string[];
   experienceSites: Array<{ name: string; status: string }>;
@@ -213,7 +244,11 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   }
 
   // 4. Rule B1: Public Experience Cloud sites + active Guest users
+  const gapsBeforeNetworks = gaps.length;
   const networks = await safeSoql('networks', 'SELECT Id, Name, Status FROM Network');
+  if (gaps.length === gapsBeforeNetworks) {
+    await recordHiddenExperienceSites(client, networks.length, gaps);
+  }
   for (const n of networks) {
     const name = String(n.Name ?? '');
     const status = String(n.Status ?? '');

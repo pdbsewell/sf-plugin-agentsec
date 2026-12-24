@@ -51,36 +51,19 @@ export async function auditSensitiveFieldAccess(
   const findings: Finding[] = [];
   const gaps: AuditGap[] = [];
   const unclassifiedEligibleFields = new Set<string>();
+  const hiddenEligibleFields = new Set<string>();
 
   const ctx = options.context ?? (await buildAgentSecurityContext(client));
   gaps.push(...ctx.gaps);
 
   const principals = [...ctx.agentPrincipals, ...ctx.guestPrincipals];
   if (principals.length === 0) {
-    if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
-    gaps.push({
-      layer: 'org',
-      reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
-    });
-  }
-
-  return { findings, gaps };
+    return { findings, gaps };
   }
 
   const allPsIds = [...new Set(principals.flatMap((p) => p.effectivePermissionSetIds))];
   if (allPsIds.length === 0) {
-    if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
-    gaps.push({
-      layer: 'org',
-      reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
-    });
-  }
-
-  return { findings, gaps };
+    return { findings, gaps };
   }
 
   // 1. Fetch ObjectPermissions so we only flag fields where requisite object Read/Edit exists
@@ -97,16 +80,7 @@ export async function auditSensitiveFieldAccess(
       reason: 'ORG-A4: could not query ObjectPermissions for sensitive-field prerequisites',
       detail: err instanceof Error ? err.message : String(err),
     });
-    if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
-    gaps.push({
-      layer: 'org',
-      reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
-    });
-  }
-
-  return { findings, gaps };
+    return { findings, gaps };
   }
 
   const psReadableObjects = new Map<string, Set<string>>();
@@ -132,16 +106,7 @@ export async function auditSensitiveFieldAccess(
   }
 
   if (allAccessibleObjects.size === 0) {
-    if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
-    gaps.push({
-      layer: 'org',
-      reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
-    });
-  }
-
-  return { findings, gaps };
+    return { findings, gaps };
   }
 
   // 2. Fetch FieldPermissions granted to those PermissionSets on business objects
@@ -158,29 +123,11 @@ export async function auditSensitiveFieldAccess(
       reason: 'ORG-A4: could not query FieldPermissions for agent/guest principals',
       detail: err instanceof Error ? err.message : String(err),
     });
-    if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
-    gaps.push({
-      layer: 'org',
-      reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
-    });
-  }
-
-  return { findings, gaps };
+    return { findings, gaps };
   }
 
   if (fieldPermRows.length === 0) {
-    if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
-    gaps.push({
-      layer: 'org',
-      reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
-    });
-  }
-
-  return { findings, gaps };
+    return { findings, gaps };
   }
 
   // 3. Fetch Salesforce FieldDefinition Data Classification metadata for referenced objects
@@ -203,6 +150,10 @@ export async function auditSensitiveFieldAccess(
     )
   );
 
+  // FieldDefinition silently omits objects and fields the audit user cannot access.
+  const visibleFields = new Set<string>();
+  const unreadableObjects = new Set<string>();
+
   for (const sobject of referencedObjects) {
     try {
       const defs = await client.query(
@@ -212,6 +163,7 @@ export async function auditSensitiveFieldAccess(
         const qname = String(d.QualifiedApiName ?? '').trim();
         if (!qname) continue;
         const fullKey = `${sobject}.${qname}`.toLowerCase();
+        visibleFields.add(fullKey);
         const secClass = String(d.SecurityClassification ?? '').trim();
         const compGroup = String(d.ComplianceGroup ?? '').trim();
         if (secClass || compGroup) {
@@ -236,6 +188,7 @@ export async function auditSensitiveFieldAccess(
         }
       }
     } catch (err) {
+      unreadableObjects.add(sobject);
       gaps.push({
         layer: 'org',
         reason: `ORG-A4: could not read FieldDefinition data classification for ${sobject}`,
@@ -291,7 +244,8 @@ export async function auditSensitiveFieldAccess(
 
       if (allowedFields.has(fieldKey)) continue;
       if (!assessedFields.has(fieldKey)) {
-        unclassifiedEligibleFields.add(fieldApiName);
+        if (visibleFields.has(fieldKey)) unclassifiedEligibleFields.add(fieldApiName);
+        else if (!unreadableObjects.has(sobject)) hiddenEligibleFields.add(fieldApiName);
         continue;
       }
       const clsInfo = classificationByField.get(fieldKey);
@@ -343,12 +297,22 @@ export async function auditSensitiveFieldAccess(
     }
   }
 
+  const describeFields = (fields: Set<string>): string =>
+    `${[...fields].sort().slice(0, 8).join(', ')}${fields.size > 8 ? ', ...' : ''}`;
+
+  if (hiddenEligibleFields.size > 0) {
+    const objects = new Set([...hiddenEligibleFields].map((f) => f.split('.')[0]));
+    gaps.push({
+      layer: 'org',
+      reason: `ORG-A4: ${hiddenEligibleFields.size} accessible field(s) on ${objects.size} object(s) are not visible to the audit user, so their data classification was not checked`,
+      detail: describeFields(hiddenEligibleFields),
+    });
+  }
   if (unclassifiedEligibleFields.size > 0) {
-    const sample = [...unclassifiedEligibleFields].sort().slice(0, 8).join(', ');
     gaps.push({
       layer: 'org',
       reason: `ORG-A4: ${unclassifiedEligibleFields.size} accessible field(s) had no Salesforce Data Classification metadata or policy override`,
-      detail: `${sample}${unclassifiedEligibleFields.size > 8 ? ', ...' : ''}`,
+      detail: describeFields(unclassifiedEligibleFields),
     });
   }
 
