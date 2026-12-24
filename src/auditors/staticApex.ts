@@ -250,10 +250,27 @@ function inlineQueries(code: string): Array<{ start: number; text: string }> {
   return out;
 }
 
-function blankRejected(code: string, matchStart: number, matchEnd: number): boolean {
-  const before = code.slice(Math.max(0, matchStart - 20), matchStart);
-  const after = code.slice(matchEnd, matchEnd + 80);
-  return /\bif\s*\(\s*$/.test(before) && /^\s*\)\s*\{?\s*(throw|return|addError|continue)\b/.test(after);
+/** True when a blank value always leaves the method or loop, alone or as one side of an `||` condition. */
+function blankRejected(code: string, matchStart: number): boolean {
+  const plain = maskStrings(code);
+  if (/!\s*$/.test(plain.slice(0, matchStart))) return false;
+  let depth = 0;
+  for (let i = matchStart - 1; i >= 0 && !/[;{}]/.test(plain[i]); i--) {
+    if (plain[i] === ')') depth += 1;
+    else if (plain[i] === '(' && depth > 0) depth -= 1;
+    else if (plain[i] === '(') {
+      const before = plain.slice(Math.max(0, i - 20), i);
+      if (/\bif\s*$/.test(before)) {
+        const condition = extractBalancedParenContent(plain, i);
+        if (!condition || /&&|\?/.test(condition.content)) return false;
+        const exit = /^\s*\{?\s*(?:throw|return|addError|continue)\b[^;]*/.exec(plain.slice(condition.endIdx));
+        return exit !== null && !SOQL_HINT.test(exit[0]);
+      }
+      // Only plain grouping parentheses may sit between the check and the `if`
+      if (/[\w!]\s*$/.test(before)) return false;
+    }
+  }
+  return false;
 }
 
 function queryResultsStripped(code: string, start: number, end: number): boolean {
@@ -376,6 +393,63 @@ function isDynamicExpr(expr: string): boolean {
   return /\+/.test(masked) || /String\.(?:format|join)\s*\(|\.(?:append|replace)\s*\(/i.test(masked);
 }
 
+function splitConcatenation(expr: string): string[] {
+  const masked = maskStrings(expr);
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < masked.length; i++) {
+    if (/[([{]/.test(masked[i])) depth += 1;
+    else if (/[)\]}]/.test(masked[i])) depth -= 1;
+    else if (masked[i] === '+' && depth === 0) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
+/** Final String fields built only from literals, keyed by lower-case name. Reused names are left out. */
+function collectStringConstants(code: string): Map<string, string> {
+  const constants = new Map<string, string>();
+  const plain = maskStrings(code);
+  const re = /\bfinal\s+(?:static\s+)?String\s+([A-Za-z_]\w*)\s*=\s*([^;]*);/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(plain)) !== null) {
+    const declarations = plain.match(new RegExp(`\\bString\\s+${m[1]}\\b`, 'gi')) ?? [];
+    if (declarations.length !== 1) continue;
+    const valueStart = m.index + m[0].length - 1 - m[2].length;
+    const parts = splitConcatenation(code.slice(valueStart, valueStart + m[2].length));
+    if (parts.every(isPureStringLiteral)) {
+      constants.set(m[1].toLowerCase(), parts.map((p) => p.slice(1, -1)).join(''));
+    }
+  }
+  return constants;
+}
+
+/**
+ * `constant`: every part is a literal or a constant.
+ * `escaped`: the other parts are escapeSingleQuotes(...) calls that sit inside SOQL quotes.
+ * `dynamic`: anything else.
+ */
+function classifyConcatenation(expr: string, constants: Map<string, string>): 'constant' | 'escaped' | 'dynamic' {
+  let insideQuotes = false;
+  let escaped = false;
+  for (const part of splitConcatenation(expr)) {
+    const text = isPureStringLiteral(part) ? part.slice(1, -1) : constants.get(part.toLowerCase());
+    if (text !== undefined) {
+      if ((text.match(/\\'/g) ?? []).length % 2 === 1) insideQuotes = !insideQuotes;
+      continue;
+    }
+    const call = /^String\s*\.\s*escapeSingleQuotes\s*(?=\()/i.exec(part);
+    const args = call ? extractBalancedParenContent(part, call[0].length) : null;
+    if (!insideQuotes || !args || args.endIdx !== part.length) return 'dynamic';
+    escaped = true;
+  }
+  return escaped ? 'escaped' : 'constant';
+}
+
 function collectScopedStringAssigns(scopeCode: string): Map<string, string[]> {
   const map = new Map<string, string[]>();
   const re = /\b(?:String\s+)?([A-Za-z_]\w*)\s*(\+=|=)\s*([^;]+);/gi;
@@ -493,6 +567,7 @@ export function scanApexClass(
   }
 
   const methods = extractApexMethods(code);
+  const stringConstants = collectStringConstants(code);
 
   const scopedAssignsAt = (offset: number): Map<string, string[]> => {
     const enclosing = methods.find((m) => offset >= m.bodyStart && offset <= m.bodyEnd);
@@ -536,6 +611,34 @@ export function scanApexClass(
 
     if (isPureStringLiteral(firstArg)) {
       notes.push(`${loc}: static SOQL literal — clean`);
+      continue;
+    }
+    // Follow a local variable only when it has one assignment, at its declaration in this method
+    const enclosing = methods.find((mm) => dqm!.index >= mm.bodyStart && dqm!.index <= mm.bodyEnd);
+    const declaredHere =
+      varRhsList.length === 1 &&
+      enclosing !== undefined &&
+      new RegExp(`\\bString\\s+${firstArg}\\s*=`, 'i').test(maskStrings(enclosing.body));
+    const built = classifyConcatenation(declaredHere ? varRhsList[0] : firstArg, stringConstants);
+    if (built === 'constant') {
+      notes.push(`${loc}: dynamic SOQL built only from literals and constants — clean`);
+      continue;
+    }
+    if (built === 'escaped') {
+      findings.push({
+        ruleId: 'AXJ-D3',
+        layer: 'apex',
+        severity: 'medium',
+        title: `Escaped input concatenated into dynamic SOQL in ${name}`,
+        location: loc,
+        file: source,
+        line,
+        evidence: clip(
+          `quoted input is escaped with String.escapeSingleQuotes: ${clip(declaredHere ? varRhsList[0] : firstArg, 100)}`
+        ),
+        remediation: 'Prefer static SOQL with :bindVariables; escaping is easy to lose when the query changes.',
+        metadata: { className: name },
+      });
       continue;
     }
     if (isDynamicExpr(firstArg)) {
@@ -658,7 +761,7 @@ export function scanApexClass(
   const accepts: RegExpExecArray[] = [];
   let bm: RegExpExecArray | null;
   while ((bm = ISBLANK_RE.exec(code)) !== null) {
-    if (!blankRejected(code, bm.index, bm.index + bm[0].length)) accepts.push(bm);
+    if (!blankRejected(code, bm.index)) accepts.push(bm);
   }
   const lim = LIMIT_ONE_RE.exec(code);
   if ((wl || accepts.length > 0) && (SOQL_HINT.test(code) || DYNAMIC_SOQL_RE.test(code))) {
