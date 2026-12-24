@@ -4,7 +4,8 @@
  * Ported from breaking-agentforce/scripts/fsm_checker.py.
  */
 
-import { gateVars, ProgramModel, taintFacts } from '../core/agentProgram.js';
+import { gateVars, ProgramModel, taintFacts, variableOwnership } from '../core/agentProgram.js';
+import { isConfirmationVar } from '../core/callerReach.js';
 import {
   AttackerModel,
   BOOL,
@@ -21,7 +22,7 @@ const RESETTABLE_TOKENS = new Set([
   'branch', 'cursor', 'selector', 'topic', 'phase', 'cursormoved', 'stepmoved',
 ]);
 const CONFIRM_VAR_RE = /(confirm|verif|approv|auth)/i;
-const SUBJECT_VAR_RE = /(name|number|email|account|contact|employee|record|lead|user|custom)/i;
+const SUBJECT_VAR_RE = /(name|number|email|account|contact|employee|record|lead|user|custom|client|patient|member|person|guest|subscriber|student|tenant|policyholder|traveller|traveler)/i;
 const VAR_REF_RE = /@variables\.([A-Za-z_][A-Za-z0-9_]*)/;
 
 function tokensOf(name: string): Set<string> {
@@ -117,8 +118,21 @@ function captureBlockedOnceVerified(
   attackerModel: AttackerModel
 ): { status: 'open' | 'blocked' | 'unknown'; writer?: string; res?: GateSolveResult } {
   const subjName = subject.split(':').pop()!.split('.').pop()!;
-  const writers = Object.values(model.actions).filter((a) =>
-    (a.sets ?? []).some((s) => s.var === subjName)
+  const clearsGate = (a: ProgramModel['actions'][string]): boolean =>
+    [...(a.sets ?? []).map((s) => [s.var, s.value]), ...Object.entries(a.with ?? {})].some(
+      ([name, value]) => name === gateVar && /^(?:false|0)$/i.test(value.trim())
+    );
+  // An action that already works on a linked principal keeps the subject fixed, whatever the chat fills in
+  const setByChat = (a: ProgramModel['actions'][string]): boolean =>
+    a.type === 'utils.setVariables' &&
+    subjName in (a.with ?? {}) &&
+    !taintFacts(model).some(
+      (f) =>
+        f.trusted === true &&
+        taintFacts(model).some((g) => g.action === f.action && g.source === `@variables.${subjName}`)
+    );
+  const writers = Object.values(model.actions).filter(
+    (a) => ((a.sets ?? []).some((s) => s.var === subjName) || setByChat(a)) && !clearsGate(a)
   );
   if (writers.length === 0) return { status: 'blocked' };
 
@@ -205,6 +219,81 @@ function solveToctouForGate(
   if (unk) return { status: 'unknown', gate: unk.gate, result: unk.res };
   if (results.length > 0) return { status: 'closed', gate: results[0].gate, result: results[0].res };
   return { status: 'open' };
+}
+
+/** CONF-001 for confirmations kept in a variable: skipped on another route, on by default, or never cleared. */
+function checkConfirmations(model: ProgramModel): Finding[] {
+  const findings: Finding[] = [];
+  const ownership = variableOwnership(model);
+  const targetOf = (name: string, owner: string): string => {
+    const def = model.actions[`${owner}::${name}`] ?? model.actions[name];
+    return def && ['apex', 'flow'].includes(def.type) ? `${def.type}://${def.target}`.toLowerCase() : '';
+  };
+  const confirmVarsIn = (text: string): string[] =>
+    [...new Set([...text.matchAll(/@variables\.([A-Za-z_]\w*)/g)].map((m) => m[1]))].filter(isConfirmationVar);
+  const calls = model.actionUses.map((use) => {
+    const owner = use.where.split(':', 1)[0];
+    const incoming = model.transitions.filter((t) => t.to === owner);
+    const routed = incoming.length > 0 && incoming.every((t) => confirmVarsIn(t.condition).length > 0);
+    return {
+      use,
+      owner,
+      target: targetOf(use.ref ?? use.action, owner),
+      def: model.actions[`${owner}::${use.ref ?? use.action}`] ?? model.actions[use.ref ?? use.action],
+      confirms: confirmVarsIn(use.gate || use.condition || ''),
+      routed,
+    };
+  });
+  const report = (severity: Finding['severity'], line: number, action: string, title: string, evidence: string): void => {
+    findings.push({
+      ruleId: 'CONF-001',
+      layer: 'fsm',
+      severity,
+      title,
+      location: `${model.file}:${line}`,
+      file: model.file,
+      line,
+      evidence,
+      remediation:
+        'Require the confirmation variable on every call to the action, start it as False, and set it back to False after the action runs or its details change.',
+      metadata: { action },
+    });
+  };
+
+  for (const call of calls) {
+    if (!call.target || call.confirms.length > 0 || call.routed || call.def?.requireConfirmation) continue;
+    const confirmed = calls.find((c) => c.target === call.target && c.confirms.length > 0);
+    if (!confirmed) continue;
+    report(
+      'high',
+      call.use.line,
+      call.use.action,
+      `Confirmation can be skipped for '${call.use.action}' in '${call.owner}'`,
+      `'${confirmed.owner}' runs ${call.target} only after ${confirmed.confirms.join(', ')}, but '${call.owner}' runs it without that confirmation`
+    );
+  }
+
+  const seen = new Set<string>();
+  for (const call of calls.filter((c) => c.target)) {
+    for (const name of call.confirms) {
+      const info = model.variables[name];
+      if (seen.has(name) || info?.kind !== 'mutable') continue;
+      seen.add(name);
+      if (info.default.toLowerCase() === 'true') {
+        report('high', info.line, call.use.action, `Confirmation '${name}' starts as True`, `'${call.use.action}' waits for ${name}, which is already True when the conversation starts`);
+        continue;
+      }
+      const owned = ownership[name];
+      const canChange = Object.values(call.use.args).some((source) => {
+        const variable = VAR_REF_RE.exec(source)?.[1];
+        return source.trim() === '...' || (variable !== undefined && model.variables[variable]?.kind === 'mutable');
+      });
+      if (canChange && owned.writers.length > 0 && !owned.resetSeen) {
+        report('medium', info.line, call.use.action, `Confirmation '${name}' is never cleared`, `${name} stays True after '${call.use.action}' runs or its details change, so one yes covers later requests`);
+      }
+    }
+  }
+  return findings;
 }
 
 export function checkFsm(model: ProgramModel): Finding[] {
@@ -329,6 +418,8 @@ export function checkFsm(model: ProgramModel): Finding[] {
       });
     }
   }
+
+  findings.push(...checkConfirmations(model));
 
   // RESET-001: mutable branch/cursor/selector variable never reset
   for (const [varName, info] of Object.entries(model.variables)) {

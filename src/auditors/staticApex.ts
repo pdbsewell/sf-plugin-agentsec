@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DynPayload, Finding } from '../types.js';
+import { FlowFilterPredicate, ParsedFlowGraph, parseFlowXmlGraph } from './flowAccess.js';
 
 const CLASS_RE =
   /^[ \t]*(?:@\w+(?:\s*\([^)]*\))?\s*)*((?:(?:global|public|private|protected|virtual|abstract|with|without|inherited|sharing)\s+)*?)\bclass\s+([A-Za-z_]\w*)/gim;
@@ -511,12 +512,27 @@ function isSuppressed(suppressions: Map<number, Set<string>>, line: number, rule
   return set.has('ALL') || set.has('*') || set.has(ruleId.toUpperCase());
 }
 
+/** From this version, Apex uses user mode and `with sharing` unless the code says otherwise. */
+const SECURE_DEFAULTS_API_VERSION = 67;
+const SYSTEM_MODE_RE = /\bSYSTEM_MODE\b|^\s*as\s+system\b/i;
+
+/** Reads `apiVersion` from the class's metadata file. Unknown versions are treated as older. */
+export function readApexApiVersion(clsFile: string): number | undefined {
+  try {
+    const m = /<apiVersion>\s*(\d+(?:\.\d+)?)\s*<\/apiVersion>/.exec(fs.readFileSync(`${clsFile}-meta.xml`, 'utf8'));
+    return m ? Number(m[1]) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function scanApexClass(
   name: string,
   body: string,
   source: string,
-  options: { includeTests?: boolean; onSuppressed?: (finding: Finding) => void } = {}
+  options: { includeTests?: boolean; onSuppressed?: (finding: Finding) => void; apiVersion?: number } = {}
 ): { findings: Finding[]; notes: string[]; suppressedCount: number } {
+  const secureDefaults = (options.apiVersion ?? 0) >= SECURE_DEFAULTS_API_VERSION;
   const findings: Finding[] = [];
   const notes: string[] = [];
   const code = stripComments(body);
@@ -540,10 +556,11 @@ export function scanApexClass(
     const modifiers = (m[1] ?? '').toLowerCase();
     const clsName = m[2];
     const mode = sharingMode(modifiers);
-    if (mode === 'with' || mode === 'inherited') sharingSeen = true;
+    if (mode === 'with' || mode === 'inherited' || (mode === 'none' && secureDefaults)) sharingSeen = true;
     const scope = maskStrings(classScope(code, m.index + m[0].length));
     const hit = SOQL_HINT.exec(scope) ?? DML_HINT.exec(scope);
     if (mode === 'with' || mode === 'inherited' || !hit) continue;
+    if (mode === 'none' && secureDefaults) continue;
     const isGlobal = /\bglobal\b/i.test(modifiers);
     const declared =
       mode === 'without'
@@ -704,6 +721,8 @@ export function scanApexClass(
   }
 
   for (const q of queries) {
+    const systemMode = SYSTEM_MODE_RE.test(maskStrings(q.clause)) || /\bWITH\s+SYSTEM_MODE\b/i.test(q.clause);
+    if (secureDefaults && !systemMode) continue;
     if (
       FLS_GUARD_RE.test(q.clause) ||
       q.clause.toUpperCase().includes('USER_MODE') ||
@@ -721,7 +740,7 @@ export function scanApexClass(
       file: source,
       line,
       evidence: clip(
-        `query without WITH USER_MODE / WITH SECURITY_ENFORCED / stripInaccessible: ${q.shown.split(/\s+/).join(' ')}`
+        `query without WITH USER_MODE / stripInaccessible: ${q.shown.split(/\s+/).join(' ')}`
       ),
       remediation:
         'Query WITH USER_MODE (or pass AccessLevel.USER_MODE), or run Security.stripInaccessible over the results before returning them.',
@@ -736,6 +755,7 @@ export function scanApexClass(
 
     for (const w of writes) {
       const preWindow = plain.slice(Math.max(0, w.start - 400), w.start);
+      if (secureDefaults && !SYSTEM_MODE_RE.test(w.operand)) continue;
       if (w.userMode || DML_PRECHECK[w.verb]?.test(preWindow)) continue;
       const line = lineOf(code, w.start);
       const snippet = `${w.viaDatabase ? 'Database.' : ''}${w.verb} ${w.operand}`.replace(/\s+/g, ' ');
@@ -756,7 +776,10 @@ export function scanApexClass(
   }
 
   // AXJ-C2: unconstrained wildcard or blank-widening filter
-  const wl = WILDCARD_RE.exec(code);
+  // `term + '%'` with a minimum length on the same value is a bounded prefix search
+  const wl = [...code.matchAll(new RegExp(WILDCARD_RE.source, 'gi'))].find(
+    (m) => !(m[3] && new RegExp(`\\b${m[3].replace(/[.()]/g, '\\$&')}\\.length\\(\\)\\s*<=?\\s*[2-9]`, 'i').test(code))
+  );
   ISBLANK_RE.lastIndex = 0;
   const accepts: RegExpExecArray[] = [];
   let bm: RegExpExecArray | null;
@@ -790,6 +813,48 @@ export function scanApexClass(
       metadata: { className: name },
     });
   }
+
+  const invocableFields = new Set(
+    [...code.matchAll(/@InvocableVariable(?:\s*\([^)]*\))?\s+(?:(?:public|global)\s+)?[\w.<>]+\s+(\w+)\s*[;={]/gi)].map((m) =>
+      m[1].toLowerCase()
+    )
+  );
+  /** Follows a value back to the action input, a fixed value, or `unknown` when the trail ends. */
+  const traceOrigin = (expr: string, offset: number, depth = 0): 'caller' | 'fixed' | 'unknown' => {
+    const value = expr.trim().replace(/^String\.valueOf\s*\(\s*([\w.]+)\s*\)$/i, '$1').replace(/\.trim\(\)$/i, '');
+    if (isPureStringLiteral(value) || stringConstants.has(value.toLowerCase())) return 'fixed';
+    if (/__mdt\b|\.get(?:Instance|OrgDefaults)\s*\(|\bLabel\.|\bURL\.get/i.test(value)) return 'fixed';
+    const enclosing = methods.find((m) => offset >= m.bodyStart && offset <= m.bodyEnd);
+    if (depth > 4 || !enclosing) return 'unknown';
+    const field = /^(\w+)(?:\[\w+\])?\.(\w+)$/.exec(value);
+    if (field) {
+      if (new RegExp(`__(?:mdt|c)\\s+${field[1]}\\s*=[^;]*get(?:Instance|OrgDefaults)\\s*\\(`, 'i').test(enclosing.body)) return 'fixed';
+      return invocableFields.has(field[2].toLowerCase()) ? 'caller' : 'unknown';
+    }
+    if (!/^\w+$/.test(value)) return 'unknown';
+    const local = scopedAssignsAt(offset).get(value.toLowerCase()) ?? [];
+    if (local.length > 0) {
+      const origins = local.map((rhs) => traceOrigin(rhs, offset, depth + 1));
+      if (origins.includes('caller')) return 'caller';
+      return origins.every((o) => o === 'fixed') ? 'fixed' : 'unknown';
+    }
+    const signature = /\(([^()]*)\)\s*$/.exec(code.slice(enclosing.start, enclosing.bodyStart))?.[1] ?? '';
+    const position = splitTopLevelCommas(signature.replace(/<[^>]*>/g, '')).findIndex((p) =>
+      new RegExp(`\\b${value}$`, 'i').test(p)
+    );
+    if (position === -1) return 'unknown';
+    if (enclosing.isInvocableOrAura) return 'caller';
+    const origins: string[] = [];
+    for (const call of code.matchAll(new RegExp(`\\b${enclosing.name}\\s*\\(`, 'gi'))) {
+      if (call.index >= enclosing.start && call.index < enclosing.bodyStart) continue;
+      const args = extractBalancedParenContent(code, call.index + call[0].length - 1);
+      const arg = args && splitTopLevelCommas(args.content)[position];
+      if (arg) origins.push(traceOrigin(arg, call.index, depth + 1));
+    }
+    if (origins.includes('caller')) return 'caller';
+    const isPrivate = /\bprivate\b/i.test(code.slice(enclosing.start, enclosing.bodyStart));
+    return isPrivate && origins.length > 0 && origins.every((o) => o === 'fixed') ? 'fixed' : 'unknown';
+  };
 
   // AXJ-E1 / AXJ-CRED-1 (T19): Inspect ALL setEndpoint calls with case-insensitive alias resolution
   const FIXED_NAMED_CRED_RE = /^'callout:[A-Za-z_]\w*(?:\/[^']*)?'/i;
@@ -841,6 +906,28 @@ export function scanApexClass(
         evidence: clip(`setEndpoint argument built dynamically: ${clip(arg, 80)}`),
         remediation: 'Use Named Credentials (callout:) and allow-list destination hosts; never construct endpoints from user input.',
         metadata: { className: name },
+      });
+    }
+    if (dynamicCall) continue;
+
+    const origin = traceOrigin(arg, em.index);
+    if (origin !== 'fixed') {
+      const line = lineOf(code, em.index);
+      findings.push({
+        ruleId: 'AXJ-E1',
+        layer: 'apex',
+        severity: origin === 'caller' ? 'high' : 'low',
+        title:
+          origin === 'caller' ? `Caller chooses the callout address in ${name}` : `Callout address can't be traced in ${name}`,
+        location: `${source}:${line}`,
+        file: source,
+        line,
+        evidence:
+          origin === 'caller'
+            ? clip(`setEndpoint uses a value taken directly from the action input: ${clip(arg, 80)}`)
+            : clip(`setEndpoint uses ${clip(arg, 80)}, whose source is outside this class or too indirect to follow`),
+        remediation: 'Use Named Credentials (callout:) and allow-list destination hosts; never take the address from user input.',
+        metadata: { className: name, origin },
       });
     }
   }
@@ -909,7 +996,15 @@ export function scanApexClass(
     const headerName = headerLit;
     const expr = args[1].trim();
     if (/\{!\$Credential\./i.test(expr)) continue;
-    const composedRaw = extractConcatenatedStringLiteral(expr);
+    // Replace constants and single-assignment locals with their literal, so a key can't hide behind a name
+    const assigns = scopedAssignsAt(sh.index);
+    const resolved = splitConcatenation(expr).map((part) => {
+      const known = stringConstants.get(part.toLowerCase());
+      if (known !== undefined) return `'${known}'`;
+      const local = /^\w+$/.test(part) ? (assigns.get(part.toLowerCase()) ?? []) : [];
+      return local.length === 1 && isPureStringLiteral(local[0]) ? local[0] : part;
+    });
+    const composedRaw = extractConcatenatedStringLiteral(resolved.join(' + '));
     if (composedRaw === null) continue;
     const composed = composedRaw.trim();
     if (composed.length < 6 || PLACEHOLDER_SECRET_RE.test(composed)) continue;
@@ -1059,7 +1154,9 @@ export function scanApexClass(
     // AXJ-STATE-1: Agent-callable update/delete without in-transaction state or ownership check
     if (classIsInvocable && hasUpdateOrDelete) {
       const hasPriorRead = nonConfigQueryObjects.length > 0 || mDynQuery;
-      const hasStateOrOwnerCheck = STATE_OWNERSHIP_GUARD_RE.test(mPlain);
+      // Selecting a status or assigning a new one checks nothing, so look only at filters and comparisons
+      const checks = mPlain.replace(/\bselect\b[\s\S]*?\bfrom\b/gi, ' ').replace(/\.\w+\s*=(?!=)[^;]*;/g, ';');
+      const hasStateOrOwnerCheck = STATE_OWNERSHIP_GUARD_RE.test(checks);
       if (!hasPriorRead || !hasStateOrOwnerCheck) {
         findings.push({
           ruleId: 'AXJ-STATE-1',
@@ -1147,9 +1244,52 @@ export function scanApexClass(
   return { findings: filteredFindings, notes, suppressedCount };
 }
 
+const FLOW_OWNER_FIELD_RE = /^(?:Id|OwnerId|ContactId|AccountId|UserId|CreatedById|WhoId)$|(?:contact|account|owner|user|customer|patient|member)(?:_?id)?__c$/i;
+const FLOW_PERSON_OBJECT_RE = /^(?:Contact|Lead|Account|User|Individual|PersonAccount)$/i;
+const FLOW_PUBLIC_OBJECT_RE = /__kav$|^(?:Knowledge\w*|Product2|PricebookEntry|Pricebook2)$/i;
+
+/** Describes the first lookup that lets a Flow input search records without tying them to one person or record. */
+function findOpenFlowSearch(flow: ParsedFlowGraph): string | null {
+  const inputs = new Set(flow.inputVars.map((v) => v.toLowerCase()));
+  const fromInput = (f: FlowFilterPredicate): boolean => {
+    const ref = f.elementReference ?? /^\s*\{!(\w+)/.exec(f.stringValue ?? '')?.[1] ?? '';
+    return inputs.has(ref.split('.')[0].toLowerCase());
+  };
+  for (const lookup of flow.lookups) {
+    if (FLOW_PUBLIC_OBJECT_RE.test(lookup.object)) continue;
+    const equal = (f: FlowFilterPredicate): boolean => /^EqualTo$/i.test(f.operator);
+    const scoped = lookup.filters.filter((f) => equal(f) && FLOW_OWNER_FIELD_RE.test(f.field));
+    if (/^and$/i.test(lookup.filterLogic) ? scoped.length > 0 : scoped.length === lookup.filters.length) continue;
+    const open = lookup.filters.find(
+      (f) => fromInput(f) && !FLOW_OWNER_FIELD_RE.test(f.field) && (/^(?:Contains|StartsWith|EndsWith|Like)$/i.test(f.operator) || (equal(f) && FLOW_PERSON_OBJECT_RE.test(lookup.object)))
+    );
+    if (open) {
+      return `Flow lookup '${lookup.name}' finds ${lookup.object} records where ${open.field} ${open.operator} an input value, with no filter on the record's owner`;
+    }
+  }
+  return null;
+}
+
+/** True when a later step reads what a lookup found, by its name or through a variable it fills. */
+function flowUsesLookupResult(text: string): boolean {
+  const lookups = [...text.matchAll(/<recordLookups>([\s\S]*?)<\/recordLookups>/gi)].map((m) => m[1]);
+  const names = lookups.flatMap((block) => [
+    ...[...block.matchAll(/<name>\s*([^<\s]+)\s*<\/name>/gi)].slice(0, 1).map((m) => m[1]),
+    ...[...block.matchAll(/<(?:outputReference|assignToReference)>\s*([^<\s]+)\s*</gi)].map((m) => m[1]),
+  ]);
+  return names.some((name) => {
+    const root = name.split('.')[0].replace(/[^\w]/g, '');
+    // Another lookup may read an earlier one, so drop only this lookup's own block
+    const own = lookups.find((block) => block.includes(name)) ?? '';
+    const rest = text.replace(own, '').replace(/<targetReference>[^<]*<\/targetReference>|<name>[^<]*<\/name>/gi, '');
+    return new RegExp(`(?:>\\s*|\\{!\\s*)${root}(?=[.\\s<}])`).test(rest);
+  });
+}
+
 export function scanFlowXml(text: string, source: string): Finding[] {
   const findings: Finding[] = [];
-  if (FLOW_FILTER_TPL_RE.test(text)) {
+  const openSearch = findOpenFlowSearch(parseFlowXmlGraph(text, source));
+  if (openSearch || FLOW_FILTER_TPL_RE.test(text)) {
     findings.push({
       ruleId: 'AXJ-F1',
       layer: 'apex',
@@ -1158,6 +1298,7 @@ export function scanFlowXml(text: string, source: string): Finding[] {
       location: source,
       file: source,
       evidence:
+        openSearch ??
         'Flow record lookup filter uses a runtime template value ({!...}) — verify the value origin before trusting the filter',
       remediation:
         'Map only validated/derived values into lookup filters; never pass raw conversational input into record filters.',
@@ -1178,7 +1319,8 @@ export function scanFlowXml(text: string, source: string): Finding[] {
   const hasRecordCreate = /<recordCreates>/i.test(text);
   const hasRecordUpdate = /<recordUpdates>/i.test(text);
   const hasRecordLookup = /<recordLookups>/i.test(text);
-  if ((hasRecordCreate || hasRecordUpdate) && !hasRecordLookup) {
+  const lookupUsed = hasRecordLookup && flowUsesLookupResult(text);
+  if ((hasRecordCreate || hasRecordUpdate) && !lookupUsed) {
     findings.push({
       ruleId: 'AXJ-F2',
       layer: 'apex',
@@ -1186,7 +1328,7 @@ export function scanFlowXml(text: string, source: string): Finding[] {
       title: `Flow mutates records without prior lookup/state check in ${path.basename(source)}`,
       location: source,
       file: source,
-      evidence: `Flow performs ${hasRecordCreate ? 'recordCreates' : ''}${hasRecordCreate && hasRecordUpdate ? ' & ' : ''}${hasRecordUpdate ? 'recordUpdates' : ''} without any <recordLookups> deduplication or state verification step`,
+      evidence: `Flow performs ${hasRecordCreate ? 'recordCreates' : ''}${hasRecordCreate && hasRecordUpdate ? ' & ' : ''}${hasRecordUpdate ? 'recordUpdates' : ''} ${hasRecordLookup ? 'but never uses the result of its <recordLookups> for deduplication or state verification' : 'without any <recordLookups> deduplication or state verification step'}`,
       remediation:
         'Add a Get Records lookup before creating or updating to verify record ownership, eligible status, and prevent duplicate records on retry.',
     });
@@ -1315,7 +1457,7 @@ export function auditApexAndFlowsInDir(
   for (const file of clsFiles) {
     const body = fs.readFileSync(file, 'utf8');
     const name = path.basename(file, '.cls');
-    const res = scanApexClass(name, body, file, options);
+    const res = scanApexClass(name, body, file, { ...options, apiVersion: readApexApiVersion(file) });
     findings.push(...res.findings);
     suppressedCount += res.suppressedCount;
   }

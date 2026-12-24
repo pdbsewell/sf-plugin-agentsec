@@ -8,7 +8,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { findAction, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
 import { AuditGap, Finding } from '../types.js';
-import { collectApexDmlOperations, stripComments } from './staticApex.js';
+import { actionRisk } from './staticAgentScript.js';
+import { collectApexDmlOperations, scanApexClass, stripComments } from './staticApex.js';
 
 export interface ParsedApexForTaint {
   file: string;
@@ -20,6 +21,8 @@ export interface ParsedApexForTaint {
   dml: string[];
   whereBindings: Array<{ field: string; value: string }>;
   dynamicSoql: boolean;
+  /** Some dynamic SOQL is joined from values that are not constants (an AXJ-D3 finding, waived or not). */
+  assembledSoql: boolean;
   callout: boolean;
   withSharing: boolean;
 }
@@ -54,6 +57,8 @@ const DML_RE =
 const DB_DML_RE = /Database\.(insert|update|upsert|delete|undelete|merge)(?:Immediate|Async)?\s*\(\s*([^,)\n]+)/gi;
 const CALLOUT_RE = /new\s+HttpRequest|setEndpoint\s*\(/i;
 const SHARING_RE = /^\s*(?:@\w+(?:\s*\([^)]*\))?\s*)*(?:global|public|private)?\s*(?:with sharing|without sharing|inherited sharing)/im;
+const IDENTITY_INPUT_RE =
+  /^(?:customer|contact|account|client|member|patient|user|employee|subscriber|guest|person|owner)(?:_?(?:id|ref|reference|number|no|key|email))?$/i;
 const DECLARATION_STRIP_RE = /@InvocableVariable[^;{]*?[A-Za-z_][A-Za-z0-9_]*\s*(?:=[^;]*)?;/gis;
 
 const EMPTY_CHECK_RE =
@@ -97,6 +102,15 @@ function extractSoqlSegments(noComments: string, plain: string, hasDynamicSoql: 
   return segments;
 }
 
+function assemblesSoql(text: string, fileLabel: string): boolean {
+  const waived: Finding[] = [];
+  const { findings } = scanApexClass(path.basename(fileLabel, '.cls'), text, fileLabel, {
+    includeTests: true,
+    onSuppressed: (f) => waived.push(f),
+  });
+  return [...findings, ...waived].some((f) => f.ruleId === 'AXJ-D3');
+}
+
 export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): ParsedApexForTaint {
   const noComments = stripComments(text);
   const plain = maskStrings(noComments);
@@ -131,6 +145,7 @@ export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): Par
     dml,
     whereBindings,
     dynamicSoql,
+    assembledSoql: dynamicSoql && assemblesSoql(text, fileLabel),
     callout: CALLOUT_RE.test(plain),
     withSharing: SHARING_RE.test(plain),
   };
@@ -277,7 +292,7 @@ export function analyzeTaint(
       targetClass: cls,
       soqlObjects: apex?.soqlObjects ?? [],
       dml: apex?.dml ?? [],
-      dynamicSoql: apex?.dynamicSoql ?? false,
+      dynamicSoql: apex?.assembledSoql ?? false,
       callout: apex?.callout ?? false,
       argReachesBindings,
       argOnlyReachesBindings,
@@ -412,6 +427,27 @@ export function analyzeTaint(
         metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
       });
     }
+  }
+
+  // SBC-002 where the backing code can't be read (Flows, missing classes): judge by the input itself
+  for (const e of edges) {
+    const def = findAction(program, e.action, e.scope.split('::', 1)[0]);
+    const target = def?.type === 'use' ? findAction(program, def.target, def.owner) : def;
+    const known = apexByLower.has(e.targetClass.toLowerCase()) && target?.type === 'apex';
+    if (known || e.source.trim() !== '...' || e.actionHasLinkedPrincipal || !IDENTITY_INPUT_RE.test(e.arg)) continue;
+    if (!target || !['apex', 'flow'].includes(target.type) || actionRisk(target, false) !== 'mutating') continue;
+    findings.push({
+      ruleId: 'SBC-002',
+      layer: 'taint',
+      severity: 'high',
+      title: `Caller chooses whose record ${e.action} changes (${e.arg})`,
+      location: locationOf(e),
+      file: program.file,
+      line: e.line,
+      evidence: `action ${e.action}.${e.arg} is filled from the chat and names the customer, and no linked variable is passed to ${target.type}://${target.target}`,
+      remediation: `Pass a linked identity variable into ${e.action} instead of asking the caller who they are.`,
+      metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+    });
   }
 
   // NOP-001: record-touching action with no linked input at all (if not already SBC-001)

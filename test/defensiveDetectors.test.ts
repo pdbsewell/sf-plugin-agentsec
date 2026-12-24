@@ -99,7 +99,7 @@ public with sharing class OpenLookup {
     const r1 = scanFlowXml(flowNoLookup, 'Create_Case.flow-meta.xml');
     assert.ok(r1.some((f) => f.ruleId === 'AXJ-F2'));
 
-    const flowWithLookup = `<Flow><recordLookups><name>Check_Existing</name></recordLookups><recordCreates><name>Create_Case</name></recordCreates></Flow>`;
+    const flowWithLookup = `<Flow><recordLookups><name>Check_Existing</name></recordLookups><decisions><leftValueReference>Check_Existing</leftValueReference></decisions><recordCreates><name>Create_Case</name></recordCreates></Flow>`;
     const r2 = scanFlowXml(flowWithLookup, 'Create_Case.flow-meta.xml');
     assert.ok(!r2.some((f) => f.ruleId === 'AXJ-F2'));
   });
