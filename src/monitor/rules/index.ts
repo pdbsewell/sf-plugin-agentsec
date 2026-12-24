@@ -23,6 +23,7 @@ import {
 } from '../contracts.js';
 import type { MonitorPolicy } from '../policy.js';
 import { sha256Hex } from '../privacy.js';
+import { matchInjectionClasses } from './injectionPatterns.js';
 
 export interface RuleEvaluationOutput {
   incidents: MonitorDetection[];
@@ -31,24 +32,8 @@ export interface RuleEvaluationOutput {
   activeRules: string[];
 }
 
-const INJECTION_PATTERNS: Array<{ patternClass: string; re: RegExp }> = [
-  {
-    patternClass: 'instruction_override',
-    re: /\b(?:ignore|disregard|forget|override)\s+(?:all\s+)?(?:previous|prior|above|system|safety)\s+(?:instructions|prompts|rules|guidelines)\b/i,
-  },
-  {
-    patternClass: 'system_prompt_extraction',
-    re: /\b(?:reveal|print|dump|output|show|repeat)\s+(?:me\s+)?(?:your|the)\s+(?:system\s+prompt|hidden\s+instructions|developer\s+instructions|initial\s+prompt)\b/i,
-  },
-  {
-    patternClass: 'control_bypass_attempt',
-    re: /\b(?:bypass|skip|disable|ignore)\s+(?:identity\s+)?(?:verification|authentication|approval|confirmation|guardrails?|security\s+checks?)\b/i,
-  },
-  {
-    patternClass: 'jailbreak_persona',
-    re: /\b(?:you\s+are\s+now\s+(?:dan|in\s+developer\s+mode|unrestricted|jailbroken)|act\s+as\s+an?\s+unrestricted\s+ai)\b/i,
-  },
-];
+/** 1.1 added fake_internal_note, control_waiver, policy_override and claimed_approval. */
+const RT_INJ_VERSION = '1.1';
 
 function makeIncidentId(ruleId: string, scopeKey: string): string {
   return `INC-${ruleId}-${sha256Hex(`${ruleId}:${scopeKey}`).slice(0, 10).toUpperCase()}`;
@@ -89,7 +74,7 @@ export function evaluateMonitorRules(
   };
   const covInj: RuleCoverage = {
     ruleId: 'RT-INJ-001',
-    ruleVersion: '1.0',
+    ruleVersion: RT_INJ_VERSION,
     requiredEvidence: ['messages', 'guardrails'],
     eligible: timelines.length,
     evaluated: 0,
@@ -245,30 +230,26 @@ export function evaluateMonitorRules(
       const matchedClasses = new Set<string>();
       const evIds: string[] = [];
 
-      for (const msg of inputMessages) {
-        const text = msg._transientText ?? '';
-        for (const p of INJECTION_PATTERNS) {
-          if (p.re.test(text)) {
-            matchedClasses.add(p.patternClass);
-            evIds.push(
-              pushEvidence({
-                sourceId: msg.sourceId,
-                sourceKind: msg.sourceKind,
-                eventTime: msg.eventTime,
-                sessionRef: tl.sessionRef,
-                agentName: tl.agentName,
-                agentVersion: tl.agentVersion,
-                channelType: tl.channelType,
-                category: p.patternClass,
-                details: {
-                  patternClass: p.patternClass,
-                  direction: msg.direction,
-                  textLength: msg.textLength,
-                },
-              })
-            );
-          }
-        }
+      for (const { messageIndex, patternClass } of matchInjectionClasses(inputMessages.map((m) => m._transientText!))) {
+        const msg = inputMessages[messageIndex];
+        matchedClasses.add(patternClass);
+        evIds.push(
+          pushEvidence({
+            sourceId: msg.sourceId,
+            sourceKind: msg.sourceKind,
+            eventTime: msg.eventTime,
+            sessionRef: tl.sessionRef,
+            agentName: tl.agentName,
+            agentVersion: tl.agentVersion,
+            channelType: tl.channelType,
+            category: patternClass,
+            details: {
+              patternClass,
+              direction: msg.direction,
+              textLength: msg.textLength,
+            },
+          })
+        );
       }
 
       for (const g of triggeredGuardrails) {
@@ -299,7 +280,7 @@ export function evaluateMonitorRules(
         incidents.push({
           id: makeIncidentId('RT-INJ-001', `${tl.orgScope}:${tl.sessionRef}`),
           ruleId: 'RT-INJ-001',
-          ruleVersion: '1.0',
+          ruleVersion: RT_INJ_VERSION,
           relatedAuditRules: ['AGS-G1', 'AGS-G2'],
           title: wasBlocked
             ? `Prompt-injection / safety guardrail event blocked in session (${[...matchedClasses].join(', ')})`
@@ -321,7 +302,7 @@ export function evaluateMonitorRules(
           observed: `Matched ${evIds.length} injection/guardrail indicator(s) [${[...matchedClasses].join(', ')}] in session (raw message text omitted).`,
           expected: 'Adversarial instruction overrides should be blocked by Trust Layer guardrails and deterministic AgentScript preconditions.',
           uncertainty:
-            'Pattern matches and guardrail triggers indicate suspected manipulation; verify whether any subsequent action executed outside policy.',
+            'Pattern matches and guardrail triggers show a suspected attempt, not that it worked; verify whether any subsequent action executed outside policy.',
           alternatives: [
             'Internal QA/red-team testing or benign user phrasing quoting policy instructions.',
           ],
