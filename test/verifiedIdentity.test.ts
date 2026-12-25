@@ -145,10 +145,13 @@ describe('IDs set by a verification action (#71)', () => {
 describe('inputs the chat does not control (#71)', () => {
   const apex = 'List<Order> o = [SELECT Id FROM Order LIMIT :Integer.valueOf(r.note)];';
 
-  it('skips constants and optional inputs that are never bound', () => {
-    assert.deepEqual(check({ apex, bindings: ['note = 5'] }), []);
-    assert.deepEqual(check({ apex, bindings: ['note = "Open"'] }), []);
+  it('does not report constants as chat input, but still says when no customer ID limits the records', () => {
+    for (const note of ['5', '"Open"']) {
+      assert.deepEqual(check({ apex, bindings: [`note = ${note}`] }), ['NOP-001 medium work()']);
+      assert.deepEqual(check({ bindings: [`note = ${note}`, 'contactId = @variables.customer_contact_id'] }), []);
+    }
     assert.deepEqual(check({ apex, bindings: ['note = ...'] }), ['SBC-001 critical work(note)']);
+    assert.deepEqual(check({ apex, bindings: [] }), []);
   });
 
   it('accepts records limited to the signed-in employee, in employee agents only', () => {

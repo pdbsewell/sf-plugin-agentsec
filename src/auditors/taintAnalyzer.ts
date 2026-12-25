@@ -221,7 +221,7 @@ function resolveTaintSlots(program: ProgramModel, verified: Set<string>): TaintS
 
   const slots = new Map<string, TaintSlot>();
   for (const found of taintFacts(program)) {
-    if (found.source.startsWith('declared') ? neverFilledByModel(found) : isLiteral(found.source)) continue;
+    if (found.source.startsWith('declared') && neverFilledByModel(found)) continue;
     const variable = /^@variables\.(\w+)$/.exec(found.source.trim())?.[1];
     const fact = variable && verified.has(variable) ? { ...found, trusted: true } : found;
     const scope = `${ownerOf(fact.owner)}::${fact.action}`;
@@ -345,7 +345,7 @@ export function analyzeTaint(
     const apex = apexOf(inputs[0].targetClass);
     if (!apex) continue;
     const variablesFor = (trusted: boolean): string[] =>
-      inputs.filter((e) => (e.trusted === true) === trusted).flatMap((e) => apexVariablesFor(apex, e.arg));
+      inputs.filter((e) => (e.trusted === true) === trusted && !isLiteral(e.source)).flatMap((e) => apexVariablesFor(apex, e.arg));
     if (actionTrustedControls[scope]) {
       actionTrustedControls[scope] = trustedInputLimitsRecords(apex.code, variablesFor(true), variablesFor(false));
     }
@@ -417,7 +417,7 @@ export function analyzeTaint(
   // One finding per rule and action, naming every chat input involved
   const untrustedByScope = new Map<string, TaintEdge[]>();
   for (const e of edges) {
-    if (e.trusted === true) continue;
+    if (e.trusted === true || isLiteral(e.source)) continue;
     untrustedByScope.set(e.scope, [...(untrustedByScope.get(e.scope) ?? []), e]);
   }
   for (const [scope, group] of untrustedByScope) {
