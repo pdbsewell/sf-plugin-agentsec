@@ -100,6 +100,8 @@ export interface ParseGap {
 
 export interface ProgramModel {
   file: string;
+  /** `agent_type` from the config block, such as `AgentforceEmployeeAgent`. */
+  agentType?: string;
   variables: Record<string, ProgramVariable>;
   subagents: Record<string, ProgramSubagent>;
   actions: Record<string, ProgramAction>;
@@ -850,6 +852,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
   }
 
   delete model._pendingRun;
+  model.agentType = /^\s*agent_type\s*:\s*"?(\w+)/im.exec(text)?.[1];
   model.system = parseSystemInstructions(text);
   model.parseGaps = [...model.parseGaps, ...model.unknownSyntax];
 

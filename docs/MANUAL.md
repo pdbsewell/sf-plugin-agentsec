@@ -568,7 +568,7 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 
 ## 5. Security Rule Catalog
 
-`sf-plugin-agentsec` ships with **51 deterministic rules** across 9 security domains:
+`sf-plugin-agentsec` ships with **52 deterministic rules** across 9 security domains:
 
 ### AgentScript (`.agent`)
 | Rule ID | Summary |
@@ -601,12 +601,19 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 ### Cross-Layer Taint
 | Rule ID | Summary |
 |---|---|
-| `SBC-001` | Sensitive backend action has no linked platform principal in scope |
-| `SBC-002` | Caller-supplied input reaches a record change. Medium when the action also uses a linked principal, high otherwise. For Flows, reports a customer identifier filled from the chat |
+| `SBC-001` | Backend action reads or changes records chosen by chat input, with no linked or verified customer ID. `SBC-001b` means it receives one, but the Apex class doesn't clearly limit every query to it |
+| `SBC-002` | Caller-supplied input reaches a record change. Medium when a linked or verified customer ID limits the records, high otherwise. For Flows, reports a customer identifier filled from the chat |
 | `SBC-003` | Caller-supplied input reaches an Apex class that makes an HTTP callout |
 | `SBC-004` | Linked principal is passed to the action, but the Apex class never uses it to choose records |
+| `SBC-005` | Identity check relies only on details a stranger could know, such as an email address, and other actions trust its result |
 | `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
 | `NOP-001` | Record-touching action has no linked principal input |
+
+The taint rules report one finding per action and name every chat input involved. They treat an input as trusted, or skip it, in these cases:
+
+- **Verified ID:** the variable names a customer, contact, account or similar, and only verification actions set it from their outputs. An action counts as verification if its name or target says so (`verify`, `authenticate`, `validate`, `login`), or if it returns a `verified` or `authenticated` output. `SBC-005` reports checks that are too weak.
+- **Signed-in employee:** in an `AgentforceEmployeeAgent`, the Apex class limits every query and change to `UserInfo`. This doesn't count in a service agent, where every customer runs as the same agent user.
+- **Not from the chat:** constants, and optional inputs that no call binds.
 
 ### FSM & Workflow Invariants
 | Rule ID | Summary |
