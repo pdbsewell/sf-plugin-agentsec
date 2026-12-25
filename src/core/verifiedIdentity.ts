@@ -30,8 +30,7 @@ export interface VerifiedIdentity {
   variables: Set<string>;
 }
 
-const VERIFICATION_RE = /verif|authenticat|validat|log_?in|sign_?in/i;
-const VERIFIED_OUTPUT_RE = /verified|authenticated/i;
+const VERIFICATION_WORD_RE = /^(?:verif|authenticat|validat|login$|signin$)/;
 const IDENTITY_WORDS = new Set([
   'customer', 'contact', 'account', 'client', 'member', 'patient', 'user', 'employee',
   'subscriber', 'guest', 'person', 'owner', 'partner', 'email',
@@ -41,8 +40,10 @@ const RECORD_WORDS = new Set([
   'booking', 'reservation', 'appointment', 'claim', 'contract', 'product', 'shipment', 'transaction',
 ]);
 const SECRET_WORDS = new Set([
-  'pin', 'otp', 'passcode', 'password', 'token', 'secret', 'dob', 'birth', 'birthdate', 'birthday', 'ssn', 'answer',
+  'pin', 'otp', 'passcode', 'password', 'token', 'secret', 'ssn', 'answer',
 ]);
+/** Private, but not enough without saying who the customer is. */
+const BIRTH_WORDS = new Set(['dob', 'birth', 'birthdate', 'birthday']);
 /** `code` alone or with one of these is a secret. `partnerCode` or `countryCode` is not. */
 const CODE_QUALIFIERS = new Set([
   'verification', 'verify', 'access', 'auth', 'authentication', 'security', 'one', 'time', 'sms', 'email', 'login', 'confirmation', 'input', 'user', 'entered',
@@ -60,13 +61,30 @@ export function words(name: string): string[] {
 
 function namesIdentity(name: string): boolean {
   const parts = words(name);
-  return parts.some((w) => IDENTITY_WORDS.has(w)) && !parts.some((w) => RECORD_WORDS.has(w));
+  return parts.some((w) => IDENTITY_WORDS.has(w)) && !parts.some((w) => RECORD_WORDS.has(w) || w === 'unverified');
 }
 
-function isSecretInput(name: string): boolean {
+/** `verify_customer`, but not `validate_address` or `verify_order`. */
+function namesVerification(name: string): boolean {
   const parts = words(name);
+  return parts.some((w) => VERIFICATION_WORD_RE.test(w)) && !parts.some((w) => RECORD_WORDS.has(w));
+}
+
+/** `@outputs.verified` or `@outputs.isAuthenticated`, but not `@outputs.unverified_contact_id`. */
+function readsVerifiedOutput(value: string): boolean {
+  return words(value).some((w) => w === 'verified' || w === 'authenticated');
+}
+
+function isSecretInput(name: string, inputs: string[]): boolean {
+  const parts = words(name);
+  if (inputs.length > 1 && parts.some((w) => BIRTH_WORDS.has(w))) return true;
   if (parts.some((w) => SECRET_WORDS.has(w))) return true;
   return parts.includes('code') && parts.every((w) => w === 'code' || CODE_QUALIFIERS.has(w));
+}
+
+/** Whether an object or field list is about people or their orders, cases and so on. */
+export function namesCustomerData(text: string): boolean {
+  return words(text).some((w) => IDENTITY_WORDS.has(w) || RECORD_WORDS.has(w) || w === 'lead' || w === 'opportunity') && !/\bcount\s*\(\s*\)/i.test(text);
 }
 
 export function isLiteral(source: string): boolean {
@@ -82,8 +100,8 @@ export function definitionOf(program: ProgramModel, use: ProgramActionUse): Prog
 
 export function findVerifiedIdentity(
   program: ProgramModel,
-  /** Whether the action's code uses this input. Return true when the code can't be read. */
-  inputIsUsed: (definition: ProgramAction, input: string) => boolean = () => true
+  /** Whether the action's code checks this input against something. Return true when the code can't be read. */
+  inputIsChecked: (definition: ProgramAction, input: string) => boolean = () => true
 ): VerifiedIdentity {
   /** The call whose outputs a `set` statement reads. */
   const callBefore = (where: string, line: number): ProgramActionUse | undefined => {
@@ -114,8 +132,9 @@ export function findVerifiedIdentity(
         : [];
       const verifies =
         definition !== undefined &&
-        (VERIFICATION_RE.test(`${definition.name} ${definition.target}`) ||
-          siblings.some((e) => VERIFIED_OUTPUT_RE.test(e.value)));
+        (namesVerification(definition.name) ||
+          namesVerification(definition.target) ||
+          siblings.some((e) => readsVerifiedOutput(e.value)));
       if (use && definition && verifies) writers.push({ use, definition });
       else onlyVerified = false;
     }
@@ -135,10 +154,11 @@ export function findVerifiedIdentity(
           const variable = /^@variables\.(\w+)$/.exec(source)?.[1];
           return !isLiteral(source) && !(variable && program.variables[variable]?.trusted);
         });
-        const trustedInput = Object.values(use.args).some((source) => {
+        // A chat session ID is linked too, but it doesn't say who is chatting.
+        const linkedPerson = Object.values(use.args).some((source) => {
           const variable = /^@variables\.(\w+)$/.exec(source.trim())?.[1];
           const v = variable ? program.variables[variable] : undefined;
-          return v?.kind === 'linked' && v.trusted;
+          return v?.kind === 'linked' && v.trusted && (namesIdentity(v.name) || /EndUser|(?:Contact|Account|User)Id\b/i.test(v.source));
         });
         entry = {
           owner: topicOf(use.where),
@@ -148,7 +168,7 @@ export function findVerifiedIdentity(
           identityVariables: [],
           variables: [],
           chatInputs,
-          strong: trustedInput || chatInputs.some((i) => isSecretInput(i) && inputIsUsed(definition, i)),
+          strong: linkedPerson || chatInputs.some((i) => isSecretInput(i, chatInputs) && inputIsChecked(definition, i)),
         };
         byUse.set(use, entry);
       }

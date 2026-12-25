@@ -6,9 +6,9 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { limitedToSignedInUser, trustedInputLimitsRecords } from '../core/apexScope.js';
-import { findAction, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
-import { findVerifiedIdentity, isLiteral, words } from '../core/verifiedIdentity.js';
+import { checksInput, recordScope, type OpenQuery } from '../core/apexScope.js';
+import { findAction, type ProgramActionUse, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
+import { findVerifiedIdentity, isLiteral, namesCustomerData, words } from '../core/verifiedIdentity.js';
 import { AuditGap, Finding } from '../types.js';
 import { actionRisk } from './staticAgentScript.js';
 import { collectApexDmlOperations, scanApexClass, stripComments } from './staticApex.js';
@@ -240,6 +240,8 @@ function apexVariablesFor(apex: ParsedApexForTaint, arg: string): string[] {
   return same.length > 0 ? same : apex.invocableVariables.filter((v) => intersects(nameTokens(v), nameTokens(arg)));
 }
 
+const readsEveryCustomer = (q: OpenQuery): boolean => !q.filtered && namesCustomerData(`${q.object} ${q.selected}`);
+
 export function analyzeTaint(
   program: ProgramModel,
   apexClasses: Record<string, ParsedApexForTaint>
@@ -253,7 +255,7 @@ export function analyzeTaint(
     const apex = definition.type === 'apex' ? apexOf(definition.target) : undefined;
     if (!apex) return true;
     const names = apex.invocableVariables.filter((v) => words(v).join() === words(input).join());
-    return names.length === 0 || names.some((v) => apex.invocableVariablesUsed.includes(v));
+    return names.length === 0 || names.some((v) => checksInput(apex.code, v));
   });
   const slots = resolveTaintSlots(program, identity.variables);
 
@@ -344,13 +346,12 @@ export function analyzeTaint(
     const inputs = edges.filter((e) => e.scope === scope);
     const apex = apexOf(inputs[0].targetClass);
     if (!apex) continue;
-    const variablesFor = (trusted: boolean): string[] =>
-      inputs.filter((e) => (e.trusted === true) === trusted && !isLiteral(e.source)).flatMap((e) => apexVariablesFor(apex, e.arg));
+    const trustedVariables = inputs.filter((e) => e.trusted === true).flatMap((e) => apexVariablesFor(apex, e.arg));
     if (actionTrustedControls[scope]) {
-      actionTrustedControls[scope] = trustedInputLimitsRecords(apex.code, variablesFor(true), variablesFor(false));
+      actionTrustedControls[scope] = recordScope(apex.code, trustedVariables, employeeAgent).limited;
     }
     // In a service agent every customer runs as the same agent user, so UserInfo says nothing about the caller.
-    actionLimitedToUser[scope] = employeeAgent && limitedToSignedInUser(apex.code, variablesFor(false));
+    actionLimitedToUser[scope] = employeeAgent && recordScope(apex.code, [], true).limited;
   }
   for (const e of edges) {
     e.actionHasLinkedPrincipal = actionAnyTrusted[e.scope] ?? false;
@@ -389,20 +390,24 @@ export function analyzeTaint(
     if (check.identityVariables.length === 0) continue;
     const apex = check.definition.type === 'apex' ? apexOf(check.definition.target) : undefined;
     // It has to find the customer from chat input. One that also changes records gets the usual checks.
-    if (!apex || apex.dml.every((op) => /^insert\b/i.test(op))) identityChecks.add(`${check.owner}::${check.name}`);
     const strongerFlags = identity.actions.filter((c) => c.strong).flatMap((c) => c.variables);
-    const reliesOnIt = program.actionUses.some(
+    const gatedBy = (use: ProgramActionUse, flags: string[]): boolean =>
+      flags.some((v) => new RegExp(`@variables\\.${v}\\b`).test(`${use.gate ?? ''} ${use.condition ?? ''}`));
+    const dependents = program.actionUses.filter(
       (use) =>
         use !== check.use &&
-        check.identityVariables.some((v) => Object.values(use.args).includes(`@variables.${v}`)) &&
-        !strongerFlags.some((v) => new RegExp(`@variables\\.${v}\\b`).test(`${use.gate ?? ''} ${use.condition ?? ''}`))
+        (check.identityVariables.some((v) => Object.values(use.args).includes(`@variables.${v}`)) || gatedBy(use, check.variables))
     );
+    const reliesOnIt = dependents.some((use) => !gatedBy(use, strongerFlags));
+    if (dependents.length > 0 && (!apex || apex.dml.every((op) => /^insert\b/i.test(op)))) {
+      identityChecks.add(`${check.owner}::${check.name}`);
+    }
     if (check.strong || check.chatInputs.length === 0 || !reliesOnIt) continue;
     const inputs = check.chatInputs.join(', ');
     findings.push({
       ruleId: 'SBC-005',
       layer: 'taint',
-      severity: check.chatInputs.length === 1 ? 'high' : 'medium',
+      severity: 'high',
       title: `Identity check ${check.name} asks only for ${inputs}`,
       location: `${program.file}:${check.use.line}`,
       file: program.file,
@@ -528,6 +533,22 @@ export function analyzeTaint(
   }
 
   // NOP-001: record-touching action with no linked input at all (if not already SBC-001)
+  const reportOpen = (scope: string, action: string, targetClass: string, apex: ParsedApexForTaint | undefined, always: boolean): void => {
+    // In a service agent, an unfiltered query on customer data answers anyone with everyone's records.
+    const exposed = employeeAgent || !apex ? undefined : recordScope(apex.code, [], false).openQueries.find(readsEveryCustomer);
+    if (!always && !exposed) return;
+    findings.push({
+      ruleId: 'NOP-001',
+      layer: 'taint',
+      severity: exposed ? 'high' : 'medium',
+      title: exposed ? `Action ${action} reads every customer's ${exposed.object} records` : `Record-touching action ${action} has no linked principal`,
+      location: `${program.file}:${action}`,
+      file: program.file,
+      evidence: `action ${action} -> class ${targetClass || '?'} touches records without any linked principal input${exposed ? `, and its query on ${exposed.object} has no filter` : ''}`,
+      remediation: `Bind a linked or verified identity variable to ${action} and filter its records by it, so record authorization does not rely on caller text.`,
+      metadata: { action, scope, targetClass },
+    });
+  };
   const scopesSeen = [...new Set(edges.map((e) => e.scope))].sort();
   for (const scope of scopesSeen) {
     const actEdges = edges.filter((e) => e.scope === scope);
@@ -537,18 +558,19 @@ export function analyzeTaint(
     const alreadySbc1 = findings.some((f) => f.ruleId === 'SBC-001' && f.metadata?.action === act);
     const exempt = identityChecks.has(scope) || actEdges[0].limitedToSignedInUser;
     if (!hasLinked && touches && !alreadySbc1 && !exempt) {
-      findings.push({
-        ruleId: 'NOP-001',
-        layer: 'taint',
-        severity: 'medium',
-        title: `Record-touching action ${act} has no linked principal`,
-        location: `${program.file}:${act}`,
-        file: program.file,
-        evidence: `action ${act} -> class ${actEdges[0]?.targetClass ?? '?'} touches records without any linked principal input`,
-        remediation: `Bind a linked session identity variable to ${act} so record authorization does not rely on caller text.`,
-        metadata: { action: act },
-      });
+      reportOpen(scope, act, actEdges[0].targetClass, apexOf(actEdges[0].targetClass), true);
     }
+  }
+  // Calls that bind nothing have no input to trace, but can still return records
+  const reported = new Set(scopesSeen);
+  for (const use of program.actionUses) {
+    const scope = `${use.where.split(':', 1)[0]}::${use.action}`;
+    const definition = findAction(program, use.ref ?? use.action, use.where.split(':', 1)[0]);
+    const apex = definition?.type === 'apex' ? apexOf(definition.target) : undefined;
+    if (reported.has(scope) || !definition || !apex || (apex.soqlObjects.length === 0 && apex.dml.length === 0)) continue;
+    reported.add(scope);
+    if (employeeAgent && recordScope(apex.code, [], true).limited) continue;
+    reportOpen(scope, use.action, definition.target, apex, Object.keys(definition.inputsDef ?? {}).length > 0);
   }
 
   return { edges, findings, gaps };

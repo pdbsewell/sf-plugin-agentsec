@@ -607,13 +607,16 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | `SBC-004` | Linked principal is passed to the action, but the Apex class never uses it to choose records |
 | `SBC-005` | Identity check relies only on details a stranger could know, such as an email address, and other actions trust its result |
 | `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
-| `NOP-001` | Record-touching action has no linked principal input |
+| `NOP-001` | Record-touching action has no linked principal input. High when a service agent reads customer records with no filter, medium otherwise |
 
-The taint rules report one finding per action and name every chat input involved. They treat an input as trusted, or skip it, in these cases:
+The taint rules report one finding per action and name every chat input involved. They treat an action's caller as known in these cases:
 
 - **Verified ID:** the variable names a customer, contact, account or similar, and only verification actions set it from their outputs. An action counts as verification if its name or target says so (`verify`, `authenticate`, `validate`, `login`), or if it returns a `verified` or `authenticated` output. `SBC-005` reports checks that are too weak.
 - **Signed-in employee:** in an `AgentforceEmployeeAgent`, the Apex class limits every query and change to `UserInfo`. This doesn't count in a service agent, where every customer runs as the same agent user.
-- **Not from the chat:** constants, and optional inputs that no call binds.
+
+A trusted ID only clears an action if every query and change in the Apex class is limited to it. A query is limited when its `WHERE` requires a field to equal the ID, or when the class compares the record with the ID and leaves before using it. The check follows variables, collections and methods within the class. Code it can't follow, such as a call to another class, is not treated as a limit, so a safe class can still be reported. Queries and changes made inside other classes are not checked here.
+
+Constants, and optional inputs that no call binds, are not reported as chat input. The action itself can still be reported by `NOP-001`.
 
 ### FSM & Workflow Invariants
 | Rule ID | Summary |
