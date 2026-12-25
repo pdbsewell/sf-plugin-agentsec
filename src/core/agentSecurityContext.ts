@@ -9,6 +9,7 @@
  *      never an independent direct assignment)
  */
 
+import { findAgentUsers, inList } from './agentUsers.js';
 import { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
 import { AuditGap } from '../types.js';
 
@@ -195,10 +196,6 @@ const CONTEXT_SYSTEM_PERM_FIELDS = [
   'PermissionsUseAnyApiClient',
 ] as const;
 
-function inList(ids: string[]): string {
-  return `(${ids.filter(Boolean).map((id) => `'${id.replace(/'/g, '')}'`).join(',')})`;
-}
-
 /**
  * Resolves the effective AgentSecurityContext for an org via read-only OrgClient queries.
  * Uses describe-aware field selection so org editions lacking optional PermissionSet
@@ -238,11 +235,8 @@ export async function buildAgentSecurityContext(
   );
 
   // Discover active Einstein Agent Users and Guest Users
-  const agentUserRows =
-    (await safeSoql(
-      'context_agent_users',
-      "SELECT Id, Username, Name, ProfileId, Profile.Name FROM User WHERE Profile.Name = 'Einstein Agent User' AND IsActive = true"
-    )) ?? [];
+  const agentUsers = await findAgentUsers(client);
+  gaps.push(...agentUsers.gaps);
   const guestUserRows =
     (await safeSoql(
       'context_guest_users',
@@ -277,7 +271,7 @@ export async function buildAgentSecurityContext(
     return principals[key];
   };
 
-  const agentPrincipals = agentUserRows.map((r) => registerPrincipal(r, 'agent'));
+  const agentPrincipals = agentUsers.users.map((r) => registerPrincipal(r, 'agent'));
   const guestPrincipals = guestUserRows.map((r) => registerPrincipal(r, 'guest'));
   const allPrincipals = [...agentPrincipals, ...guestPrincipals];
 

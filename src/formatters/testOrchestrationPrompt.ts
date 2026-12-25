@@ -14,6 +14,7 @@
  *   never hardcodes unrelated `--watch` queries, and uses timestamped run directories.
  */
 
+import { hasHiddenProfileNames, PROFILE_NAME_SAMPLE_SOQL } from '../core/agentUsers.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -376,6 +377,17 @@ async function checkRunningUserPermissions(conn: MonitorConnection): Promise<Run
       permission: 'View All Users (PermissionsViewAllUsers)',
       affectedStages: 'Stage 1 (Einstein Agent User visibility in permissions / audit)',
     });
+  }
+  try {
+    const { records } = await queryBounded(conn, PROFILE_NAME_SAMPLE_SOQL, { maxRows: 50, maxPages: 1 });
+    if (hasHiddenProfileNames(records)) {
+      missingPermissions.push({
+        permission: 'View All Profiles (PermissionsViewAllProfiles)',
+        affectedStages: 'Stage 1 (this org hides profile names, so some agent users may not be found)',
+      });
+    }
+  } catch {
+    // Stage 1 makes the same check and reports it as a coverage gap.
   }
   if (viewEventLogFiles === false) {
     missingPermissions.push({
@@ -748,13 +760,13 @@ export function buildTestOrchestrationPrompt(ctx: TestOrchestrationContext): str
       );
     } else {
       lines.push(
-        `Running-user permissions on \`${safeOrg}\` could not be verified automatically via \`UserPermissionAccess\`. Before running Stages 1 and 5, confirm the authenticated user has minimum read-only access (\`View Setup and Configuration\`, \`View All Users\`, Data 360 \`ssot__AiAgent*__dlm\` read access, and \`View Event Log Files\`) and advise the user of any \`AuditGap\` or \`INCOMPLETE\` coverage reported.`,
+        `Running-user permissions on \`${safeOrg}\` could not be verified automatically via \`UserPermissionAccess\`. Before running Stages 1 and 5, confirm the authenticated user has minimum read-only access (\`View Setup and Configuration\`, \`View All Users\`, \`View All Profiles\`, Data 360 \`ssot__AiAgent*__dlm\` read access, and \`View Event Log Files\`) and advise the user of any \`AuditGap\` or \`INCOMPLETE\` coverage reported.`,
         ''
       );
     }
   } else {
     lines.push(
-      'This prompt is running in **offline local mode** — Stage 1 static checks (`--checks agent,apex,taint,fsm`) and Stage 2 payload validation require **zero Salesforce org permissions**. If the user later connects a sandbox org (`-o`), advise them they will need read-only `View Setup and Configuration`, `View All Users`, Data 360 `ssot__AiAgent*__dlm` read access, and `View Event Log Files` for full org and monitor coverage.',
+      'This prompt is running in **offline local mode** — Stage 1 static checks (`--checks agent,apex,taint,fsm`) and Stage 2 payload validation require **zero Salesforce org permissions**. If the user later connects a sandbox org (`-o`), advise them they will need read-only `View Setup and Configuration`, `View All Users`, `View All Profiles`, Data 360 `ssot__AiAgent*__dlm` read access, and `View Event Log Files` for full org and monitor coverage.',
       ''
     );
   }

@@ -12,6 +12,7 @@
  */
 
 import { isBusinessSObject, objectLabel } from './orgPosture.js';
+import { findAgentUsers, inList } from '../core/agentUsers.js';
 import { OrgClient } from '../salesforce/orgClient.js';
 import { AuditGap, Finding, Severity } from '../types.js';
 
@@ -51,10 +52,6 @@ interface PrincipalPerms {
   readable: Set<string>;
   /** Objects granted by at least one permission set or profile not shipped by Salesforce. */
   customerGranted: Set<string>;
-}
-
-function inList(ids: string[]): string {
-  return `(${ids.filter(Boolean).map((id) => `'${id.replace(/'/g, '')}'`).join(',')})`;
 }
 
 export async function auditCrossAgentPermissions(
@@ -106,48 +103,27 @@ export async function auditCrossAgentPermissions(
   let inspectedAnything = false;
 
   // 1. Agent running users
+  const agents = await findAgentUsers(client);
+  gaps.push(...agents.gaps);
+  let agentsChecked = agents.examined;
   try {
-    const psa = await client.query(
-      "SELECT Assignee.Username, PermissionSetId FROM PermissionSetAssignment WHERE Assignee.Profile.Name = 'Einstein Agent User'"
+    const byUserId = new Map(
+      agents.users.map((u) => [String(u.Id ?? ''), { username: String(u.Username ?? u.Id), psIds: new Set<string>() }])
     );
+    if (byUserId.size > 0) {
+      const psa = await client.query(
+        `SELECT AssigneeId, PermissionSetId FROM PermissionSetAssignment WHERE AssigneeId IN ${inList([...byUserId.keys()])}`
+      );
+      for (const r of psa) {
+        if (r.PermissionSetId) byUserId.get(String(r.AssigneeId ?? ''))?.psIds.add(String(r.PermissionSetId));
+      }
+    }
+    for (const { username, psIds } of byUserId.values()) {
+      addPrincipal(username, 'agent_user', await loadPermsForPsIds([...psIds]));
+    }
     inspectedAnything = true;
-    const byUser = new Map<string, Set<string>>();
-    for (const r of psa) {
-      const assignee = (r.Assignee as Record<string, unknown> | undefined) ?? {};
-      const user = String(assignee.Username ?? 'Einstein Agent User');
-      const psId = String(r.PermissionSetId ?? '');
-      if (psId) {
-        const set = byUser.get(user) ?? new Set<string>();
-        set.add(psId);
-        byUser.set(user, set);
-      }
-    }
-    for (const [user, psSet] of byUser.entries()) {
-      const perms = await loadPermsForPsIds([...psSet]);
-      addPrincipal(user, 'agent_user', perms);
-    }
-    if (byUser.size === 0) {
-      try {
-        const upa = await client.query(
-          'SELECT PermissionsViewSetup, PermissionsViewAllUsers FROM UserPermissionAccess LIMIT 1'
-        );
-        const perms = upa[0] as Record<string, unknown> | undefined;
-        if (perms && (perms.PermissionsViewSetup === false || perms.PermissionsViewAllUsers === false)) {
-          const missing: string[] = [];
-          if (perms.PermissionsViewSetup === false) missing.push('View Setup and Configuration');
-          if (perms.PermissionsViewAllUsers === false) missing.push('View All Users');
-          gaps.push({
-            layer: 'org',
-            reason: `Running user lacks ${missing.join(' and ')} — 0 Einstein Agent Users observed may reflect restricted visibility rather than zero agents`,
-            detail:
-              'Grant read-only View Setup and Configuration and View All Users permissions to audit Einstein Agent User assignments completely.',
-          });
-        }
-      } catch {
-        // UserPermissionAccess unavailable in mock/older API — leave unchanged.
-      }
-    }
   } catch (err) {
+    agentsChecked = false;
     gaps.push({
       layer: 'org',
       reason: 'cross-agent permissions query failed',
@@ -253,7 +229,8 @@ export async function auditCrossAgentPermissions(
     overlaps,
     findings: overlapFindings(overlaps, client.username),
     gaps,
-    inspectedAnything,
+    // Guest access alone says nothing about agents, so agents that couldn't be examined leave this incomplete.
+    inspectedAnything: inspectedAnything && agentsChecked,
   };
 }
 

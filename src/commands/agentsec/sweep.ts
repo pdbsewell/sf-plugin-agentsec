@@ -216,13 +216,13 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       // 3. Live org posture + cross-agent permission overlap + channels
       let orgClient: SfOrgClient | undefined;
       if (org) {
-        inspectedAnything = true;
         orgClient = new SfOrgClient(org.getConnection(), orgUsername ?? 'unknown');
         setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
         const secCtx = await buildAgentSecurityContext(orgClient);
         const agentSec = projectCfg.agentSecurity;
         const orgRes = await auditOrgPosture(orgClient);
         const xaRes = await auditCrossAgentPermissions(orgClient);
+        if (xaRes.inspectedAnything) inspectedAnything = true;
         const dcRes = await auditDataCloudAdminPermissions(orgClient, {
           context: secCtx,
           allowedAdminCapabilities: agentSec?.allowedAdminCapabilities as
