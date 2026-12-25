@@ -63,7 +63,7 @@ async function discover(client: OrgClient): Promise<AgentUserDiscovery> {
       `SELECT ${USER_FIELDS} FROM User WHERE Profile.Name = '${AGENT_USER_PROFILE}' AND IsActive = true`
     ),
     // Type 'Bot' is a legacy Einstein Bot, not an Agentforce agent.
-    tryQuery("SELECT DeveloperName, AgentType, BotUserId FROM BotDefinition WHERE Type != 'Bot'"),
+    tryQuery("SELECT Id, DeveloperName, AgentType, BotUserId FROM BotDefinition WHERE Type != 'Bot'"),
     tryQuery(PROFILE_NAME_SAMPLE_SOQL),
     tryQuery('SELECT PermissionsViewSetup, PermissionsViewAllUsers FROM UserPermissionAccess LIMIT 1'),
   ]);
@@ -73,13 +73,27 @@ async function discover(client: OrgClient): Promise<AgentUserDiscovery> {
 
   // Agent users the profile lookup missed.
   const agentNamesByUser = new Map<string, string[]>();
+  const withoutUser: SoqlRecord[] = [];
   for (const b of bots.rows) {
     const userId = b.BotUserId ? String(b.BotUserId) : '';
     const name = String(b.DeveloperName ?? 'unknown agent');
     if (userId) {
       agentNamesByUser.set(userId, [...(agentNamesByUser.get(userId) ?? []), name]);
-    } else if (/ServiceAgent/i.test(String(b.AgentType ?? ''))) {
-      addGap(`Agent '${name}' has no agent user that the audit user can see, so its access was not checked`);
+    } else if (!/EmployeeAgent/i.test(String(b.AgentType ?? ''))) {
+      // An employee agent runs as the employee who is using it, so it has no user of its own.
+      withoutUser.push(b);
+    }
+  }
+  if (withoutUser.length > 0) {
+    // A draft may have no user yet. If versions can't be read, any of these agents could be live.
+    const active = await tryQuery("SELECT BotDefinitionId FROM BotVersion WHERE Status = 'Active'");
+    const activeIds = new Set(active.rows.map((v) => String(v.BotDefinitionId)));
+    for (const b of withoutUser) {
+      if (!active.error && !activeIds.has(String(b.Id))) continue;
+      addGap(
+        `Agent '${String(b.DeveloperName ?? 'unknown agent')}' has no agent user that the audit user can see, so its access was not checked`,
+        active.error
+      );
     }
   }
   const missing = [...agentNamesByUser.keys()].filter((id) => !users.has(id));
@@ -100,13 +114,16 @@ async function discover(client: OrgClient): Promise<AgentUserDiscovery> {
   }
 
   if (byProfile.error) addGap('SOQL failed (running_users)', byProfile.error);
+  if (bots.error) addGap('Agents could not be read, so an agent user with another profile could be missed', bots.error);
+  if (sample.error) addGap("Could not check whether other users' profile names are hidden from the audit user", sample.error);
+  if (access.error) addGap("Could not check the audit user's own permissions, so some agent users may be hidden", access.error);
 
   if (hasHiddenProfileNames(sample.rows)) {
     addGap(
       users.size > 0
         ? "Other users' profile names are hidden from the audit user, so only agent users assigned to an agent were checked"
         : "Other users' profile names are hidden from the audit user, so agent users could not be identified",
-      `Grant the read-only View All Profiles permission to find every user with the ${AGENT_USER_PROFILE} profile.${bots.error ? ` Agents could not be read either: ${bots.error}` : ''}`
+      `Grant the read-only View All Profiles permission to find every user with the ${AGENT_USER_PROFILE} profile.`
     );
   }
 

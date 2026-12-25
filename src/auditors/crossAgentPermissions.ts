@@ -118,6 +118,15 @@ export async function auditCrossAgentPermissions(
         if (r.PermissionSetId) byUserId.get(String(r.AssigneeId ?? ''))?.psIds.add(String(r.PermissionSetId));
       }
     }
+    // Every user has at least the permission set that belongs to their profile.
+    const withoutRows = [...byUserId.values()].filter((u) => u.psIds.size === 0);
+    if (withoutRows.length > 0) {
+      gaps.push({
+        layer: 'org',
+        reason: `No permissions were visible for agent user(s) ${withoutRows.map((u) => u.username).join(', ')}, so their access was not checked`,
+      });
+      if (withoutRows.length === byUserId.size) agentsChecked = false;
+    }
     for (const { username, psIds } of byUserId.values()) {
       addPrincipal(username, 'agent_user', await loadPermsForPsIds([...psIds]));
     }

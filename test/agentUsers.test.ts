@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { auditCrossAgentPermissions } from '../lib/auditors/crossAgentPermissions.js';
 import { auditOrgPosture } from '../lib/auditors/orgPosture.js';
+import AgentsecSweep from '../lib/commands/agentsec/sweep.js';
 import { findAgentUsers } from '../lib/core/agentUsers.js';
 import { buildAgentSecurityContext } from '../lib/core/agentSecurityContext.js';
 import type { OrgClient, SoqlRecord } from '../lib/salesforce/orgClient.js';
 
 interface FakeOrg {
-  byProfile?: SoqlRecord[];
+  byProfile?: SoqlRecord[] | Error;
   bots?: SoqlRecord[] | Error;
   byId?: SoqlRecord[];
   hideProfileNames?: boolean;
-  access?: SoqlRecord;
+  access?: SoqlRecord | Error;
+  sample?: Error;
+  activeVersions?: SoqlRecord[] | Error;
   assignments?: SoqlRecord[] | Error;
 }
 
@@ -28,10 +34,12 @@ function orgWith(org: FakeOrg): OrgClient & { queries: string[] } {
       queries.push(soql);
       if (soql.includes("Profile.Name = 'Einstein Agent User'")) return org.hideProfileNames ? [] : rows(org.byProfile);
       if (soql.includes('FROM BotDefinition')) return rows(org.bots);
+      if (soql.includes('FROM BotVersion')) return rows(org.activeVersions);
       if (soql.includes("UserType = 'Standard'")) {
+        if (org.sample) throw org.sample;
         return [{ Id: '005ADMIN', Profile: org.hideProfileNames ? null : { Name: 'System Administrator' } }];
       }
-      if (soql.includes('FROM UserPermissionAccess')) return [org.access ?? { PermissionsViewSetup: true, PermissionsViewAllUsers: true }];
+      if (soql.includes('FROM UserPermissionAccess')) return org.access instanceof Error ? rows(org.access) : [org.access ?? { PermissionsViewSetup: true, PermissionsViewAllUsers: true }];
       if (soql.includes('FROM User WHERE Id IN')) return rows(org.byId).filter((u) => soql.includes(String(u.Id)));
       if (soql.includes('FROM PermissionSetAssignment') && soql.includes('AssigneeId IN')) return rows(org.assignments);
       return [];
@@ -43,7 +51,7 @@ function orgWith(org: FakeOrg): OrgClient & { queries: string[] } {
 }
 
 const AGENT = { Id: '005A1', Username: 'agent1@sandbox.example.com', Name: 'Agent 1', IsActive: true };
-const BOT = { DeveloperName: 'Order_Helper', AgentType: 'EinsteinServiceAgent', BotUserId: '005A1' };
+const BOT = { Id: '0XxA1', DeveloperName: 'Order_Helper', AgentType: 'EinsteinServiceAgent', BotUserId: '005A1' };
 
 describe('finding agent users', () => {
   it('finds them through their agents when profile names are hidden, and says what was not checked', async () => {
@@ -77,7 +85,14 @@ describe('finding agent users', () => {
     ['profile names are hidden and agents are unreadable', { hideProfileNames: true, bots: new Error('INVALID_TYPE') }, /could not be identified/],
     ['profile names are hidden and no agent has a user', { hideProfileNames: true }, /could not be identified/],
     ["an agent's user can't be read", { bots: [BOT] }, /'Order_Helper' run as could not be read/],
-    ["a service agent shows no user", { bots: [{ ...BOT, BotUserId: null }] }, /'Order_Helper' has no agent user/],
+    ["a service agent shows no user", { bots: [{ ...BOT, BotUserId: null }], activeVersions: [{ BotDefinitionId: '0XxA1' }] }, /'Order_Helper' has no agent user/],
+    ['agent versions are unreadable', { bots: [{ ...BOT, BotUserId: null }], activeVersions: new Error('INVALID_TYPE') }, /has no agent user/],
+    ['an agent of an unknown type shows no user', { bots: [{ ...BOT, AgentType: 'SomethingNew', BotUserId: null }], activeVersions: [{ BotDefinitionId: '0XxA1' }] }, /has no agent user/],
+    ['the profile lookup fails', { byProfile: new Error('timeout') }, /running_users/],
+    ['agents are unreadable', { bots: new Error('INVALID_TYPE') }, /Agents could not be read/],
+    ['the profile name check fails', { sample: new Error('timeout') }, /profile names are hidden/],
+    ["the audit user's permissions can't be checked", { access: new Error('INVALID_TYPE') }, /own permissions/],
+    ['no permissions are visible for the agent user', { byProfile: [AGENT] }, /No permissions were visible for agent user\(s\) agent1/],
     ['the audit user lacks View All Users', { access: { PermissionsViewSetup: true, PermissionsViewAllUsers: false } }, /lacks View All Users/],
   ] as Array<[string, FakeOrg, RegExp]>) {
     it(`leaves the permissions audit incomplete when ${name}`, async () => {
@@ -99,14 +114,53 @@ describe('finding agent users', () => {
     assert.deepEqual(report.gaps, []);
   });
 
-  it('does not need agent definitions when profile names are visible', async () => {
+  it('ignores a draft agent that has no user yet', async () => {
+    const report = await auditCrossAgentPermissions(orgWith({ bots: [{ ...BOT, BotUserId: null }] }));
+    assert.equal(report.inspectedAnything, true);
+    assert.deepEqual(report.gaps, []);
+  });
+
+  it('still checks agent users found by profile when agents are unreadable', async () => {
     const res = await findAgentUsers(orgWith({ byProfile: [AGENT], bots: new Error('INVALID_TYPE') }));
     assert.equal(res.users.length, 1);
-    assert.deepEqual(res.gaps, []);
+    assert.equal(res.examined, true);
+    assert.equal(res.gaps.length, 1);
   });
 
   it('skips deactivated agent users', async () => {
     const res = await findAgentUsers(orgWith({ bots: [BOT], byId: [{ ...AGENT, IsActive: false }] }));
     assert.deepEqual(res, { users: [], gaps: [], examined: true });
+  });
+});
+
+describe('sweep when agent users could not be checked', () => {
+  it('marks the org row incomplete and prints the gaps', async () => {
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-sweep-'));
+    const classes = path.join(projectDir, 'force-app', 'main', 'default', 'classes');
+    fs.mkdirSync(classes, { recursive: true });
+    fs.writeFileSync(path.join(classes, 'Plain.cls'), 'public with sharing class Plain {}');
+    const client = orgWith({ hideProfileNames: true, bots: [BOT] });
+    const connection = {
+      query: async (soql: string) => ({ records: await client.query(soql), done: true }),
+      tooling: { query: async () => ({ records: [], done: true }) },
+      describe: async () => ({ fields: [] }),
+    };
+    const printed: string[] = [];
+    class OfflineSweep extends AgentsecSweep {
+      protected override async parse(): Promise<never> {
+        const org = { getUsername: () => client.username, getConnection: () => connection };
+        return { flags: { 'target-org': org, 'project-dir': projectDir, 'fail-on': 'high' } } as never;
+      }
+      public override log(message = ''): void { printed.push(message); }
+      public override styledHeader(): void {}
+      public override table(): void {}
+    }
+    try {
+      const result = await new OfflineSweep(['-o', 'sandbox'], {} as never).run();
+      assert.equal(result.heatmap.find((r) => r.scope.startsWith('org'))?.status, 'INCOMPLETE');
+      assert.ok(printed.some((line) => /'Order_Helper' run as could not be read/.test(line)), printed.join('\n'));
+    } finally {
+      fs.rmSync(projectDir, { recursive: true, force: true });
+    }
   });
 });

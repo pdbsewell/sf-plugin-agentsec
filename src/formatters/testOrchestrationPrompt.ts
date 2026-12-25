@@ -387,7 +387,7 @@ async function checkRunningUserPermissions(conn: MonitorConnection): Promise<Run
       });
     }
   } catch {
-    // Stage 1 makes the same check and reports it as a coverage gap.
+    // Stage 1 repeats this check and reports a coverage gap if it fails there too.
   }
   if (viewEventLogFiles === false) {
     missingPermissions.push({

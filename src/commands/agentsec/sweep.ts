@@ -48,7 +48,7 @@ export interface HeatmapRow {
   medium: number;
   low: number;
   total: number;
-  status: 'PASS' | 'FAIL';
+  status: 'PASS' | 'FAIL' | 'INCOMPLETE';
 }
 
 export interface SweepResult {
@@ -268,7 +268,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           medium: orgSum.bySeverity.medium,
           low: orgSum.bySeverity.low,
           total: orgSum.total,
-          status: orgSum.passedGate ? 'PASS' : 'FAIL',
+          status: !orgSum.passedGate ? 'FAIL' : xaRes.inspectedAnything ? 'PASS' : 'INCOMPLETE',
         });
       } else {
         gaps.push({ layer: 'org', reason: 'Live org posture & permission overlap skipped (no --target-org)' });
@@ -359,6 +359,12 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
           ` | gate=${totalSummary.status} (fail-on=${failOn})`
       );
+      if (gaps.length > 0) {
+        this.log('Audit gaps:');
+        for (const g of gaps) {
+          this.log(`  - [${g.layer}] ${g.reason}${g.detail ? `: ${g.detail}` : ''}`);
+        }
+      }
       if (riskReportPath) {
         this.log(`Plain-English risk report written to: ${riskReportPath}`);
       }
