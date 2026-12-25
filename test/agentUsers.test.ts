@@ -15,9 +15,9 @@ interface FakeOrg {
   bots?: SoqlRecord[] | Error;
   byId?: SoqlRecord[];
   hideProfileNames?: boolean;
-  access?: SoqlRecord | Error;
-  sample?: Error;
-  activeVersions?: SoqlRecord[] | Error;
+  access?: SoqlRecord[] | Error;
+  sample?: SoqlRecord[] | Error;
+  versions?: SoqlRecord[] | Error;
   assignments?: SoqlRecord[] | Error;
 }
 
@@ -34,12 +34,12 @@ function orgWith(org: FakeOrg): OrgClient & { queries: string[] } {
       queries.push(soql);
       if (soql.includes("Profile.Name = 'Einstein Agent User'")) return org.hideProfileNames ? [] : rows(org.byProfile);
       if (soql.includes('FROM BotDefinition')) return rows(org.bots);
-      if (soql.includes('FROM BotVersion')) return rows(org.activeVersions);
+      if (soql.includes('FROM BotVersion')) return rows(org.versions);
       if (soql.includes("UserType = 'Standard'")) {
-        if (org.sample) throw org.sample;
+        if (org.sample) return rows(org.sample);
         return [{ Id: '005ADMIN', Profile: org.hideProfileNames ? null : { Name: 'System Administrator' } }];
       }
-      if (soql.includes('FROM UserPermissionAccess')) return org.access instanceof Error ? rows(org.access) : [org.access ?? { PermissionsViewSetup: true, PermissionsViewAllUsers: true }];
+      if (soql.includes('FROM UserPermissionAccess')) return rows(org.access ?? [{ PermissionsViewSetup: true, PermissionsViewAllUsers: true }]);
       if (soql.includes('FROM User WHERE Id IN')) return rows(org.byId).filter((u) => soql.includes(String(u.Id)));
       if (soql.includes('FROM PermissionSetAssignment') && soql.includes('AssigneeId IN')) return rows(org.assignments);
       return [];
@@ -85,15 +85,18 @@ describe('finding agent users', () => {
     ['profile names are hidden and agents are unreadable', { hideProfileNames: true, bots: new Error('INVALID_TYPE') }, /could not be identified/],
     ['profile names are hidden and no agent has a user', { hideProfileNames: true }, /could not be identified/],
     ["an agent's user can't be read", { bots: [BOT] }, /'Order_Helper' run as could not be read/],
-    ["a service agent shows no user", { bots: [{ ...BOT, BotUserId: null }], activeVersions: [{ BotDefinitionId: '0XxA1' }] }, /'Order_Helper' has no agent user/],
-    ['agent versions are unreadable', { bots: [{ ...BOT, BotUserId: null }], activeVersions: new Error('INVALID_TYPE') }, /has no agent user/],
-    ['an agent of an unknown type shows no user', { bots: [{ ...BOT, AgentType: 'SomethingNew', BotUserId: null }], activeVersions: [{ BotDefinitionId: '0XxA1' }] }, /has no agent user/],
+    ["a service agent shows no user", { bots: [{ ...BOT, BotUserId: null }], versions: [{ BotDefinitionId: '0XxA1', Status: 'Inactive' }, { BotDefinitionId: '0XxA1', Status: 'Active' }] }, /'Order_Helper' has no agent user/],
+    ['agent versions are unreadable', { bots: [{ ...BOT, BotUserId: null }], versions: new Error('INVALID_TYPE') }, /has no agent user/],
+    ['agent versions come back empty', { bots: [{ ...BOT, BotUserId: null }], versions: [] }, /has no agent user/],
+    ['the profile name check comes back empty', { sample: [] }, /profile names are hidden/],
+    ["the audit user's permissions come back empty", { access: [] }, /own permissions/],
+    ['an agent of an unknown type shows no user', { bots: [{ ...BOT, AgentType: 'SomethingNew', BotUserId: null }], versions: [{ BotDefinitionId: '0XxA1', Status: 'Inactive' }, { BotDefinitionId: '0XxA1', Status: 'Active' }] }, /has no agent user/],
     ['the profile lookup fails', { byProfile: new Error('timeout') }, /running_users/],
     ['agents are unreadable', { bots: new Error('INVALID_TYPE') }, /Agents could not be read/],
     ['the profile name check fails', { sample: new Error('timeout') }, /profile names are hidden/],
     ["the audit user's permissions can't be checked", { access: new Error('INVALID_TYPE') }, /own permissions/],
     ['no permissions are visible for the agent user', { byProfile: [AGENT] }, /No permissions were visible for agent user\(s\) agent1/],
-    ['the audit user lacks View All Users', { access: { PermissionsViewSetup: true, PermissionsViewAllUsers: false } }, /lacks View All Users/],
+    ['the audit user lacks View All Users', { access: [{ PermissionsViewSetup: true, PermissionsViewAllUsers: false }] }, /lacks View All Users/],
   ] as Array<[string, FakeOrg, RegExp]>) {
     it(`leaves the permissions audit incomplete when ${name}`, async () => {
       const report = await auditCrossAgentPermissions(orgWith(org));
@@ -115,7 +118,7 @@ describe('finding agent users', () => {
   });
 
   it('ignores a draft agent that has no user yet', async () => {
-    const report = await auditCrossAgentPermissions(orgWith({ bots: [{ ...BOT, BotUserId: null }] }));
+    const report = await auditCrossAgentPermissions(orgWith({ bots: [{ ...BOT, BotUserId: null }], versions: [{ BotDefinitionId: '0XxA1', Status: 'Inactive' }] }));
     assert.equal(report.inspectedAnything, true);
     assert.deepEqual(report.gaps, []);
   });

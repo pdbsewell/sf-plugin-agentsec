@@ -85,14 +85,14 @@ async function discover(client: OrgClient): Promise<AgentUserDiscovery> {
     }
   }
   if (withoutUser.length > 0) {
-    // A draft may have no user yet. If versions can't be read, any of these agents could be live.
-    const active = await tryQuery("SELECT BotDefinitionId FROM BotVersion WHERE Status = 'Active'");
-    const activeIds = new Set(active.rows.map((v) => String(v.BotDefinitionId)));
+    // A draft may have no user yet. An agent whose versions can't be seen could be live.
+    const versions = await tryQuery('SELECT BotDefinitionId, Status FROM BotVersion');
     for (const b of withoutUser) {
-      if (!active.error && !activeIds.has(String(b.Id))) continue;
+      const own = versions.rows.filter((v) => v.BotDefinitionId === b.Id);
+      if (own.length > 0 && own.every((v) => v.Status === 'Inactive')) continue;
       addGap(
         `Agent '${String(b.DeveloperName ?? 'unknown agent')}' has no agent user that the audit user can see, so its access was not checked`,
-        active.error
+        versions.error
       );
     }
   }
@@ -115,8 +115,13 @@ async function discover(client: OrgClient): Promise<AgentUserDiscovery> {
 
   if (byProfile.error) addGap('SOQL failed (running_users)', byProfile.error);
   if (bots.error) addGap('Agents could not be read, so an agent user with another profile could be missed', bots.error);
-  if (sample.error) addGap("Could not check whether other users' profile names are hidden from the audit user", sample.error);
-  if (access.error) addGap("Could not check the audit user's own permissions, so some agent users may be hidden", access.error);
+  // Both lookups always have rows to return, so an empty answer is a failed check too.
+  if (sample.rows.length === 0) {
+    addGap("Could not check whether other users' profile names are hidden from the audit user", sample.error);
+  }
+  if (access.rows.length === 0) {
+    addGap("Could not check the audit user's own permissions, so some agent users may be hidden", access.error);
+  }
 
   if (hasHiddenProfileNames(sample.rows)) {
     addGap(
