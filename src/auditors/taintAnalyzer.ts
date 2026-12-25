@@ -443,9 +443,10 @@ export function analyzeTaint(
     const common = { layer: 'taint' as const, location: locationOf(e), file: program.file, line: e.line };
     const touchesRecords = e.soqlObjects.length > 0 || e.dml.length > 0;
     // The identity check itself has no verified customer yet. SBC-005 judges it instead.
-    const needsCaller = !identityChecks.has(scope) && !e.limitedToSignedInUser;
+    const needsCaller = !identityChecks.has(scope);
+    const callerLimits = e.trustedInputControlsSelection || e.limitedToSignedInUser;
 
-    if (touchesRecords && needsCaller && !e.trustedInputControlsSelection) {
+    if (touchesRecords && needsCaller && !callerLimits) {
       if (e.actionHasLinkedPrincipal) {
         findings.push({
           ruleId: 'SBC-001b',
@@ -473,11 +474,15 @@ export function analyzeTaint(
       findings.push({
         ruleId: 'SBC-002',
         ...common,
-        severity: e.trustedInputControlsSelection ? 'medium' : 'high',
+        severity: callerLimits ? 'medium' : 'high',
         title: `Untrusted input ${inputs} reaches DML`,
         evidence:
           `${chain} — untrusted input flows to write/DML path` +
-          (e.trustedInputControlsSelection ? '; the action also uses a linked or verified ID' : ''),
+          (e.trustedInputControlsSelection
+            ? '; the action also uses a linked or verified ID'
+            : e.limitedToSignedInUser
+              ? '; the action also uses the signed-in user'
+              : ''),
         remediation: 'Validate and constrain conversational write inputs server-side and require explicit confirmation + caller scoping.',
         metadata: metadataFor(group),
       });
@@ -509,6 +514,29 @@ export function analyzeTaint(
         metadata: metadataFor(dynamic),
       });
     }
+  }
+
+  // A call that passes only trusted IDs has no chat input, but its class can still reach other records
+  for (const scope of new Set(edges.map((e) => e.scope))) {
+    const inputs = edges.filter((e) => e.scope === scope);
+    const e = inputs.find((x) => x.trusted === true);
+    const apex = e && apexOf(e.targetClass);
+    if (!e || !apex || untrustedByScope.has(scope) || identityChecks.has(scope) || e.trustedInputControlsSelection || e.limitedToSignedInUser) continue;
+    if (inputs.some((x) => x.trustedDeclaredNotUsed)) continue; // SBC-004 already says so
+    const trustedVariables = inputs.filter((x) => x.trusted === true).flatMap((x) => apexVariablesFor(apex, x.arg));
+    if (!recordScope(apex.code, trustedVariables, employeeAgent).open) continue;
+    findings.push({
+      ruleId: 'SBC-001b',
+      layer: 'taint',
+      severity: 'high',
+      title: `Trusted customer ID not proven to scope ${e.action}`,
+      location: locationOf(e),
+      file: program.file,
+      line: e.line,
+      evidence: `action ${e.action} passes only trusted IDs (${inputs.map((x) => `${x.arg}: ${x.source}`).join('; ')}), but class ${e.targetClass} reads or changes records that they are not proven to limit`,
+      remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`,
+      metadata: { action: e.action, arg: e.arg, args: [], targetClass: e.targetClass },
+    });
   }
 
   // SBC-002 where the backing code can't be read (Flows, missing classes): judge by the input itself

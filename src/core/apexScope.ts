@@ -44,6 +44,8 @@ export interface OpenQuery {
 export interface RecordScope {
   /** Every query and change is limited, and at least one depends on the person. */
   limited: boolean;
+  /** Some query or change can be shown not to be, or can't be followed. */
+  open: boolean;
   /** Queries on business data that are not limited. */
   openQueries: OpenQuery[];
 }
@@ -96,6 +98,16 @@ function argumentsAt(text: string, open: number): string[] {
   return splitTop(inside, /,/).map((a) => a.trim());
 }
 
+/** Gives `for (...) update x;` the same shape as `for (...) { update x; }`. */
+function splitHeader(s: Statement): Statement[] {
+  const m = /^(?:else\s+)?(?:if|for|while)\s*(?=\()|^else\b/i.exec(s.text);
+  if (!m) return [s];
+  const close = s.text[m[0].length] === '(' ? endOf(s.text, m[0].length) : m[0].length;
+  const body = s.text.slice(close).trim();
+  if (!body) return [s];
+  return [{ text: s.text.slice(0, close), end: '{', depth: s.depth }, ...splitHeader({ ...s, text: body, depth: s.depth + 1 })];
+}
+
 function statementsOf(code: string): Statement[] {
   const out: Statement[] = [];
   let start = 0;
@@ -120,7 +132,7 @@ function statementsOf(code: string): Statement[] {
   }
   out.push({ text: code.slice(start).trim(), end: '', depth });
   // Declaring or logging a value does not limit anything.
-  return out.map((s) => (IGNORED_STATEMENT_RE.test(s.text) ? { ...s, text: '' } : s));
+  return out.flatMap(splitHeader).map((s) => (IGNORED_STATEMENT_RE.test(s.text) ? { ...s, text: '' } : s));
 }
 
 /** Reads object, selected fields and WHERE clause of `SELECT ...`, ignoring subqueries. */
@@ -190,7 +202,7 @@ function extractQueries(code: string): { statements: Statement[]; queries: Query
       if (name) {
         const builds = statements.flatMap((b, i) => {
           const set = new RegExp(`(?:^|\\s)${name}\\s*(\\+?=)(?!=)([\\s\\S]*)$`, 'i').exec(b.text);
-          return set && i < at ? [{ append: set[1] === '+=', value: set[2], depth: b.depth, conditional: /^(?:if|else)\b/i.test(b.text) }] : [];
+          return set && i < at ? [{ append: set[1] === '+=', value: set[2], depth: b.depth }] : [];
         });
         const start = builds.findIndex((b) => !b.append);
         if (start >= 0 && builds.filter((b) => !b.append).length === 1) {
@@ -198,7 +210,7 @@ function extractQueries(code: string): { statements: Statement[]; queries: Query
           for (const b of builds.slice(start + 1)) {
             const more = soqlFromExpression(b.value);
             // Text added only sometimes can't be relied on to limit the query, but it could widen it.
-            if (b.depth === builds[start].depth && !b.conditional) soql += more;
+            if (b.depth === builds[start].depth) soql += more;
             else if (/\bor\b|\{unreadable\}/i.test(more)) soql += ' {unreadable} ';
           }
           soql += rest.map((r) => soqlFromExpression(r)).join('');
@@ -250,8 +262,7 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
   const changed: Array<{ operand: string }> = [];
   let inserts = false;
   statements.forEach((s, at) => {
-    const bare = s.text.replace(/^(?:else\s+)?if\s*(?=\()/i, '');
-    const body = bare !== s.text && bare.startsWith('(') ? bare.slice(endOf(bare, 0)).trim() : s.text.replace(/^else\s+/i, '');
+    const body = s.text;
     const assigned = ASSIGNMENT_RE.exec(body);
     if (assigned) give(assigned[1], assigned[2]);
     const loop = LOOP_RE.exec(s.text);
@@ -376,9 +387,8 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
       }
       const close = endOf(text, m[0].length);
       const condition = text.slice(m[0].length + 1, close - 1);
-      const rest = text.slice(close).trim();
-      let leaves = EXIT_RE.test(rest);
-      if (!rest && end === '{') {
+      let leaves = false;
+      if (end === '{') {
         let last = i;
         while (last + 1 < statements.length && statements[last + 1].depth > depth) last += 1;
         const inside = statements.slice(i + 1, last + 1).filter((s) => s.text);
@@ -393,7 +403,6 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
         return (field.test(left) && isIdentity(right)) || (field.test(right) && isIdentity(left));
       });
       if (always && leaves && differs) return true;
-      if (uses.test(rest)) return false;
     }
     return false;
   };
@@ -426,10 +435,11 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
         return (f !== text || /^\w+(?:\[\w+\])?\s*\./.test(f)) && value !== undefined && isIdentity(value);
       });
     });
+  const touchesOthers = open.length > 0 || !changed.every((c) => isOwned(c.operand));
   return {
+    open: touchesOthers,
     limited:
-      open.length === 0 &&
-      changed.every((c) => isOwned(c.operand)) &&
+      !touchesOthers &&
       (business.length > 0 || changed.length > 0 || setsIdentity),
     openQueries: open.map((q) => ({ object: q.object, selected: q.selected, filtered: q.where.trim() !== '' })),
   };

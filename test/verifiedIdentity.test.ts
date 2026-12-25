@@ -157,6 +157,30 @@ describe('IDs set by a verification action (#71)', () => {
     assert.ok(check({ apex: sometimes }).includes(UNSCOPED[0]));
   });
 
+  it('reports a class that reaches other records when the call passes only the verified ID', () => {
+    const bindings = ['contactId = @variables.customer_contact_id'];
+    const profile = 'Contact c = [SELECT Id FROM Contact WHERE Id = :r.contactId];';
+    assert.deepEqual(check({ bindings, apex: profile }), []);
+    assert.deepEqual(check({ bindings, apex: `${profile}\nRecordType t = [SELECT Id FROM RecordType LIMIT 1];` }), []);
+    assert.deepEqual(check({ bindings, apex: `${profile}\nList<Order> o = [SELECT Id, Total FROM Order];` }), ['SBC-001b high work()']);
+    assert.deepEqual(check({ bindings, apex: `${profile}\nupdate new Order(Id = Label.Default_Order);` }), ['SBC-001b high work()']);
+  });
+
+  it('follows one-line loops and conditions like blocks', () => {
+    const ids = 'List<String> ids = r.orderNumber.split(\',\');\nContact c = [SELECT Id FROM Contact WHERE Id = :r.contactId];\n';
+    const expected = [...UNSCOPED, 'SBC-002 high work(orderNumber)'];
+    for (const change of [
+      'for (String i : ids) update new Order(Id = i);',
+      'for (String i : ids) { update new Order(Id = i); }',
+      'for (String i : ids) if (i != null) delete new Order(Id = i);',
+      'if (ids.isEmpty()) return; else update new Order(Id = ids[0]);',
+    ]) {
+      assert.deepEqual(check({ apex: ids + change }), expected, change);
+    }
+    const own = `${SCOPED}\nfor (Order o : found) o.Status = 'Cancelled';\nfor (Order o : found) update o;`;
+    assert.deepEqual(check({ apex: own }), ['SBC-002 medium work(orderNumber)']);
+  });
+
   it('still reports a change to a record that the chat chose', () => {
     const profile = 'Contact c = [SELECT Id FROM Contact WHERE Id = :r.contactId];\n';
     const expected = [...UNSCOPED, 'SBC-002 high work(orderNumber)'];
@@ -241,7 +265,9 @@ describe('inputs the chat does not control (#71)', () => {
     const own = 'String me = UserInfo.getUserId();\nList<Task> t = [SELECT Id FROM Task WHERE OwnerId = :me AND Status = :r.note];';
     const insertOwn = 'Task t = new Task(OwnerId = UserInfo.getUserId(), Subject = r.note);\ninsert t;';
     assert.deepEqual(check({ ...employee, apex: own }), []);
-    assert.deepEqual(check({ ...employee, apex: insertOwn }), []);
+    assert.deepEqual(check({ ...employee, apex: insertOwn }), ['SBC-002 medium work(note)']);
+    const forOthers = 'Timesheet__c t = new Timesheet__c(Employee__c = r.note, SubmittedBy__c = UserInfo.getUserId());\ninsert t;';
+    assert.deepEqual(check({ ...employee, apex: forOthers }), ['SBC-002 medium work(note)']);
     assert.deepEqual(check({ ...employee, apex: own, agentType: 'AgentforceServiceAgent' }), ['SBC-001 critical work(note)']);
     const approves = 'Task t = [SELECT Id FROM Task WHERE Subject = :r.note];\nt.OwnerId = UserInfo.getUserId();\nupdate t;';
     assert.deepEqual(check({ ...employee, apex: approves }), ['SBC-001 critical work(note)', 'SBC-002 high work(note)']);
