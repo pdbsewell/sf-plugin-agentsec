@@ -345,12 +345,12 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
       if (requestedLayers.includes('org')) {
         if (orgClient) {
           checksRun.push('org');
-          inspectedAnything = true;
           setProgress(`Querying live org posture & permissions (${orgClient.username})...`);
           const secCtx = await buildAgentSecurityContext(orgClient);
           const agentSec = projectCfg.agentSecurity;
           const res = await auditOrgPosture(orgClient);
           const xa = await auditCrossAgentPermissions(orgClient);
+          if (xa.inspectedAnything) inspectedAnything = true;
           const dc = await auditDataCloudAdminPermissions(orgClient, {
             context: secCtx,
             allowedAdminCapabilities: agentSec?.allowedAdminCapabilities as

@@ -103,7 +103,11 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
           `guests=${report.principals.filter((p) => p.kind === 'guest_user').length})`
       );
       if (report.overlaps.length === 0) {
-        this.log('No Guest-to-Agent or Cross-Agent write->read object overlaps detected.');
+        this.log(
+          report.inspectedAnything
+            ? 'No Guest-to-Agent or Cross-Agent write->read object overlaps detected.'
+            : 'No overlaps found, but this audit is incomplete: agent users could not be fully checked.'
+        );
       } else {
         this.table({
           data: report.findings.map((f) => ({
@@ -119,8 +123,14 @@ export default class AgentsecPermissions extends SfCommand<PermissionsAuditResul
       this.log(
         `Summary: ${report.findings.length} finding(s) covering ${report.overlaps.length} writer/reader pair(s) ` +
           `(critical=${summary.bySeverity.critical}, high=${summary.bySeverity.high}) | ` +
-          `gaps=${report.gaps.length} | gate=${summary.passedGate ? 'PASS' : 'FAIL'} (fail-on=${failOn})`
+          `gaps=${report.gaps.length} | gate=${summary.status} (fail-on=${failOn})`
       );
+      if (report.gaps.length > 0) {
+        this.log('Audit gaps:');
+        for (const g of report.gaps) {
+          this.log(`  - ${g.reason}${g.detail ? `: ${g.detail}` : ''}`);
+        }
+      }
       if (riskReportPath) {
         this.log(`Plain-English risk report written to: ${riskReportPath}`);
       }

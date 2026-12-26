@@ -174,10 +174,16 @@ describe('Cross-Agent & Guest permission overlap auditor', () => {
     const mockOrg: OrgClient = {
       username: 'test@example.com',
       async query(soql: string): Promise<QueryRow[]> {
-        if (soql.includes("Assignee.Profile.Name = 'Einstein Agent User'")) {
+        if (soql.includes("Profile.Name = 'Einstein Agent User'")) {
           return [
-            { Assignee: { Username: 'agent_a@example.com' }, PermissionSetId: '0PS_A' },
-            { Assignee: { Username: 'agent_b@example.com' }, PermissionSetId: '0PS_B' },
+            { Id: '005_A', Username: 'agent_a@example.com' },
+            { Id: '005_B', Username: 'agent_b@example.com' },
+          ];
+        }
+        if (soql.includes('FROM PermissionSetAssignment WHERE AssigneeId IN')) {
+          return [
+            { AssigneeId: '005_A', PermissionSetId: '0PS_A' },
+            { AssigneeId: '005_B', PermissionSetId: '0PS_B' },
           ];
         }
         if (soql.includes("Assignee.UserType = 'Guest'")) {

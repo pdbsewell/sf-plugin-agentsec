@@ -114,10 +114,10 @@ test('ORG-A1+ catches BulkApiHardDelete/ExportReport/UseAnyApiClient and ORG-B3 
       if (soql.includes("Profile.Name = 'Einstein Agent User'") && soql.includes('FROM User')) {
         return [{ Id: '005A1', Username: 'agent@sandbox.example.com', Name: 'Agent' }];
       }
-      if (soql.includes('FROM PermissionSetAssignment') && soql.includes('Einstein Agent User')) {
+      if (soql.includes('FROM PermissionSetAssignment WHERE AssigneeId IN')) {
         return [
           {
-            Assignee: { Username: 'agent@sandbox.example.com' },
+            AssigneeId: '005A1',
             PermissionSetId: '0PS1',
             PermissionSet: {
               Label: 'Agent_Elevated_PS',
