@@ -74,11 +74,21 @@ export function severityAtOrAbove(severity: Severity, threshold: Severity): bool
   return SEVERITY_RANK[severity] >= SEVERITY_RANK[threshold];
 }
 
+export const NO_AGENT_USER_CHECKED_MESSAGE =
+  "The org check could not check any agent user's permissions, so this run can't pass. " +
+  'See the audit gaps for the access the audit user needs.';
+
 export function summarizeFindings(
   findings: Finding[],
   gaps: AuditGap[],
   failOn: Severity,
-  options: { failOnGaps?: boolean; inspectedAnything?: boolean; suppressed?: number } = {}
+  options: {
+    failOnGaps?: boolean;
+    inspectedAnything?: boolean;
+    /** The org check ran but could not check any agent user, so nothing here can be a pass. */
+    noAgentUserChecked?: boolean;
+    suppressed?: number;
+  } = {}
 ): AuditSummary {
   const bySeverity: Record<Severity, number> = {
     critical: 0,
@@ -106,7 +116,9 @@ export function summarizeFindings(
     ? 'INCOMPLETE'
     : hasBlocking || blockedByGaps
       ? 'FAIL'
-      : 'PASS';
+      : options.noAgentUserChecked
+        ? 'INCOMPLETE'
+        : 'PASS';
   return {
     total: findings.length,
     bySeverity,

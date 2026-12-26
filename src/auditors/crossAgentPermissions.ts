@@ -38,6 +38,8 @@ export interface CrossAgentPermissionReport {
   findings: Finding[];
   gaps: AuditGap[];
   inspectedAnything: boolean;
+  /** True when agent users may exist but the permissions of none of them could be read. */
+  noAgentUserChecked: boolean;
 }
 
 /**
@@ -106,6 +108,7 @@ export async function auditCrossAgentPermissions(
   const agents = await findAgentUsers(client);
   gaps.push(...agents.gaps);
   let agentsChecked = agents.examined;
+  let agentUsersRead = 0;
   try {
     const byUserId = new Map(
       agents.users.map((u) => [String(u.Id ?? ''), { username: String(u.Username ?? u.Id), psIds: new Set<string>() }])
@@ -127,8 +130,25 @@ export async function auditCrossAgentPermissions(
       });
       if (withoutRows.length === byUserId.size) agentsChecked = false;
     }
+    // One agent user's failed lookup must not stop the others from being checked.
+    const failed: string[] = [];
+    let firstError: unknown;
     for (const { username, psIds } of byUserId.values()) {
-      addPrincipal(username, 'agent_user', await loadPermsForPsIds([...psIds]));
+      try {
+        addPrincipal(username, 'agent_user', await loadPermsForPsIds([...psIds]));
+        if (psIds.size > 0) agentUsersRead += 1;
+      } catch (err) {
+        if (failed.length === 0) firstError = err;
+        failed.push(username);
+      }
+    }
+    if (failed.length > 0) {
+      agentsChecked = false;
+      gaps.push({
+        layer: 'org',
+        reason: `Object permissions could not be read for agent user(s) ${failed.join(', ')}, so their access was not checked`,
+        detail: firstError instanceof Error ? firstError.message : String(firstError),
+      });
     }
     inspectedAnything = true;
   } catch (err) {
@@ -240,6 +260,7 @@ export async function auditCrossAgentPermissions(
     gaps,
     // Guest access alone says nothing about agents, so agents that couldn't be examined leave this incomplete.
     inspectedAnything: inspectedAnything && agentsChecked,
+    noAgentUserChecked: agents.users.length > 0 ? agentUsersRead === 0 : !agents.examined,
   };
 }
 

@@ -34,6 +34,7 @@ import {
   AuditGap,
   AuditResult,
   Finding,
+  NO_AGENT_USER_CHECKED_MESSAGE,
   Severity,
   summarizeFindings,
 } from '../../types.js';
@@ -134,6 +135,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
     const targetNames: string[] = [];
     let totalSuppressed = 0;
     let inspectedAnything = false;
+    let noAgentUserChecked = false;
     let skippedBundles: string[] = [];
 
     if (showProgress) {
@@ -223,6 +225,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         const orgRes = await auditOrgPosture(orgClient);
         const xaRes = await auditCrossAgentPermissions(orgClient);
         if (xaRes.inspectedAnything) inspectedAnything = true;
+        noAgentUserChecked = xaRes.noAgentUserChecked;
         const dcRes = await auditDataCloudAdminPermissions(orgClient, {
           context: secCtx,
           allowedAdminCapabilities: agentSec?.allowedAdminCapabilities as
@@ -301,6 +304,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
     const totalSummary = summarizeFindings(findings, gaps, failOn, {
       failOnGaps,
       inspectedAnything,
+      noAgentUserChecked,
       suppressed: totalSuppressed,
     });
     const audit: AuditResult = {
@@ -359,6 +363,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
           ` | gate=${totalSummary.status} (fail-on=${failOn})`
       );
+      if (noAgentUserChecked) this.log(NO_AGENT_USER_CHECKED_MESSAGE);
       if (gaps.length > 0) {
         this.log('Audit gaps:');
         for (const g of gaps) {

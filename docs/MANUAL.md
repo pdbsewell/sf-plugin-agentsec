@@ -92,7 +92,7 @@ When running against a live Salesforce org, the authenticated CLI user only need
 | Command Family | Minimum Salesforce Permissions | Notes |
 |---|---|---|
 | **Offline static / report commands** (`audit --checks agent,apex,taint,fsm`, `monitor scan --input`, `monitor report|bind|correlate|regression`, `profile`, `gate`, `test scaffold`) | *None (offline)* | Runs locally with zero org calls |
-| **Org posture & permission audits** (`audit -o`, `sweep -o`, `permissions -o`) | `View Setup and Configuration`, `View All Users`, `View All Profiles`, and read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, `EntityDefinition`, `FieldDefinition`, `Network`, `EmbeddedServiceConfig`, `CspTrustedSite`, `RemoteSiteSetting` | Without `View Setup and Configuration` + `View All Users`, Einstein Agent Users may appear as `agents=0` and the plugin will report an explicit `AuditGap`. Without `View All Profiles`, some orgs hide other users' profile names. The plugin then finds agent users only through the agents they run, and reports the gap. If it can't find any agent user and can't be sure there are none, `permissions` reports `INCOMPLETE` and exits `1`. Salesforce also hides Experience Cloud sites, and the field definitions of objects this user has no access to, without an error. The plugin reports those as `ORG-B1` and `ORG-A4` coverage gaps |
+| **Org posture & permission audits** (`audit -o`, `sweep -o`, `permissions -o`) | `View Setup and Configuration`, `View All Users`, `View All Profiles`, and read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, `EntityDefinition`, `FieldDefinition`, `Network`, `EmbeddedServiceConfig`, `CspTrustedSite`, `RemoteSiteSetting` | Without `View Setup and Configuration` + `View All Users`, Einstein Agent Users may appear as `agents=0` and the plugin will report an explicit `AuditGap`. Without `View All Profiles`, some orgs hide other users' profile names. The plugin then finds agent users only through the agents they run, and reports the gap. If it can't check any agent user and can't be sure there are none, `permissions`, `audit` and `sweep` report `INCOMPLETE` and exit `1` (`audit` and `sweep` report `FAIL` instead if findings already fail the gate). An org confirmed to have no active agent users isn't affected, and smaller gaps don't fail `audit` or `sweep` unless you set `--fail-on-gaps`. Salesforce also hides Experience Cloud sites, and the field definitions of objects this user has no access to, without an error. The plugin reports those as `ORG-B1` and `ORG-A4` coverage gaps |
 | **Reactive session monitoring** (`monitor discover|scan|session -o`) | Data 360 Data Space access + read access to Agentforce Session Tracing DMOs (`ssot__AiAgentSession__dlm`, `ssot__AiAgentSessionParticipant__dlm`, `ssot__AiAgentInteraction__dlm`, `ssot__AiAgentInteractionMessage__dlm`, `ssot__AiAgentInteractionStep__dlm`) and `DataSpace` | On orgs with **multiple custom Data Spaces and no `default` Data Space**, run `sf agentsec monitor discover -o <org>` first to identify which Data Space hosts Session Tracing, then pass `--dataspace <name>` to `monitor scan` |
 | **Reactive Event Monitoring logs** (`monitor scan --sources events`) | `View Event Log Files` (read access to `EventLogFile`) | Non-Shield orgs have a ~14–15h publication lag and 24–48h retention; if unavailable, run with `--sources traces` |
 | **Sandbox behavioral & Apex testing** (`test run --execute`, `test apex --execute`) | Sandbox / scratch org access to Agentforce preview (`sf agent preview`) and `Author Apex` / Apex test execution (`sf apex run test`) | Never run `test run --execute --live` against production |
@@ -262,7 +262,7 @@ Fast PR/CI security audit across `.agent` scripts, backing Apex & Flows, cross-l
 | `--apex-dir` | *(auto)* | Explicit directory containing Apex classes/Flows |
 | `--checks` | `"all"` | Comma-separated layers: `all`, `agent`, `apex`, `taint`, `fsm`, `org`, `channels` |
 | `--fail-on` | `"high"` | Minimum severity that fails the gate (`critical`, `high`, `medium`, `low`, `info`) |
-| `--fail-on-gaps` | `false` | Fail closed (exit `1`) if any requested check reports a coverage gap |
+| `--fail-on-gaps` | `false` | Fail closed (exit `1`) if any requested check reports a coverage gap. If the org check can't check any agent user and can't be sure there are none, the gate reports `INCOMPLETE` and exits `1` even without this flag |
 | `--format` | `"table"` | Console output format: `table`, `json`, `sarif` |
 | `--output-dir` | *(none)* | Write `audit_results.json` and `agentsec.sarif` to this directory |
 | `--source-revision` | *(none)* | Opt-in release revision (e.g. Git SHA) to attach `sourceMetadata` digests for `monitor bind` / `monitor correlate` (requires `-o` and `AGENTSEC_MONITOR_HMAC_KEY`) |
@@ -285,7 +285,7 @@ Org-wide defensive posture heatmap across every discovered `.agent` bundle, shar
 | `--all-versions` | `false` | Include older numeric `.agent` versions |
 | `--include-tests` | `false` | Include `@isTest` Apex classes |
 | `--fail-on` | `"high"` | Minimum severity that fails the gate |
-| `--fail-on-gaps` | `false` | Fail when any inspection layer reports a coverage gap |
+| `--fail-on-gaps` | `false` | Fail when any inspection layer reports a coverage gap. If the org check can't check any agent user and can't be sure there are none, the gate reports `INCOMPLETE` and exits `1` even without this flag |
 | `--output-dir` | *(none)* | Write `sweep_results.json` and `sweep.sarif` |
 | `--risk-report` | *(none)* | Write plain-English risk report (`.md`) |
 | `--remediation-prompt` | *(none)* | Write coding-agent remediation prompt (`.md`) |
@@ -835,7 +835,7 @@ Recommended two-tier CI setup:
 | Code | Meaning |
 |---|---|
 | `0` | Gate passed (`PASS` / `RELEASE`) or monitor scan completed below alert threshold |
-| `1` | Security gate failed (`FAIL` / `BLOCK` / findings at or above `--fail-on` / regressions in `gate compare`) or monitor incidents reached `--alert-on` |
+| `1` | Security gate failed (`FAIL` / `BLOCK` / `INCOMPLETE` audit / findings at or above `--fail-on` / regressions in `gate compare`) or monitor incidents reached `--alert-on` |
 | `2` | Usage, configuration, protected policy violation, unsafe output path, invalid resume state, or fatal monitor failure |
 | `3` | Entry-gate unwalkable / reachability circuit-breaker abort in `test run`, or incomplete requested coverage in `monitor scan --fail-on-incomplete` / `monitor session` |
 
@@ -849,6 +849,7 @@ Recommended two-tier CI setup:
 - **`InvalidResumeState` on `--resume` (exit `2`):** The checkpoint is missing, corrupt, uses legacy v1 format, or its fingerprint no longer matches your current target, `targetKind`, org, mode, setup turns, test plan, or `agentSecurity` output policy. Start a fresh run without `--resume`.
 - **`ProtectedPolicyViolation` (exit `2`):** `AGENTSEC_POLICY_FILE` is active and the candidate `.agentsecrc.yaml` or `--triage` flag attempted to weaken a protected threshold, waiver, or allowlist. Update the protected policy file instead.
 - **Org or Data Cloud checks report `AuditGap`:** Confirm `-o <org>` is authenticated (`sf org display -o <org>`) and that the authenticated user has read access to `PermissionSet`, `PermissionSetAssignment`, `PermissionSetGroup`, `ObjectPermissions`, `FieldPermissions`, and `EntityDefinition` / `FieldDefinition`. If a `PermissionSetGroup` is still recalculating (`Status != 'Updated'`), wait for Salesforce to finish recalculation and re-run.
+- **`audit` or `sweep` reports `INCOMPLETE`:** The scan had nothing to inspect, or the org check couldn't check any agent user. For the second case, grant the audit user the read-only permissions named in the listed gaps, usually `View Setup and Configuration`, `View All Users` and `View All Profiles`. To check source code only, run `audit --checks agent,apex,taint,fsm`.
 - **`ENOVERSIONS: No versions available for sf-plugin-agentsec` during install:** Your machine's npm configuration enforces `min-release-age`, filtering out newly published versions. Wait for the release to age past the cooldown window, or (if permitted) install with `npm_config_min_release_age=0 sf plugins install sf-plugin-agentsec`.
 - **Unsigned plugin prompt in CI:** Add `"sf-plugin-agentsec"` to `~/.config/sf/unsignedPluginAllowList.json` before running `sf plugins install sf-plugin-agentsec`.
 - **`ExplicitOrgRequired` on `monitor` commands (exit `2`):** Live `monitor discover`, `monitor scan`, and `monitor session` never silently fall back to the Salesforce CLI default org. Pass `-o <org-alias>` explicitly.

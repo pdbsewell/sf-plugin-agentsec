@@ -5,6 +5,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { auditCrossAgentPermissions } from '../lib/auditors/crossAgentPermissions.js';
 import { auditOrgPosture } from '../lib/auditors/orgPosture.js';
+import AgentsecAudit from '../lib/commands/agentsec/audit.js';
 import AgentsecSweep from '../lib/commands/agentsec/sweep.js';
 import { findAgentUsers } from '../lib/core/agentUsers.js';
 import { buildAgentSecurityContext } from '../lib/core/agentSecurityContext.js';
@@ -19,6 +20,8 @@ interface FakeOrg {
   sample?: SoqlRecord[] | Error;
   versions?: SoqlRecord[] | Error;
   assignments?: SoqlRecord[] | Error;
+  /** Permission sets whose object permissions can't be read. */
+  unreadableObjectPerms?: string[];
 }
 
 function orgWith(org: FakeOrg): OrgClient & { queries: string[] } {
@@ -42,6 +45,9 @@ function orgWith(org: FakeOrg): OrgClient & { queries: string[] } {
       if (soql.includes('FROM UserPermissionAccess')) return rows(org.access ?? [{ PermissionsViewSetup: true, PermissionsViewAllUsers: true }]);
       if (soql.includes('FROM User WHERE Id IN')) return rows(org.byId).filter((u) => soql.includes(String(u.Id)));
       if (soql.includes('FROM PermissionSetAssignment') && soql.includes('AssigneeId IN')) return rows(org.assignments);
+      if (soql.includes('FROM ObjectPermissions') && soql.includes('Parent.IsCustom') && org.unreadableObjectPerms?.some((id) => soql.includes(id))) {
+        throw new Error('timeout');
+      }
       return [];
     },
     async toolingQuery() { return []; },
@@ -136,34 +142,160 @@ describe('finding agent users', () => {
   });
 });
 
-describe('sweep when agent users could not be checked', () => {
-  it('marks the org row incomplete and prints the gaps', async () => {
-    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-sweep-'));
-    const classes = path.join(projectDir, 'force-app', 'main', 'default', 'classes');
-    fs.mkdirSync(classes, { recursive: true });
-    fs.writeFileSync(path.join(classes, 'Plain.cls'), 'public with sharing class Plain {}');
-    const client = orgWith({ hideProfileNames: true, bots: [BOT] });
-    const connection = {
+const AGENT2 = { Id: '005A2', Username: 'agent2@sandbox.example.com', Name: 'Agent 2', IsActive: true };
+const BOT2 = { ...BOT, Id: '0XxA2', DeveloperName: 'Returns_Helper', BotUserId: '005A2' };
+const GRANT = { AssigneeId: '005A1', PermissionSetId: '0PS1', PermissionSet: { Label: 'Limited' } };
+const UNSAFE_APEX = `public without sharing class Unsafe {
+  @InvocableMethod
+  public static List<String> run(List<String> ids) {
+    delete [SELECT Id FROM Account WHERE Id IN :ids];
+    return ids;
+  }
+}`;
+
+interface GateRun {
+  status: string;
+  exitCode: number;
+  printed: string;
+  orgRow?: string;
+}
+
+/** Runs the real command against a fake org and a project with one Apex class. */
+async function runGate(
+  command: 'audit' | 'sweep',
+  org: FakeOrg | undefined,
+  options: { apex?: string; flags?: Record<string, unknown> } = {}
+): Promise<GateRun> {
+  const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-gate-'));
+  const classes = path.join(projectDir, 'force-app', 'main', 'default', 'classes');
+  fs.mkdirSync(classes, { recursive: true });
+  fs.writeFileSync(path.join(classes, 'Sample.cls'), options.apex ?? 'public with sharing class Sample {}');
+  const printed: string[] = [];
+  const client = org && orgWith(org);
+  const targetOrg = client && {
+    getUsername: () => client.username,
+    getConnection: () => ({
       query: async (soql: string) => ({ records: await client.query(soql), done: true }),
       tooling: { query: async () => ({ records: [], done: true }) },
       describe: async () => ({ fields: [] }),
+    }),
+  };
+  const flags = {
+    'target-org': targetOrg,
+    'project-dir': projectDir,
+    'fail-on': 'high',
+    checks: 'all',
+    format: 'table',
+    ...options.flags,
+  };
+  const argv = [...(org ? ['-o', 'sandbox'] : []), ...Object.keys(options.flags ?? {}).map((f) => `--${f}`)];
+  class OfflineSweep extends AgentsecSweep {
+    protected override async parse(): Promise<never> { return { flags } as never; }
+    public override log(message = ''): void { printed.push(message); }
+    public override styledHeader(): void {}
+    public override table(): void {}
+  }
+  class OfflineAudit extends AgentsecAudit {
+    protected override async parse(): Promise<never> { return { flags } as never; }
+    public override log(message = ''): void { printed.push(message); }
+    public override styledHeader(): void {}
+    public override table(): void {}
+  }
+  const exitCodeBefore = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    if (command === 'audit') {
+      const result = await new OfflineAudit(argv, {} as never).run();
+      return { status: result.summary.status, exitCode: Number(process.exitCode ?? 0), printed: printed.join('\n') };
+    }
+    const result = await new OfflineSweep(argv, {} as never).run();
+    return {
+      status: result.audit.summary.status,
+      exitCode: Number(process.exitCode ?? 0),
+      printed: printed.join('\n'),
+      orgRow: result.heatmap.find((r) => r.scope.startsWith('org'))?.status,
     };
-    const printed: string[] = [];
-    class OfflineSweep extends AgentsecSweep {
-      protected override async parse(): Promise<never> {
-        const org = { getUsername: () => client.username, getConnection: () => connection };
-        return { flags: { 'target-org': org, 'project-dir': projectDir, 'fail-on': 'high' } } as never;
-      }
-      public override log(message = ''): void { printed.push(message); }
-      public override styledHeader(): void {}
-      public override table(): void {}
+  } finally {
+    process.exitCode = exitCodeBefore;
+    fs.rmSync(projectDir, { recursive: true, force: true });
+  }
+}
+
+for (const command of ['audit', 'sweep'] as const) {
+  describe(`${command} when agent users could not be checked`, () => {
+    for (const [name, org] of [
+      ["the agent's user can't be read", { hideProfileNames: true, bots: [BOT] }],
+      ["the agent user's permissions aren't visible", { byProfile: [AGENT], bots: [BOT] }],
+      ["the agent user's permission sets can't be read", { byProfile: [AGENT], assignments: new Error('no access') }],
+      ["the agent user's object permissions can't be read", { byProfile: [AGENT], assignments: [GRANT], unreadableObjectPerms: ['0PS1'] }],
+    ] as Array<[string, FakeOrg]>) {
+      it(`is incomplete and fails when ${name}`, async () => {
+        const run = await runGate(command, org);
+        assert.equal(run.status, 'INCOMPLETE');
+        assert.equal(run.exitCode, 1);
+        assert.match(run.printed, /could not check any agent user's permissions/);
+        assert.match(run.printed, /Audit gaps:/);
+        if (command === 'sweep') assert.equal(run.orgRow, 'INCOMPLETE');
+      });
     }
-    try {
-      const result = await new OfflineSweep(['-o', 'sandbox'], {} as never).run();
-      assert.equal(result.heatmap.find((r) => r.scope.startsWith('org'))?.status, 'INCOMPLETE');
-      assert.ok(printed.some((line) => /'Order_Helper' run as could not be read/.test(line)), printed.join('\n'));
-    } finally {
-      fs.rmSync(projectDir, { recursive: true, force: true });
+
+    it('still reports FAIL when findings already fail the gate', async () => {
+      const run = await runGate(command, { hideProfileNames: true, bots: [BOT] }, { apex: UNSAFE_APEX });
+      assert.equal(run.status, 'FAIL');
+      assert.equal(run.exitCode, 1);
+      assert.match(run.printed, /could not check any agent user's permissions/);
+    });
+
+    for (const [name, org] of [
+      ["another agent's user can't be read", { byProfile: [AGENT], bots: [BOT, BOT2], assignments: [GRANT] }],
+      [
+        "an earlier agent user's object permissions can't be read",
+        {
+          byProfile: [AGENT2, AGENT],
+          assignments: [GRANT, { AssigneeId: '005A2', PermissionSetId: '0PS2', PermissionSet: { Label: 'Hidden' } }],
+          unreadableObjectPerms: ['0PS2'],
+        },
+      ],
+    ] as Array<[string, FakeOrg]>) {
+      it(`only warns when one agent user was checked but ${name}`, async () => {
+        const run = await runGate(command, org);
+        assert.equal(run.status, 'PASS');
+        assert.equal(run.exitCode, 0);
+        assert.match(run.printed, /access was not checked/);
+        assert.doesNotMatch(run.printed, /could not check any agent user/);
+        const strict = await runGate(command, org, { flags: { 'fail-on-gaps': true } });
+        assert.equal(strict.status, 'FAIL');
+        assert.equal(strict.exitCode, 1);
+      });
     }
+
+    it('passes for an org that really has no agent users', async () => {
+      const run = await runGate(command, {});
+      assert.equal(run.status, 'PASS');
+      assert.equal(run.exitCode, 0);
+    });
+
+    it('passes a scan of source code alone', async () => {
+      const run = await runGate(command, undefined);
+      assert.equal(run.status, 'PASS');
+      assert.equal(run.exitCode, 0);
+    });
   });
+}
+
+it('audit passes when the org check was not requested', async () => {
+  const run = await runGate('audit', { hideProfileNames: true, bots: [BOT] }, { flags: { checks: 'apex' } });
+  assert.equal(run.status, 'PASS');
+  assert.equal(run.exitCode, 0);
+});
+
+it('permissions stays incomplete when only some agent users could be checked after a failed lookup', async () => {
+  const report = await auditCrossAgentPermissions(orgWith({
+    byProfile: [AGENT2, AGENT],
+    assignments: [GRANT, { AssigneeId: '005A2', PermissionSetId: '0PS2' }],
+    unreadableObjectPerms: ['0PS2'],
+  }));
+  assert.equal(report.inspectedAnything, false);
+  assert.equal(report.noAgentUserChecked, false);
+  assert.ok(report.gaps.some((g) => /could not be read for agent user\(s\) agent2@/.test(g.reason)));
 });
