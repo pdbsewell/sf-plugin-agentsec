@@ -22,14 +22,17 @@ export function hasHiddenProfileNames(users: SoqlRecord[]): boolean {
 }
 
 /**
- * Says on stderr why the gate can't pass, for output formats that leave the reason out:
- * SARIF has no coverage gaps, and stdout must stay machine-readable.
+ * Says on stderr why the gate can't pass, for output formats that leave the reason out.
+ * Fixed text only: gaps can hold usernames, record IDs and raw Salesforce errors, and stderr
+ * usually ends up in CI logs.
  */
 export function warnNoAgentUserChecked(gaps: AuditGap[]): void {
-  const reasons = gaps
-    .filter((g) => g.layer === 'org')
-    .map((g) => `  - [org] ${g.reason}${g.detail ? `: ${g.detail}` : ''}\n`);
-  process.stderr.write(`[agentsec] ${NO_AGENT_USER_CHECKED_MESSAGE}\n${reasons.join('')}`);
+  const count = gaps.filter((g) => g.layer === 'org').length;
+  process.stderr.write(
+    `[agentsec] ${NO_AGENT_USER_CHECKED_MESSAGE} ` +
+      'It usually needs View Setup and Configuration, View All Users and View All Profiles. ' +
+      `Org gaps: ${count}, listed in the JSON output and in the results JSON that --output-dir writes, but not in SARIF.\n`
+  );
 }
 
 export interface AgentUserDiscovery {

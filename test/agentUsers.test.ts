@@ -46,7 +46,7 @@ function orgWith(org: FakeOrg): OrgClient & { queries: string[] } {
       if (soql.includes('FROM User WHERE Id IN')) return rows(org.byId).filter((u) => soql.includes(String(u.Id)));
       if (soql.includes('FROM PermissionSetAssignment') && soql.includes('AssigneeId IN')) return rows(org.assignments);
       if (soql.includes('FROM ObjectPermissions') && soql.includes('Parent.IsCustom') && org.unreadableObjectPerms?.some((id) => soql.includes(id))) {
-        throw new Error('timeout');
+        throw new Error(`timeout reading ${soql}`);
       }
       return [];
     },
@@ -296,11 +296,22 @@ for (const [command, name, flags] of [
   ['sweep', '--json', { json: true }],
 ] as Array<['audit' | 'sweep', string, Record<string, unknown>]>) {
   it(`${command} ${name} gives the reason on stderr and keeps stdout machine-readable`, async () => {
-    const run = await runGate(command, { hideProfileNames: true, bots: [BOT] }, { flags });
-    assert.equal(run.exitCode, 1);
-    assert.match(run.stderr, /could not check any agent user's permissions/);
-    assert.match(run.stderr, /'Order_Helper' run as could not be read/);
-    if (run.printed) JSON.parse(run.printed);
+    for (const org of [
+      { hideProfileNames: true, bots: [BOT] },
+      { byProfile: [AGENT], bots: [BOT] },
+      { byProfile: [AGENT], assignments: [GRANT], unreadableObjectPerms: ['0PS1'] },
+      { byProfile: [AGENT], assignments: new Error("bad ID 0PS1 for agent1@sandbox.example.com") },
+    ] as FakeOrg[]) {
+      const run = await runGate(command, org, { flags });
+      assert.equal(run.exitCode, 1);
+      if (run.printed) JSON.parse(run.printed);
+      // The whole of stderr is fixed text, so no username, ID, agent name or Salesforce error can be in it.
+      assert.match(
+        run.stderr,
+        /^\[agentsec\] The org check could not check any agent user's permissions, so this run can't pass\. See the audit gaps for the access the audit user needs\. It usually needs View Setup and Configuration, View All Users and View All Profiles\. Org gaps: \d+, listed in the JSON output and in the results JSON that --output-dir writes, but not in SARIF\.\n$/
+      );
+      assert.doesNotMatch(run.stderr, /@|005A|0PS|Order_Helper/);
+    }
     const ok = await runGate(command, { byProfile: [AGENT], assignments: [GRANT] }, { flags });
     assert.equal(ok.exitCode, 0);
     assert.doesNotMatch(ok.stderr, /could not check any agent user/);
