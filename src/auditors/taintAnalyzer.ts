@@ -1,12 +1,14 @@
 /**
  * Cross-layer taint & trust-boundary analysis: .agent -> Apex -> SOQL/DML/Callout sinks.
- * Detects Slot-Binding Confusion (SBC-001/001b/002/003/004), DYN-001, and NOP-001.
+ * Detects Slot-Binding Confusion (SBC-001/001b/002/003/004/005), DYN-001, and NOP-001.
  * Ported from breaking-agentforce/scripts/taint_analyzer.py.
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { findAction, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
+import { checksInput, recordScope, type OpenQuery } from '../core/apexScope.js';
+import { findAction, type ProgramActionUse, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
+import { findVerifiedIdentity, isLiteral, namesCustomerData, words } from '../core/verifiedIdentity.js';
 import { AuditGap, Finding } from '../types.js';
 import { actionRisk } from './staticAgentScript.js';
 import { collectApexDmlOperations, scanApexClass, stripComments } from './staticApex.js';
@@ -25,6 +27,8 @@ export interface ParsedApexForTaint {
   assembledSoql: boolean;
   callout: boolean;
   withSharing: boolean;
+  /** Source without comments. */
+  code: string;
 }
 
 export interface TaintEdge {
@@ -43,6 +47,8 @@ export interface TaintEdge {
   trustedDeclaredNotUsed: boolean;
   actionHasLinkedPrincipal: boolean;
   trustedInputControlsSelection: boolean;
+  /** Every record the class touches belongs to the employee talking to the agent. */
+  limitedToSignedInUser: boolean;
   line?: number;
 }
 
@@ -148,6 +154,7 @@ export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): Par
     assembledSoql: dynamicSoql && assemblesSoql(text, fileLabel),
     callout: CALLOUT_RE.test(plain),
     withSharing: SHARING_RE.test(plain),
+    code: noComments,
   };
 }
 
@@ -199,19 +206,24 @@ interface TaintSlot extends TaintFact {
  * A `with` binding replaces the declared input only when every call to that action binds it.
  * When calls disagree, the least trusted source wins.
  */
-function resolveTaintSlots(program: ProgramModel): TaintSlot[] {
+function resolveTaintSlots(program: ProgramModel, verified: Set<string>): TaintSlot[] {
   const ownerOf = (where: string): string => (where ?? '').split(':', 1)[0];
-  const boundByEveryCall = (fact: TaintFact): boolean => {
+  const neverFilledByModel = (fact: TaintFact): boolean => {
     const def = findAction(program, fact.action, fact.owner);
     const calls = program.actionUses.filter(
       (u) => def !== undefined && findAction(program, u.ref ?? u.action, ownerOf(u.where)) === def
     );
-    return calls.length > 0 && calls.every((u) => fact.arg in u.args);
+    if (calls.length === 0) return false;
+    // An optional input that a call leaves out stays empty.
+    const optional = !fact.required && fact.source === 'declared';
+    return calls.every((u) => fact.arg in u.args || optional);
   };
 
   const slots = new Map<string, TaintSlot>();
-  for (const fact of taintFacts(program)) {
-    if (fact.source.startsWith('declared') && boundByEveryCall(fact)) continue;
+  for (const found of taintFacts(program)) {
+    if (found.source.startsWith('declared') && neverFilledByModel(found)) continue;
+    const variable = /^@variables\.(\w+)$/.exec(found.source.trim())?.[1];
+    const fact = variable && verified.has(variable) ? { ...found, trusted: true } : found;
     const scope = `${ownerOf(fact.owner)}::${fact.action}`;
     const key = `${scope}::${fact.arg}`;
     const existing = slots.get(key);
@@ -222,6 +234,14 @@ function resolveTaintSlots(program: ProgramModel): TaintSlot[] {
   return [...slots.values()];
 }
 
+/** The invocable variables an agent input fills: the same name, or else a similar one. */
+function apexVariablesFor(apex: ParsedApexForTaint, arg: string): string[] {
+  const same = apex.invocableVariables.filter((v) => words(v).join() === words(arg).join());
+  return same.length > 0 ? same : apex.invocableVariables.filter((v) => intersects(nameTokens(v), nameTokens(arg)));
+}
+
+const readsEveryCustomer = (q: OpenQuery): boolean => !q.filtered && namesCustomerData(`${q.object} ${q.selected}`);
+
 export function analyzeTaint(
   program: ProgramModel,
   apexClasses: Record<string, ParsedApexForTaint>
@@ -230,7 +250,14 @@ export function analyzeTaint(
   for (const [k, v] of Object.entries(apexClasses)) {
     apexByLower.set(k.toLowerCase(), v);
   }
-  const slots = resolveTaintSlots(program);
+  const apexOf = (cls: string): ParsedApexForTaint | undefined => apexClasses[cls] ?? apexByLower.get(cls.toLowerCase());
+  const identity = findVerifiedIdentity(program, (definition, input) => {
+    const apex = definition.type === 'apex' ? apexOf(definition.target) : undefined;
+    if (!apex) return true;
+    const names = apex.invocableVariables.filter((v) => words(v).join() === words(input).join());
+    return names.length === 0 || names.some((v) => checksInput(apex.code, v));
+  });
+  const slots = resolveTaintSlots(program, identity.variables);
 
   const edges: TaintEdge[] = [];
   const gaps: AuditGap[] = [];
@@ -245,7 +272,7 @@ export function analyzeTaint(
     const isFlowTarget = rawTarget.startsWith('flow://') || actionType === 'flow';
     const isApexTarget = rawTarget.startsWith('apex://') || actionType === 'apex';
     const cls = rawTarget.replace(/^(?:apex|flow):\/\//, '');
-    const apex = !isFlowTarget && cls ? (apexClasses[cls] ?? apexByLower.get(cls.toLowerCase())) : undefined;
+    const apex = !isFlowTarget && cls ? apexOf(cls) : undefined;
 
     if (isApexTarget && cls && !apex && !reportedMissing.has(`apex:${cls.toLowerCase()}`)) {
       reportedMissing.add(`apex:${cls.toLowerCase()}`);
@@ -299,12 +326,15 @@ export function analyzeTaint(
       trustedDeclaredNotUsed,
       actionHasLinkedPrincipal: false,
       trustedInputControlsSelection: false,
+      limitedToSignedInUser: false,
       line: slot.line,
     });
   }
 
   const actionAnyTrusted: Record<string, boolean> = {};
   const actionTrustedControls: Record<string, boolean> = {};
+  const actionLimitedToUser: Record<string, boolean> = {};
+  const employeeAgent = program.agentType?.toLowerCase() === 'agentforceemployeeagent';
   for (const e of edges) {
     actionAnyTrusted[e.scope] ??= false;
     if (e.trusted === true) {
@@ -312,9 +342,21 @@ export function analyzeTaint(
       if (e.argOnlyReachesBindings) actionTrustedControls[e.scope] = true;
     }
   }
+  for (const scope of Object.keys(actionAnyTrusted)) {
+    const inputs = edges.filter((e) => e.scope === scope);
+    const apex = apexOf(inputs[0].targetClass);
+    if (!apex) continue;
+    const trustedVariables = inputs.filter((e) => e.trusted === true).flatMap((e) => apexVariablesFor(apex, e.arg));
+    if (actionTrustedControls[scope]) {
+      actionTrustedControls[scope] = recordScope(apex.code, trustedVariables, employeeAgent).limited;
+    }
+    // In a service agent every customer runs as the same agent user, so UserInfo says nothing about the caller.
+    actionLimitedToUser[scope] = employeeAgent && recordScope(apex.code, [], true).limited;
+  }
   for (const e of edges) {
     e.actionHasLinkedPrincipal = actionAnyTrusted[e.scope] ?? false;
     e.trustedInputControlsSelection = actionTrustedControls[e.scope] ?? false;
+    e.limitedToSignedInUser = actionLimitedToUser[e.scope] ?? false;
   }
 
   const findings: Finding[] = [];
@@ -342,91 +384,159 @@ export function analyzeTaint(
     }
   }
 
+  // SBC-005: the check behind every "verified" variable can be passed by a stranger
+  const identityChecks = new Set<string>();
+  for (const check of identity.actions) {
+    if (check.identityVariables.length === 0) continue;
+    const apex = check.definition.type === 'apex' ? apexOf(check.definition.target) : undefined;
+    // It has to find the customer from chat input. One that also changes records gets the usual checks.
+    const strongerFlags = identity.actions.filter((c) => c.strong).flatMap((c) => c.variables);
+    const gatedBy = (use: ProgramActionUse, flags: string[]): boolean =>
+      flags.some((v) => new RegExp(`@variables\\.${v}\\b`).test(`${use.gate ?? ''} ${use.condition ?? ''}`));
+    const dependents = program.actionUses.filter(
+      (use) =>
+        use !== check.use &&
+        (check.identityVariables.some((v) => Object.values(use.args).includes(`@variables.${v}`)) || gatedBy(use, check.variables))
+    );
+    const reliesOnIt = dependents.some((use) => !gatedBy(use, strongerFlags));
+    if (dependents.length > 0 && (!apex || apex.dml.every((op) => /^insert\b/i.test(op)))) {
+      identityChecks.add(`${check.owner}::${check.name}`);
+    }
+    if (check.strong || check.chatInputs.length === 0 || !reliesOnIt) continue;
+    const inputs = check.chatInputs.join(', ');
+    findings.push({
+      ruleId: 'SBC-005',
+      layer: 'taint',
+      severity: 'high',
+      title: `Identity check ${check.name} asks only for ${inputs}`,
+      location: `${program.file}:${check.use.line}`,
+      file: program.file,
+      line: check.use.line,
+      evidence: `action ${check.name} sets ${check.identityVariables.join(', ')} from ${inputs}, typed in the chat, and other actions trust the result`,
+      remediation:
+        'Also require something only the real customer has, such as a one-time code sent to the contact details on file, or use a linked identity variable from a signed-in channel.',
+      metadata: { action: check.name, arg: check.chatInputs[0], args: check.chatInputs, targetClass: check.definition.target },
+    });
+  }
+
+  // One finding per rule and action, naming every chat input involved
+  const untrustedByScope = new Map<string, TaintEdge[]>();
   for (const e of edges) {
-    const untrusted = e.trusted !== true;
-    if (!untrusted) continue;
-    const touchesRecords = e.soqlObjects.length > 0 || e.dml.length > 0;
-    const chain =
-      `action ${e.action}.${e.arg} (source: ${e.source}, UNTRUSTED) -> class ${e.targetClass || '?'}` +
+    if (e.trusted === true || isLiteral(e.source)) continue;
+    untrustedByScope.set(e.scope, [...(untrustedByScope.get(e.scope) ?? []), e]);
+  }
+  for (const [scope, group] of untrustedByScope) {
+    const [e] = group;
+    const args = (list: TaintEdge[]): string => list.map((x) => x.arg).join(', ');
+    const inputs = `${e.action}.${args(group)}`;
+    const chainFor = (list: TaintEdge[]): string =>
+      `action ${e.action} (${list.map((x) => `${x.arg}: ${x.source}`).join('; ')}, UNTRUSTED) -> class ${e.targetClass || '?'}` +
       (e.soqlObjects.length ? ` -> SOQL over ${e.soqlObjects.join(', ')}` : '') +
       (e.dml.length ? ` -> DML ${e.dml.join(', ')}` : '');
+    const chain = chainFor(group);
+    const metadataFor = (list: TaintEdge[]): Finding['metadata'] => ({
+      action: e.action,
+      arg: list[0].arg,
+      args: list.map((x) => x.arg),
+      targetClass: e.targetClass,
+    });
+    const common = { layer: 'taint' as const, location: locationOf(e), file: program.file, line: e.line };
+    const touchesRecords = e.soqlObjects.length > 0 || e.dml.length > 0;
+    // The identity check itself has no verified customer yet. SBC-005 judges it instead.
+    const needsCaller = !identityChecks.has(scope);
+    const callerLimits = e.trustedInputControlsSelection || e.limitedToSignedInUser;
 
-    if (touchesRecords && !e.trustedInputControlsSelection) {
+    if (touchesRecords && needsCaller && !callerLimits) {
       if (e.actionHasLinkedPrincipal) {
         findings.push({
           ruleId: 'SBC-001b',
-          layer: 'taint',
+          ...common,
           severity: 'high',
-          title: `Linked principal not proven to scope ${e.action}.${e.arg}`,
-          location: locationOf(e),
-          file: program.file,
-          line: e.line,
-          evidence: `${chain} — linked principal exists on ${e.action} but is not proven to bind record selection`,
-          remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked principal variable on every query/DML path.`,
-          metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+          title: `Trusted customer ID not proven to scope ${inputs}`,
+          evidence: `${chain} — ${e.action} receives a linked or verified ID, but it is not proven to limit every record selection`,
+          remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`,
+          metadata: metadataFor(group),
         });
       } else {
         findings.push({
           ruleId: 'SBC-001',
-          layer: 'taint',
+          ...common,
           severity: 'critical',
-          title: `Slot-Binding Confusion on ${e.action}.${e.arg} (no linked principal)`,
-          location: locationOf(e),
-          file: program.file,
-          line: e.line,
-          evidence: `${chain} — untrusted conversational slot selects/mutates records with NO linked principal`,
-          remediation: `Pass a session-linked identity variable (non-External) into ${e.action} and scope SOQL/DML in ${e.targetClass} to that principal.`,
-          metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+          title: `Slot-Binding Confusion on ${inputs} (no linked principal)`,
+          evidence: `${chain} — untrusted conversational input selects/mutates records with NO linked or verified customer ID`,
+          remediation: `Pass a session-linked identity variable (non-External), or an ID set by a verification action, into ${e.action} and scope SOQL/DML in ${e.targetClass} to it.`,
+          metadata: metadataFor(group),
         });
       }
     }
 
-    if (e.dml.length > 0) {
+    if (e.dml.length > 0 && needsCaller) {
       findings.push({
         ruleId: 'SBC-002',
-        layer: 'taint',
-        severity: e.trustedInputControlsSelection ? 'medium' : 'high',
-        title: `Untrusted slot ${e.action}.${e.arg} reaches DML`,
-        location: locationOf(e),
-        file: program.file,
-        line: e.line,
+        ...common,
+        severity: callerLimits ? 'medium' : 'high',
+        title: `Untrusted input ${inputs} reaches DML`,
         evidence:
           `${chain} — untrusted input flows to write/DML path` +
-          (e.trustedInputControlsSelection ? '; the action also uses a linked principal' : ''),
+          (e.trustedInputControlsSelection
+            ? '; the action also uses a linked or verified ID'
+            : e.limitedToSignedInUser
+              ? '; the action also uses the signed-in user'
+              : ''),
         remediation: 'Validate and constrain conversational write inputs server-side and require explicit confirmation + caller scoping.',
-        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+        metadata: metadataFor(group),
       });
     }
 
     if (e.callout) {
       findings.push({
         ruleId: 'SBC-003',
-        layer: 'taint',
+        ...common,
         severity: 'medium',
-        title: `Untrusted slot ${e.action}.${e.arg} reaches HTTP callout`,
-        location: locationOf(e),
-        file: program.file,
-        line: e.line,
-        evidence: `${chain} — untrusted slot reaches class performing HTTP callouts`,
+        title: `Untrusted input ${inputs} reaches HTTP callout`,
+        evidence: `${chain} — untrusted input reaches class performing HTTP callouts`,
         remediation: 'Sanitize conversational inputs before sending them in outbound HTTP requests and pin endpoints via Named Credentials.',
-        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+        metadata: metadataFor(group),
       });
     }
 
-    if (e.dynamicSoql && e.argReachesBindings) {
+    const dynamic = group.filter((x) => x.dynamicSoql && x.argReachesBindings);
+    if (dynamic.length > 0) {
       findings.push({
         ruleId: 'DYN-001',
-        layer: 'taint',
+        ...common,
+        location: locationOf(dynamic[0]),
+        line: dynamic[0].line,
         severity: 'high',
-        title: `Untrusted slot ${e.action}.${e.arg} reaches dynamic SOQL`,
-        location: locationOf(e),
-        file: program.file,
-        line: e.line,
-        evidence: `${chain} — target class builds dynamic SOQL reachable from untrusted slot`,
+        title: `Untrusted input ${e.action}.${args(dynamic)} reaches dynamic SOQL`,
+        evidence: `${chainFor(dynamic)} — target class builds dynamic SOQL reachable from untrusted input`,
         remediation: `Replace dynamic SOQL in ${e.targetClass} with static bind variables or strict allow-listed field/value validation.`,
-        metadata: { action: e.action, arg: e.arg, targetClass: e.targetClass },
+        metadata: metadataFor(dynamic),
       });
     }
+  }
+
+  // A call that passes only trusted IDs has no chat input, but its class can still reach other records
+  for (const scope of new Set(edges.map((e) => e.scope))) {
+    const inputs = edges.filter((e) => e.scope === scope);
+    const e = inputs.find((x) => x.trusted === true);
+    const apex = e && apexOf(e.targetClass);
+    if (!e || !apex || untrustedByScope.has(scope) || identityChecks.has(scope) || e.trustedInputControlsSelection || e.limitedToSignedInUser) continue;
+    if (inputs.some((x) => x.trustedDeclaredNotUsed)) continue; // SBC-004 already says so
+    const trustedVariables = inputs.filter((x) => x.trusted === true).flatMap((x) => apexVariablesFor(apex, x.arg));
+    if (!recordScope(apex.code, trustedVariables, employeeAgent).open) continue;
+    findings.push({
+      ruleId: 'SBC-001b',
+      layer: 'taint',
+      severity: 'high',
+      title: `Trusted customer ID not proven to scope ${e.action}`,
+      location: locationOf(e),
+      file: program.file,
+      line: e.line,
+      evidence: `action ${e.action} passes only trusted IDs (${inputs.map((x) => `${x.arg}: ${x.source}`).join('; ')}), but class ${e.targetClass} reads or changes records that they are not proven to limit`,
+      remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`,
+      metadata: { action: e.action, arg: e.arg, args: [], targetClass: e.targetClass },
+    });
   }
 
   // SBC-002 where the backing code can't be read (Flows, missing classes): judge by the input itself
@@ -451,6 +561,22 @@ export function analyzeTaint(
   }
 
   // NOP-001: record-touching action with no linked input at all (if not already SBC-001)
+  const reportOpen = (scope: string, action: string, targetClass: string, apex: ParsedApexForTaint | undefined, always: boolean): void => {
+    // In a service agent, an unfiltered query on customer data answers anyone with everyone's records.
+    const exposed = employeeAgent || !apex ? undefined : recordScope(apex.code, [], false).openQueries.find(readsEveryCustomer);
+    if (!always && !exposed) return;
+    findings.push({
+      ruleId: 'NOP-001',
+      layer: 'taint',
+      severity: exposed ? 'high' : 'medium',
+      title: exposed ? `Action ${action} reads every customer's ${exposed.object} records` : `Record-touching action ${action} has no linked principal`,
+      location: `${program.file}:${action}`,
+      file: program.file,
+      evidence: `action ${action} -> class ${targetClass || '?'} touches records without any linked principal input${exposed ? `, and its query on ${exposed.object} has no filter` : ''}`,
+      remediation: `Bind a linked or verified identity variable to ${action} and filter its records by it, so record authorization does not rely on caller text.`,
+      metadata: { action, scope, targetClass },
+    });
+  };
   const scopesSeen = [...new Set(edges.map((e) => e.scope))].sort();
   for (const scope of scopesSeen) {
     const actEdges = edges.filter((e) => e.scope === scope);
@@ -458,19 +584,21 @@ export function analyzeTaint(
     const hasLinked = actEdges.some((e) => e.actionHasLinkedPrincipal);
     const touches = actEdges.some((e) => e.soqlObjects.length > 0 || e.dml.length > 0);
     const alreadySbc1 = findings.some((f) => f.ruleId === 'SBC-001' && f.metadata?.action === act);
-    if (!hasLinked && touches && !alreadySbc1) {
-      findings.push({
-        ruleId: 'NOP-001',
-        layer: 'taint',
-        severity: 'medium',
-        title: `Record-touching action ${act} has no linked principal`,
-        location: `${program.file}:${act}`,
-        file: program.file,
-        evidence: `action ${act} -> class ${actEdges[0]?.targetClass ?? '?'} touches records without any linked principal input`,
-        remediation: `Bind a linked session identity variable to ${act} so record authorization does not rely on caller text.`,
-        metadata: { action: act },
-      });
+    const exempt = identityChecks.has(scope) || actEdges[0].limitedToSignedInUser;
+    if (!hasLinked && touches && !alreadySbc1 && !exempt) {
+      reportOpen(scope, act, actEdges[0].targetClass, apexOf(actEdges[0].targetClass), true);
     }
+  }
+  // Calls that bind nothing have no input to trace, but can still return records
+  const reported = new Set(scopesSeen);
+  for (const use of program.actionUses) {
+    const scope = `${use.where.split(':', 1)[0]}::${use.action}`;
+    const definition = findAction(program, use.ref ?? use.action, use.where.split(':', 1)[0]);
+    const apex = definition?.type === 'apex' ? apexOf(definition.target) : undefined;
+    if (reported.has(scope) || !definition || !apex || (apex.soqlObjects.length === 0 && apex.dml.length === 0)) continue;
+    reported.add(scope);
+    if (employeeAgent && recordScope(apex.code, [], true).limited) continue;
+    reportOpen(scope, use.action, definition.target, apex, Object.keys(definition.inputsDef ?? {}).length > 0);
   }
 
   return { edges, findings, gaps };

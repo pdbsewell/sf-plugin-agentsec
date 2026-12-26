@@ -2,13 +2,13 @@
 
 Salesforce CLI (`sf`) plugin for deterministic defensive security auditing, behavioral verification, reactive historical monitoring, and CI/CD release gating of **Salesforce Agentforce** implementations. Built in native TypeScript using `@salesforce/sf-plugins-core` and `@salesforce/core` with zero external LLM API keys.
 
-> **Full Documentation:** See the complete [User Manual](docs/MANUAL.md) for what the plugin does, npm installation, every command and flag, all 51 security rules, protected CI policy (`AGENTSEC_POLICY_FILE`), outputs, and troubleshooting.
+> **Full Documentation:** See the complete [User Manual](docs/MANUAL.md) for what the plugin does, npm installation, every command and flag, all 52 security rules, protected CI policy (`AGENTSEC_POLICY_FILE`), outputs, and troubleshooting.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `sf agentsec audit` | Fast PR/CI gate across `.agent` scripts (`AGS-E2`, `AGS-G1`, `AGS-G2`, `AGS-CRED-1`), backing Apex & Flows (`AXJ-D1..D4`, `AXJ-DML`, `AXJ-C2`, `AXJ-E1`, `AXJ-G1`, `AXJ-CRED-1`, `AXJ-F1..F3`, `AXJ-RACE-1`, `AXJ-IDEM-1`, `AXJ-STATE-1`, `AXJ-VAL-1`), cross-layer taint (`SBC-001..004`, `DYN-001`, `NOP-001`), FSM invariants (`TOCTOU-001`, `CONF-001`, `RESET-001`, `REACH-001`), and live org posture, Data Cloud, channel inventory, and Guest/Cross-Agent permission overlaps (`ORG-A1..A4`, `ORG-B1..B3`, `ORG-XA1..XA2`, `DC-001..002`, `ORG-CH-001`, `CH-B1`, `CH-API1`, `CH-CSP1`). Supports multi-bundle auto-discovery, inline `// agentsec-ignore <RULE>` suppressions, SARIF 2.1.0, and opt-in `--risk-report` / `--remediation-prompt` Markdown outputs. |
+| `sf agentsec audit` | Fast PR/CI gate across `.agent` scripts (`AGS-E2`, `AGS-G1`, `AGS-G2`, `AGS-CRED-1`), backing Apex & Flows (`AXJ-D1..D4`, `AXJ-DML`, `AXJ-C2`, `AXJ-E1`, `AXJ-G1`, `AXJ-CRED-1`, `AXJ-F1..F3`, `AXJ-RACE-1`, `AXJ-IDEM-1`, `AXJ-STATE-1`, `AXJ-VAL-1`), cross-layer taint (`SBC-001..005`, `DYN-001`, `NOP-001`), FSM invariants (`TOCTOU-001`, `CONF-001`, `RESET-001`, `REACH-001`), and live org posture, Data Cloud, channel inventory, and Guest/Cross-Agent permission overlaps (`ORG-A1..A4`, `ORG-B1..B3`, `ORG-XA1..XA2`, `DC-001..002`, `ORG-CH-001`, `CH-B1`, `CH-API1`, `CH-CSP1`). Supports multi-bundle auto-discovery, inline `// agentsec-ignore <RULE>` suppressions, SARIF 2.1.0, and opt-in `--risk-report` / `--remediation-prompt` Markdown outputs. |
 | `sf agentsec sweep` | Org-wide defensive posture heatmap across every discovered `.agent` bundle, shared Apex/Flows, live org posture + permission overlaps, and channels. |
 | `sf agentsec permissions` | Dedicated read-only SOQL audit over `ObjectPermissions` detecting Guest-to-Agent (`ORG-XA1`) and Cross-Agent (`ORG-XA2`) write-to-read overlaps. |
 | `sf agentsec test scaffold` | Generates defensive Salesforce Apex `@isTest` scaffolds (`*SecurityTest.cls`) using `System.runAs` for `@InvocableMethod` / `@AuraEnabled` classes to verify sharing/FLS isolation, invalid-input rejection, and idempotency inside Salesforce's Apex test runner (dry-run by default; pass `--write` to emit files). |

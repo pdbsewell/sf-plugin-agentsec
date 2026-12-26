@@ -248,6 +248,15 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     fixGuidance:
       'Pass the declared linked principal into every customer-scoped Apex action and filter SOQL/DML by that verified principal.',
   },
+  'SBC-005': {
+    plainTitle: 'Identity Check Relies on Details a Stranger Could Know',
+    whatItMeans:
+      'The agent treats a customer as verified after they type details such as an email address or account number. Nothing proves that the person typing is that customer.',
+    whyItIsARisk:
+      'Anyone who knows those details can pass the check and then see or change that customer’s records through every action that trusts the result.',
+    fixGuidance:
+      'Also require something only the real customer has, such as a one-time code sent to the contact details on file, or use an identity variable linked to a signed-in channel.',
+  },
   'DYN-001': {
     plainTitle: 'Untrusted Chat Input Reaches Dynamic Query or Code Sink',
     whatItMeans:
