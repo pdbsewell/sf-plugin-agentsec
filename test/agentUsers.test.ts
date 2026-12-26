@@ -157,6 +157,7 @@ interface GateRun {
   status: string;
   exitCode: number;
   printed: string;
+  stderr: string;
   orgRow?: string;
 }
 
@@ -201,22 +202,27 @@ async function runGate(
     public override styledHeader(): void {}
     public override table(): void {}
   }
+  const stderr: string[] = [];
+  const writeBefore = process.stderr.write;
   const exitCodeBefore = process.exitCode;
+  process.stderr.write = ((chunk: string) => { stderr.push(String(chunk)); return true; }) as typeof process.stderr.write;
   process.exitCode = undefined;
   try {
     if (command === 'audit') {
       const result = await new OfflineAudit(argv, {} as never).run();
-      return { status: result.summary.status, exitCode: Number(process.exitCode ?? 0), printed: printed.join('\n') };
+      return { status: result.summary.status, exitCode: Number(process.exitCode ?? 0), printed: printed.join('\n'), stderr: stderr.join('') };
     }
     const result = await new OfflineSweep(argv, {} as never).run();
     return {
       status: result.audit.summary.status,
       exitCode: Number(process.exitCode ?? 0),
       printed: printed.join('\n'),
+      stderr: stderr.join(''),
       orgRow: result.heatmap.find((r) => r.scope.startsWith('org'))?.status,
     };
   } finally {
     process.exitCode = exitCodeBefore;
+    process.stderr.write = writeBefore;
     fs.rmSync(projectDir, { recursive: true, force: true });
   }
 }
@@ -280,6 +286,24 @@ for (const command of ['audit', 'sweep'] as const) {
       assert.equal(run.status, 'PASS');
       assert.equal(run.exitCode, 0);
     });
+  });
+}
+
+for (const [command, name, flags] of [
+  ['audit', '--format sarif', { format: 'sarif' }],
+  ['audit', '--format json', { format: 'json' }],
+  ['audit', '--json', { json: true }],
+  ['sweep', '--json', { json: true }],
+] as Array<['audit' | 'sweep', string, Record<string, unknown>]>) {
+  it(`${command} ${name} gives the reason on stderr and keeps stdout machine-readable`, async () => {
+    const run = await runGate(command, { hideProfileNames: true, bots: [BOT] }, { flags });
+    assert.equal(run.exitCode, 1);
+    assert.match(run.stderr, /could not check any agent user's permissions/);
+    assert.match(run.stderr, /'Order_Helper' run as could not be read/);
+    if (run.printed) JSON.parse(run.printed);
+    const ok = await runGate(command, { byProfile: [AGENT], assignments: [GRANT] }, { flags });
+    assert.equal(ok.exitCode, 0);
+    assert.doesNotMatch(ok.stderr, /could not check any agent user/);
   });
 }
 

@@ -18,6 +18,7 @@ import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram } from '../../core/agentProgram.js';
+import { warnNoAgentUserChecked } from '../../core/agentUsers.js';
 import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
 import {
   projectDirFlag,
@@ -339,6 +340,8 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
           })
         )
       : undefined;
+
+    if (noAgentUserChecked && this.jsonEnabled()) warnNoAgentUserChecked(gaps);
 
     if (!this.jsonEnabled()) {
       this.styledHeader(`Agentforce Security Posture Sweep: ${path.basename(projectDir)}`);

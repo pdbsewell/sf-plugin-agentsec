@@ -7,7 +7,7 @@
  */
 
 import type { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
-import type { AuditGap } from '../types.js';
+import { type AuditGap, NO_AGENT_USER_CHECKED_MESSAGE } from '../types.js';
 
 export const AGENT_USER_PROFILE = 'Einstein Agent User';
 
@@ -19,6 +19,17 @@ export const PROFILE_NAME_SAMPLE_SOQL =
 
 export function hasHiddenProfileNames(users: SoqlRecord[]): boolean {
   return users.some((u) => 'Profile' in u && !(u.Profile as SoqlRecord | null)?.Name);
+}
+
+/**
+ * Says on stderr why the gate can't pass, for output formats that leave the reason out:
+ * SARIF has no coverage gaps, and stdout must stay machine-readable.
+ */
+export function warnNoAgentUserChecked(gaps: AuditGap[]): void {
+  const reasons = gaps
+    .filter((g) => g.layer === 'org')
+    .map((g) => `  - [org] ${g.reason}${g.detail ? `: ${g.detail}` : ''}\n`);
+  process.stderr.write(`[agentsec] ${NO_AGENT_USER_CHECKED_MESSAGE}\n${reasons.join('')}`);
 }
 
 export interface AgentUserDiscovery {

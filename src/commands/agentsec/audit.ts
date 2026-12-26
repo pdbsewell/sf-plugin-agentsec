@@ -20,6 +20,7 @@ import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAgentFile, findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../core/agentProgram.js';
+import { warnNoAgentUserChecked } from '../../core/agentUsers.js';
 import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
 import {
   projectDirFlag,
@@ -486,6 +487,8 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
 
     if (riskReportPath) result.riskReportPath = riskReportPath;
     if (remediationPromptPath) result.remediationPromptPath = remediationPromptPath;
+
+    if (noAgentUserChecked && (this.jsonEnabled() || flags.format !== 'table')) warnNoAgentUserChecked(dedupedGaps);
 
     // Render output (when not in --json mode)
     if (!this.jsonEnabled()) {
