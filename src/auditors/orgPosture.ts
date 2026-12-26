@@ -4,6 +4,7 @@
  * running directly over @salesforce/core Connection instead of shelling out to sf.
  */
 
+import { AGENT_USER_PROFILE, findAgentUsers, inList } from '../core/agentUsers.js';
 import { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
 import { AuditGap, Finding } from '../types.js';
 
@@ -21,10 +22,6 @@ const EXTENDED_DANGEROUS_PS_FIELDS = [
   'PermissionsViewSetup',
   'PermissionsUseAnyApiClient',
 ] as const;
-
-function inList(ids: string[]): string {
-  return `(${ids.filter(Boolean).map((id) => `'${id.replace(/'/g, '')}'`).join(',')})`;
-}
 
 /**
  * SOQL accepts SObjectType but REST/jsforce JSON often returns SobjectType (lowercase 'o').
@@ -123,12 +120,12 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   };
 
   // 1. Active Einstein Agent Users
-  const agentUsers = await safeSoql(
-    'running_users',
-    "SELECT Id, Username, Name FROM User WHERE Profile.Name = 'Einstein Agent User' AND IsActive = true"
-  );
-  for (const u of agentUsers) {
+  const agents = await findAgentUsers(client);
+  gaps.push(...agents.gaps);
+  const usernameById = new Map<string, string>();
+  for (const u of agents.users) {
     if (u.Username) runningUsers.push(String(u.Username));
+    if (u.Id) usernameById.set(String(u.Id), String(u.Username ?? u.Id));
   }
 
   // 2. Rules A1 & A3: Dangerous PermissionSet grants on Einstein Agent User
@@ -143,19 +140,22 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     ...EXTENDED_DANGEROUS_PS_FIELDS.filter((f) => psAvailableFields.has(f)),
   ];
 
-  const psa = await safeSoql(
-    'running_user_perms',
-    `SELECT Assignee.Username, PermissionSetId, PermissionSet.Label, ${selectedPsFields
-      .map((f) => `PermissionSet.${f}`)
-      .join(', ')} FROM PermissionSetAssignment WHERE Assignee.Profile.Name = 'Einstein Agent User'`
-  );
+  const psa =
+    usernameById.size > 0
+      ? await safeSoql(
+          'running_user_perms',
+          `SELECT AssigneeId, PermissionSetId, PermissionSet.Label, ${selectedPsFields
+            .map((f) => `PermissionSet.${f}`)
+            .join(', ')} FROM PermissionSetAssignment WHERE AssigneeId IN ${inList([...usernameById.keys()])}`
+        )
+      : [];
 
   const agentPsIds = new Set<string>();
   for (const row of psa) {
     const psId = String(row.PermissionSetId ?? '');
     if (psId) agentPsIds.add(psId);
     const ps = (row.PermissionSet as Record<string, unknown> | undefined) ?? {};
-    const username = nestedStr(row, 'Assignee', 'Username') || 'Einstein Agent User';
+    const username = usernameById.get(String(row.AssigneeId ?? '')) ?? AGENT_USER_PROFILE;
     const psLabel = String(ps.Label ?? psId);
 
     const criticalPerms = [

@@ -282,6 +282,9 @@ describe('sf agentsec test prompt — TP-01..TP-17 hardened regression suite', (
             done: true,
           };
         }
+        if (soql.includes('Profile.Name FROM User')) {
+          return { records: [{ Id: '005000000000001', Profile: null }] as unknown as T[], done: true };
+        }
         if (soql.includes('FROM AiAgent')) {
           return { records: [{ DeveloperName: 'Order_Helper', MasterLabel: 'Order Helper' }] as unknown as T[], done: true };
         }
@@ -304,7 +307,8 @@ describe('sf agentsec test prompt — TP-01..TP-17 hardened regression suite', (
 
     const ctx = await collectOrgContext(restrictedConn, 'my-sandbox', '00D000000000003');
     assert.equal(ctx.runningUserPermissions.checked, true);
-    assert.equal(ctx.runningUserPermissions.missingPermissions.length, 3);
+    assert.equal(ctx.runningUserPermissions.missingPermissions.length, 4);
+    assert.ok(ctx.runningUserPermissions.missingPermissions.some((m) => m.permission.startsWith('View All Profiles')));
 
     const prompt = buildTestOrchestrationPrompt({
       mode: 'org_only',

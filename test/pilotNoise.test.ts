@@ -22,8 +22,11 @@ function overlapsFor(agents: Record<string, Grant[]>, guests: Record<string, Gra
   const all = { ...agents, ...guests };
   return auditCrossAgentPermissions(
     clientFor((soql) => {
-      if (soql.includes("Assignee.Profile.Name = 'Einstein Agent User'")) {
-        return Object.keys(agents).map((a) => ({ Assignee: { Username: a }, PermissionSetId: `PS_${a}` }));
+      if (soql.includes("Profile.Name = 'Einstein Agent User'")) {
+        return Object.keys(agents).map((a) => ({ Id: a, Username: a }));
+      }
+      if (soql.includes('FROM PermissionSetAssignment WHERE AssigneeId IN')) {
+        return Object.keys(agents).map((a) => ({ AssigneeId: a, PermissionSetId: `PS_${a}` }));
       }
       if (soql.includes("Assignee.UserType = 'Guest'")) {
         return Object.keys(guests).map((g) => ({ Assignee: { Name: g }, PermissionSetId: `PS_${g}` }));
