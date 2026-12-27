@@ -20,6 +20,7 @@ import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAgentFile, findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../core/agentProgram.js';
+import { warnNoAgentUserChecked } from '../../core/agentUsers.js';
 import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
 import {
   projectDirFlag,
@@ -39,6 +40,7 @@ import {
   AuditResult,
   DynPayload,
   Finding,
+  NO_AGENT_USER_CHECKED_MESSAGE,
   Severity,
   summarizeFindings,
 } from '../../types.js';
@@ -184,6 +186,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
     let orgSource: 'flag' | 'default' | undefined;
     let inlineSuppressedCount = 0;
     let inspectedAnything = false;
+    let noAgentUserChecked = false;
 
     if (showProgress) {
       this.spinner.start('Agentforce Security Audit', 'Discovering agent bundles...');
@@ -351,6 +354,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
           const res = await auditOrgPosture(orgClient);
           const xa = await auditCrossAgentPermissions(orgClient);
           if (xa.inspectedAnything) inspectedAnything = true;
+          noAgentUserChecked = xa.noAgentUserChecked;
           const dc = await auditDataCloudAdminPermissions(orgClient, {
             context: secCtx,
             allowedAdminCapabilities: agentSec?.allowedAdminCapabilities as
@@ -424,6 +428,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
     const summary = summarizeFindings(activeFindings, dedupedGaps, failOn, {
       failOnGaps,
       inspectedAnything,
+      noAgentUserChecked,
       suppressed: totalSuppressed,
     });
     const result: AuditResult = {
@@ -483,6 +488,8 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
     if (riskReportPath) result.riskReportPath = riskReportPath;
     if (remediationPromptPath) result.remediationPromptPath = remediationPromptPath;
 
+    if (noAgentUserChecked && (this.jsonEnabled() || flags.format !== 'table')) warnNoAgentUserChecked(dedupedGaps);
+
     // Render output (when not in --json mode)
     if (!this.jsonEnabled()) {
       if (flags.format === 'sarif') {
@@ -537,6 +544,7 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
             (totalSuppressed > 0 ? ` | suppressed=${totalSuppressed}` : '') +
             ` | gate=${summary.status} (fail-on=${failOn})`
         );
+        if (noAgentUserChecked) this.log(NO_AGENT_USER_CHECKED_MESSAGE);
         if (riskReportPath) {
           this.log(`Plain-English risk report written to: ${riskReportPath}`);
         }
