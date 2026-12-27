@@ -7,7 +7,7 @@
  */
 
 import type { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
-import type { AuditGap } from '../types.js';
+import { type AuditGap, NO_AGENT_USER_CHECKED_MESSAGE } from '../types.js';
 
 export const AGENT_USER_PROFILE = 'Einstein Agent User';
 
@@ -19,6 +19,20 @@ export const PROFILE_NAME_SAMPLE_SOQL =
 
 export function hasHiddenProfileNames(users: SoqlRecord[]): boolean {
   return users.some((u) => 'Profile' in u && !(u.Profile as SoqlRecord | null)?.Name);
+}
+
+/**
+ * Says on stderr why the gate can't pass, for output formats that leave the reason out.
+ * Fixed text only: gaps can hold usernames, record IDs and raw Salesforce errors, and stderr
+ * usually ends up in CI logs.
+ */
+export function warnNoAgentUserChecked(gaps: AuditGap[]): void {
+  const count = gaps.filter((g) => g.layer === 'org').length;
+  process.stderr.write(
+    `[agentsec] ${NO_AGENT_USER_CHECKED_MESSAGE} ` +
+      'It usually needs View Setup and Configuration, View All Users and View All Profiles. ' +
+      `Org gaps: ${count}, listed in the JSON output and in the results JSON that --output-dir writes, but not in SARIF.\n`
+  );
 }
 
 export interface AgentUserDiscovery {

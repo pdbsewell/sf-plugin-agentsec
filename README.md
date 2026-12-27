@@ -76,7 +76,7 @@ sf agentsec monitor report --run-dir .agentsec/monitor/live-01 --format html -f 
 ## CI Exit Codes
 
 - `0` — Release gate passed (`RELEASE` / `PASS`)
-- `1` — Release gate failed (`BLOCK` / findings above `--fail-on` / regressions)
+- `1` — Release gate failed (`BLOCK` / findings above `--fail-on` / regressions), or `INCOMPLETE` audit, for example when the org check couldn't check any agent user
 - `2` — Usage / configuration error
 - `3` — Entry-gate unwalkable or reachability circuit breaker abort (`test run`), or incomplete telemetry coverage (`monitor scan --fail-on-incomplete` / `monitor session`)
 

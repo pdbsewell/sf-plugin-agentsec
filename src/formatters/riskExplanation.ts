@@ -656,6 +656,12 @@ export function toPlainEnglishRiskReport(audit: AuditResult, projectDir?: string
       );
     }
   } else {
+    if (audit.summary.status === 'INCOMPLETE') {
+      lines.push(
+        `**This audit is incomplete** (${audit.gaps.length} coverage gap(s)). Parts that were not checked may have more vulnerabilities than those listed here.`,
+        ''
+      );
+    }
     lines.push(
       'This report describes each vulnerability in plain English, explains why it represents a risk if left unaddressed, and outlines how to fix it.',
       ''

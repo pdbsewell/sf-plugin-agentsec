@@ -129,7 +129,7 @@
         },
         "fail-on-gaps": {
           "name": "fail-on-gaps",
-          "summary": "Fail the release gate if any audit coverage gaps were recorded.",
+          "summary": "Fail the release gate if any audit coverage gaps were recorded. The gate already fails without this flag when the org check can't check any agent user.",
           "allowNo": false,
           "type": "boolean"
         },
@@ -350,7 +350,7 @@
         },
         "fail-on-gaps": {
           "name": "fail-on-gaps",
-          "summary": "Fail the sweep gate if any audit coverage gaps were recorded.",
+          "summary": "Fail the sweep gate if any audit coverage gaps were recorded. The gate already fails without this flag when the org check can't check any agent user.",
           "allowNo": false,
           "type": "boolean"
         },

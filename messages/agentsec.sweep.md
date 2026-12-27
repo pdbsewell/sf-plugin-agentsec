@@ -33,7 +33,7 @@ Minimum severity threshold that causes the sweep gate to exit with code 1.
 
 # flags.fail-on-gaps.summary
 
-Fail the sweep gate if any audit coverage gaps were recorded.
+Fail the sweep gate if any audit coverage gaps were recorded. The gate already fails without this flag when the org check can't check any agent user.
 
 # flags.output-dir.summary
 

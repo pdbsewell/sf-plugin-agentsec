@@ -55,7 +55,7 @@ Minimum severity threshold that causes the release gate to exit with code 1.
 
 # flags.fail-on-gaps.summary
 
-Fail the release gate if any audit coverage gaps were recorded.
+Fail the release gate if any audit coverage gaps were recorded. The gate already fails without this flag when the org check can't check any agent user.
 
 # flags.format.summary
 
