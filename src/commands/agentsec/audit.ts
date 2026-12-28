@@ -5,6 +5,7 @@ import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import yaml from 'js-yaml';
 import { auditChannelInventory } from '../../auditors/channelInventory.js';
+import { auditCustomerText } from '../../auditors/customerText.js';
 import { auditCrossAgentPermissions } from '../../auditors/crossAgentPermissions.js';
 import {
   auditDataCloudAdminPermissions,
@@ -20,6 +21,7 @@ import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAgentFile, findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram, ProgramModel } from '../../core/agentProgram.js';
+import { loadTextSources, TextSources } from '../../core/textSources.js';
 import { warnNoAgentUserChecked } from '../../core/agentUsers.js';
 import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
 import {
@@ -298,10 +300,12 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
         if (bundles.length > 0) {
           inspectedAnything = true;
           const apexMap = loadApexForTaint(apexDir);
+          const textSources = new TextSources(loadTextSources(apexDir));
           for (const b of bundles) {
             const res = analyzeTaint(b.model, apexMap);
-            findings.push(...res.findings.map((f) => ({ ...f, agent: b.name })));
-            gaps.push(...res.gaps);
+            const text = auditCustomerText(b.model, textSources, res.edges);
+            findings.push(...[...res.findings, ...text.findings].map((f) => ({ ...f, agent: b.name })));
+            gaps.push(...res.gaps, ...text.gaps);
           }
         } else {
           gaps.push({

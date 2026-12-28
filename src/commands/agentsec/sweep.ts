@@ -3,6 +3,7 @@ import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import { auditChannelInventory } from '../../auditors/channelInventory.js';
+import { auditCustomerText } from '../../auditors/customerText.js';
 import { auditCrossAgentPermissions } from '../../auditors/crossAgentPermissions.js';
 import {
   auditDataCloudAdminPermissions,
@@ -18,6 +19,7 @@ import { auditApexAndFlowsInDir } from '../../auditors/staticApex.js';
 import { analyzeTaint, loadApexForTaint } from '../../auditors/taintAnalyzer.js';
 import { findAllAgentFilesWithSkipped } from '../../core/agentProfile.js';
 import { parseProgram } from '../../core/agentProgram.js';
+import { loadTextSources, TextSources } from '../../core/textSources.js';
 import { warnNoAgentUserChecked } from '../../core/agentUsers.js';
 import { buildAgentSecurityContext } from '../../core/agentSecurityContext.js';
 import {
@@ -148,6 +150,7 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
       const agentFiles = disc.files;
       skippedBundles = disc.skipped.map((p) => path.basename(p, '.agent'));
       const apexMap = loadApexForTaint(projectDir);
+      const textSources = new TextSources(loadTextSources(projectDir));
 
       // 1. Per-bundle static + taint + FSM audit
       const parsedBundleModels: Array<{ name: string; model: ReturnType<typeof parseProgram> }> = [];
@@ -170,8 +173,9 @@ export default class AgentsecSweep extends SfCommand<SweepResult> {
         const rawBundleFindings: Finding[] = [];
         rawBundleFindings.push(...auditAgentScriptFile(filePath, model).findings.map((f) => ({ ...f, agent: name })));
         const taintRes = analyzeTaint(model, apexMap);
-        rawBundleFindings.push(...taintRes.findings.map((f) => ({ ...f, agent: name })));
-        gaps.push(...taintRes.gaps);
+        const text = auditCustomerText(model, textSources, taintRes.edges);
+        rawBundleFindings.push(...[...taintRes.findings, ...text.findings].map((f) => ({ ...f, agent: name })));
+        gaps.push(...taintRes.gaps, ...text.gaps);
         rawBundleFindings.push(...checkFsm(model).map((f) => ({ ...f, agent: name })));
         const bFiltered = applyConfigFilters(rawBundleFindings, projectCfg, projectDir);
         const bundleFindings = bFiltered.findings;
