@@ -8,6 +8,7 @@
 import { definitionOf, words } from '../core/verifiedIdentity.js';
 import type { ProgramAction, ProgramActionUse, ProgramModel } from '../core/agentProgram.js';
 import { originalNames } from '../core/apexCalls.js';
+import { argumentsAt } from '../core/apexScope.js';
 import { Value } from '../core/apexText.js';
 import { isConfirmationVar } from '../core/callerReach.js';
 import type { TextSource } from '../core/customerText.js';
@@ -47,12 +48,15 @@ const CHANGE_RE =
 const LOG_WORDS = new Set(['log', 'logs', 'attempt', 'attempts', 'metric', 'metrics', 'audit', 'audits', 'history']);
 const MINOR_OBJECT_RE = /^(?:Case|Task|Event|Lead)$/i;
 const VERIFICATION_OBJECT_RE = /\b(?:verif\w*|otp|one time|passcode|auth|authentication|challenge|attempts?)\b/;
+/** Fields that a check of someone's identity writes down. Contact details and passwords are never among them. */
+const VERIFICATION_FIELD_RE = /\b(?:verif\w*|otp|one time|passcode|authenticat\w*|challenge|attempts?|locked|lockout|(?:access|security|login) code)\b/;
+const CONTACT_FIELD_RE = /\b(?:email|phone|mobile|address|username|password|name)$/;
 const PERSON_OBJECT_RE = /^(?:Contact|Account|Lead|User|Individual|MessagingSession|MessagingEndUser)$/i;
 /** Facts that prove who someone is. Checking them is what a verification step does. */
 const IDENTITY_FIELD_RE =
   /\b(?:ssn|dob|passports?|passwords?|social ?security|tax ?(?:id|file|number)|tfn|national ?(?:id|insurance)|licen[cs]e ?(?:number|no)|driv\w+ licen[cs]e|birth ?date|date ?of ?birth)\b/;
 const PRIVATE_FIELD_RE =
-  /\b(?:salary|salaries|wages?|compensation|payroll|iban|cvv|cvc|bank ?(?:accounts?|details?|number|code|routing|iban|sort)|routing ?(?:number|no|code)|account ?(?:number|no)|(?:credit|debit)? ?card ?(?:number|no)|credit ?(?:score|card|limit|rating)|diagnos\w*|medical|medications?|prescriptions?|allerg\w+|health ?(?:records?|conditions?|notes?|history|issues?|details?|data|information|status|summary)|home ?address|performance ?(?:notes?|ratings?|reviews?)|disciplin\w+)\b/;
+  /\b(?:salary|salaries|wages?|compensation|payroll|iban|cvv|cvc|bank ?(?:accounts?|details?|number|code|routing|iban|sort)|routing ?(?:number|no|code)|account ?(?:number|no)|(?:credit|debit)? ?card ?(?:number|no)|credit ?(?:score|card|limit|rating)|diagnos\w*|medical|medications?|prescriptions?|allerg(?:y|ies)|health ?(?:records?|conditions?|notes?|history|issues?|details?|data|information|status|summary)|home ?address|performance ?(?:notes?|ratings?|reviews?)|disciplin\w+)\b/;
 const SEND_ACTION_RE = /email|chatter|sms|slack|teams|whatsapp|notification|postMessage|sendMessage|externalService/i;
 const CHANGE_ACTION_RE = /^(?:quickAction|submit|routeWork|activateSessionPermSet)$/i;
 
@@ -86,8 +90,11 @@ const isLog = (object: string): boolean => LOG_WORDS.has(words(object.replace(/_
 const isVerificationRecord = (object: string): boolean => VERIFICATION_OBJECT_RE.test(words(object.replace(/__\w$/, '')).join(' '));
 
 /** Changing or deleting records. Even a log can be evidence, so unlike a new entry this always counts. */
-function changing(verb: string, object: string | undefined): Harm {
-  const verifies = object !== undefined && verb !== 'delete' && (isVerificationRecord(object) || PERSON_OBJECT_RE.test(object));
+function changing(verb: string, object: string | undefined, fields: string[]): Harm {
+  // Changing where a person's messages go would hand over their account
+  const notes = fields.filter((f) => !/^id$/i.test(f)).map((f) => words(f.replace(/__\w$/, '')).join(' '));
+  const onlyNotes = notes.length > 0 && notes.every((f) => VERIFICATION_FIELD_RE.test(f) && !CONTACT_FIELD_RE.test(f));
+  const verifies = object !== undefined && /^(?:update|upsert)$/.test(verb) && (isVerificationRecord(object) || (PERSON_OBJECT_RE.test(object) && onlyNotes));
   return { does: `${verb}s ${object ?? 'records'}`, verifies };
 }
 
@@ -126,6 +133,17 @@ function declaredTypes(plain: string): (operand: string, at: number) => string |
     });
     return visible.sort((a, b) => a.size - b.size)[0]?.type ?? found.map((m) => m[1]).sort((a, b) => Number(isLog(a)) - Number(isLog(b)))[0];
   };
+}
+
+/** Fields that the code sets on records of this type. A field on something of unknown type counts too. */
+function writtenFields(code: string, plain: string, object: string, typeOf: (operand: string, at: number) => string | undefined): string[] {
+  const isObject = (type: string | undefined): boolean => type === undefined || /^SObject$/i.test(type) || type.toLowerCase() === object.toLowerCase();
+  const set = [...plain.matchAll(/(?:([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?|\))\s*\??\.\s*([A-Za-z_]\w*)\s*[-+*/]?=(?![=>])/g)].flatMap((m) => (isObject(m[1] && typeOf(m[1], m.index)) ? [m[2]] : []));
+  const put = [...code.matchAll(/([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\.\s*put\s*\(\s*(?:'(\w+)')?/g)].flatMap((m) => (isObject(typeOf(m[1], m.index)) ? [m[2] ?? 'unknown'] : []));
+  const made = [...plain.matchAll(new RegExp(String.raw`\bnew\s+${object}\s*(?=\()`, 'gi'))].flatMap((m) =>
+    argumentsAt(plain, m.index + m[0].length).flatMap((a) => /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(a)?.[1] ?? [])
+  );
+  return [...set, ...put, ...made];
 }
 
 /** More closing than opening parentheses: the text started inside a parameter list. */
@@ -180,7 +198,7 @@ class HarmFinder {
     for (const op of collectApexDmlOperations(plain)) {
       const verb = op.verb.toLowerCase();
       const object = typeOf(op.operand, op.start);
-      harms.push(verb === 'insert' ? creating(object ? [object] : []) : changing(verb, object));
+      harms.push(verb === 'insert' ? creating(object ? [object] : []) : changing(verb, object, object ? writtenFields(code, plain, object, typeOf) : []));
     }
     if (/\bApproval\s*\.\s*process\s*\(/i.test(plain)) harms.push({ does: 'submits or decides approvals' });
     if (/\bMessaging\s*\.\s*(?:sendEmail|sendEmailMessage)\s*\(|\.\s*send\s*\(\s*new\s+Set|\bCustomNotification\b/i.test(plain)) harms.push({ does: 'sends a message', verifies: true });
@@ -212,7 +230,11 @@ class HarmFinder {
     const harms: Array<Harm | undefined> = [];
     for (const b of extractBlocks(xml, 'recordCreates')) harms.push(creating([objectOf(b)].flatMap((o) => o ?? [])));
     for (const [tag, verb] of [['recordUpdates', 'update'], ['recordDeletes', 'delete']]) {
-      for (const b of extractBlocks(xml, tag)) harms.push(changing(verb, objectOf(b)));
+      for (const b of extractBlocks(xml, tag)) {
+        const reference = extractFirstTag(b, 'inputReference')?.toLowerCase();
+        const assigned = extractAllTags(xml, 'assignToReference').flatMap((r) => (reference && r.toLowerCase().startsWith(`${reference}.`) ? [r.slice(reference.length + 1)] : []));
+        harms.push(changing(verb, objectOf(b), [...extractBlocks(b, 'inputAssignments').flatMap((a) => extractAllTags(a, 'field')), ...assigned]));
+      }
     }
     const fields = extractBlocks(xml, 'recordLookups').flatMap((b) => [
       ...extractAllTags(b, 'queriedFields'),

@@ -112,7 +112,7 @@ const DECLARATION_MODIFIER_RE =
   /^(?:(?:public|private|global|protected|static|final|virtual|override|abstract|transient|testmethod|webservice)\b|(?:with|without|inherited)\s+sharing\b)\s*/i;
 /** Platform classes. What they do with a value is known, or doesn't concern records. */
 const PLATFORM_RE =
-  /^(?:AccessLevel|AccessType|Address|ApexPages|Approval|Assert|AsyncOptions|Auth|Blob|Boolean|BusinessHours|Cache|Collator|Comparator|ConnectApi|Cookie|Crypto|Database|DataWeave|Date|Datetime|Decimal|Describe\w*Result|DisplayType|Dom|Double|EncodingUtil|EventBus|FeatureManagement|Formula|Http|HttpRequest|HttpResponse|Id|Integer|Iterable|Iterator|JSON|JSONGenerator|JSONParser|JSONToken|Label|Limits|List|Location|Long|Map|Matcher|Math|Messaging|Metadata|Network|Object|OrgLimits|PageReference|Pattern|QueueableContext|Quiddity|RecordTypeInfo|Request|ResetPasswordResult|RestContext|RestRequest|RestResponse|SObject|SObjectAccessDecision|SObjectField|SObjectType|Savepoint|Schema|Search|Security|SelectOption|Set|Site|String|System|Test|Time|TimeZone|Trigger|Type|URL|UserInfo|UUID|Version|XmlStreamReader|XmlStreamWriter|\w*Exception)$/i;
+  /^(?:AccessLevel|AccessType|Address|ApexPages|Approval|Assert|AsyncOptions|Auth|Blob|Boolean|BusinessHours|Cache|Collator|Comparator|ConnectApi|Cookie|Crypto|Database|DataWeave|Date|Datetime|Decimal|Describe\w*Result|DisplayType|Dom|Double|EncodingUtil|EventBus|FeatureManagement|Formula|Http|HttpRequest|HttpResponse|Id|Integer|Iterable|Iterator|JSON|JSONGenerator|JSONParser|JSONToken|Label|Limits|List|Location|LoggingLevel|Long|Map|Matcher|Math|Messaging|Metadata|Network|Object|OrgLimits|Page|PageReference|Pattern|QueueableContext|Quiddity|RecordTypeInfo|Request|ResetPasswordResult|RestContext|RestRequest|RestResponse|RoundingMode|SObject|SObjectAccessDecision|SObjectField|SObjectType|Savepoint|Schema|Search|Security|SelectOption|Set|Site|SoapType|StatusCode|String|System|Test|Time|TimeZone|Trigger|TriggerOperation|Type|URL|UserInfo|UUID|Version|XmlStreamReader|XmlStreamWriter|\w*Exception)$/i;
 /** Methods that every record has. */
 const RECORD_METHOD_RE =
   /^(?:addError|clear|clone|equals|get|getAll|getErrors|getPopulatedFieldsAsMap|getSObject|getSObjects|getSObjectType|hasErrors|hashCode|isClone|isSet|put|putSObject|recalculateFormulas|setOptions|toString)$/i;
@@ -445,9 +445,9 @@ class Joiner {
     if (cls) this.noteContents(name, cls);
   }
 
-  /** Whether a method can read the field without naming the object. */
+  /** Whether a method, getter or setter can read the field without naming the object. */
   private isRead(field: Field): boolean {
-    return this.project.family(field.owner).some((c) => c.methods.some((m) => m.body));
+    return this.project.family(field.owner).some((c) => c.methods.some((m) => m.body) || c.fields.some((f) => f.accessors && c.file.slice(...f.accessors).includes('{')));
   }
 
   private noteContents(name: string, cls: ApexClass): void {

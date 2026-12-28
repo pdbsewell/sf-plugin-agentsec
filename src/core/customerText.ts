@@ -51,10 +51,10 @@ const feedOf = (object: string): string => (/\wfeed$/.test(object) ? 'feeditem' 
 const LONG_TYPES = new Set(['longtextarea', 'html', 'textarea']);
 /** These mark text for or by staff whatever else the name says. */
 const INTERNAL_WORDS = new Set(['internal', 'staff', 'admin', 'canned', 'backoffice']);
-/** Decisions and paperwork that staff write about. */
-const DECISION_WORDS = new Set([
-  'expense', 'timesheet', 'payroll', 'pto', 'performance', 'approval', 'approver', 'resolution', 'closure', 'rejection', 'denial', 'decision',
-]);
+/** Paperwork that employees fill in, so a request or claim about it is theirs too. */
+const EMPLOYEE_WORDS = new Set(['expense', 'timesheet', 'payroll', 'pto', 'performance', 'approval', 'approver', 'leave']);
+/** Decisions that staff explain. */
+const DECISION_WORDS = new Set(['resolution', 'closure', 'rejection', 'denial', 'decision']);
 /** Content that staff publish or set up. */
 const PUBLISHED_WORDS = new Set([
   'template', 'faq', 'faqs', 'announcement', 'broadcast', 'newsletter', 'news', 'banner', 'notice', 'disclaimer', 'boilerplate', 'snippet', 'macro',
@@ -68,10 +68,17 @@ const STAFF_TOPIC_WORDS = new Set(['policy', 'policies', 'article', 'legal', 'te
 const PEOPLE_WORDS = new Set(['customer', 'client', 'guest', 'visitor', 'patient', 'member', 'shopper', 'buyer', 'applicant', 'claimant', 'tenant', 'consumer', 'subscriber']);
 /** What outsiders write about something, even about staff or published content. */
 const OPINION_WORDS = new Set(['feedback', 'review', 'complaint', 'testimonial', 'enquiry', 'inquiry', 'claim', 'dispute', 'rating']);
+/** What outsiders send even about employee paperwork. */
+const REACTION_WORDS = new Set(['feedback', 'complaint', 'appeal', 'testimonial', 'enquiry', 'inquiry', 'dispute']);
+/** What people outside the company submit. As the last word of a name, it outweighs a word for published content or a decision. */
+const SUBMITTED_WORDS = new Set([
+  ...OPINION_WORDS, ...REACTION_WORDS, 'comment', 'request', 'requested', 'desired', 'preferred', 'report', 'booking', 'reservation', 'application', 'registration',
+  'submission', 'nomination', 'entry', 'ticket', 'incident', 'suggestion', 'appointment', 'petition', 'referral',
+]);
 const CONVERSATION_WORDS = new Set(['chat', 'message', 'conversation', 'email', 'transcript', 'sms']);
 const CUSTOMER_WORDS = new Set([
   ...PEOPLE_WORDS, ...OPINION_WORDS, ...CONVERSATION_WORDS, 'comment', 'survey', 'answer', 'response', 'question', 'reason', 'remark', 'opinion',
-  'reply', 'suggestion', 'request', 'application', 'incident', 'ticket', 'case', 'return', 'post',
+  'reply', 'suggestion', 'request', 'application', 'appeal', 'incident', 'ticket', 'case', 'return', 'post',
 ]);
 /** Forms, whose questions and introductions staff write. */
 const FORM_WORDS = new Set(['survey', 'quiz', 'form', 'poll', 'questionnaire', 'assessment']);
@@ -107,8 +114,9 @@ const has = (list: string[], set: Set<string>): boolean => list.some((w) => set.
 function writer(name: string[], isField: boolean): 'staff' | 'mixed' | 'customer' | undefined {
   const last = name.slice(-1);
   const people = has(name, PEOPLE_WORDS);
-  if (has(name, INTERNAL_WORDS) || has(name, DECISION_WORDS) || /\btime off\b|\bleave\b/.test(name.join(' '))) return people ? 'mixed' : 'staff';
-  if (has(name, PUBLISHED_WORDS)) return people || has(last, OPINION_WORDS) || has(last, new Set(['comment'])) ? 'mixed' : 'staff';
+  if (has(name, INTERNAL_WORDS)) return people ? 'mixed' : 'staff';
+  if (has(name, EMPLOYEE_WORDS) || /\btime off\b/.test(name.join(' '))) return people || has(last, REACTION_WORDS) ? 'mixed' : 'staff';
+  if (has(name, DECISION_WORDS) || has(name, PUBLISHED_WORDS)) return people || has(last, SUBMITTED_WORDS) ? 'mixed' : 'staff';
   if (has(name, STAFF_PEOPLE_WORDS)) return people || has(last, isField ? OPINION_WORDS : CUSTOMER_WORDS) ? 'mixed' : 'staff';
   if (has(name, STAFF_TOPIC_WORDS)) return people || has(last, CUSTOMER_WORDS) || has(name, CONVERSATION_WORDS) ? 'mixed' : 'staff';
   return has(name, CUSTOMER_WORDS) ? 'customer' : undefined;
@@ -191,7 +199,10 @@ export class ObjectSchema {
     if (byField === 'mixed') return 'possible';
     if (has(ofField, PEOPLE_WORDS)) return 'customer';
     const byObject = writer(ofObject, false);
-    if (byObject === 'staff') return has(ofField, OPINION_WORDS) ? 'possible' : undefined;
+    if (byObject === 'staff') {
+      const aboutEmployees = has(ofObject, EMPLOYEE_WORDS) || has(ofObject, INTERNAL_WORDS) || /\btime off\b/.test(ofObject.join(' '));
+      return has(ofField.slice(-1), aboutEmployees ? REACTION_WORDS : SUBMITTED_WORDS) || has(ofField, REACTION_WORDS) ? 'possible' : undefined;
+    }
     if (byObject === 'mixed') return 'possible';
     if (byField === 'customer' || byObject === 'customer') return 'customer';
     return type === 'text' || has(ofObject, CATALOGUE_WORDS) ? undefined : 'possible';

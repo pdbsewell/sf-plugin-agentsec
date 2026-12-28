@@ -324,11 +324,13 @@ class ApexTracer {
       for (const t of [target, ...parts.slice(0, -1)]) step({ kind: 'set', target: t.replace(/\+$/, '').trim(), value: parts.at(-1)! });
     };
     const classes: number[] = [];
+    /** Directly in a class. Fields that were joined from other classes stand outside any class. */
+    const isMember = (depth: number): boolean => (classes.at(-1) ?? -1) === depth - 1;
     for (const { text, end, depth } of statementsOf(code)) {
       if (!text) continue;
       while (classes.length > 0 && classes.at(-1)! >= depth) classes.pop();
       if (end === '{' && /\b(?:class|interface|enum)\s+\w+/i.test(text)) classes.push(depth);
-      else if (classes.at(-1) === depth - 1) {
+      else if (isMember(depth)) {
         const field = FIELD_RE.exec(text)?.[1];
         if (field) this.ownFields.add(field.toLowerCase());
         // Between methods, names are fields
@@ -352,6 +354,8 @@ class ApexTracer {
           method = property[1].toLowerCase();
           this.properties.add(method);
           scope = this.locals.push(new Set(['value'])) - 1;
+          // Its setter receives what is assigned to it
+          step({ kind: 'set', target: 'value', value: property[1] });
         }
         continue;
       }
@@ -373,7 +377,7 @@ class ApexTracer {
       }
       const declared = DECLARED_RE.exec(text);
       if (declared) {
-        const isField = classes.at(-1) === depth - 1;
+        const isField = isMember(depth);
         if (!isField) local(declared[2]);
         const [first, ...more] = splitTop(declared[3].replace(new RegExp(GENERIC, 'g'), ''), /,/);
         if (VALUE_TYPE_RE.test(declared[1].trim())) step({ kind: 'run', value: declared[3] });
@@ -389,7 +393,7 @@ class ApexTracer {
       }
       const plain = UNSET_RE.exec(text);
       if (plain && !/^(?:return|throw|insert|update|upsert|delete|undelete|merge|new|else)\b/i.test(text)) {
-        if (classes.at(-1) !== depth - 1) plain[1].split(',').forEach((n) => local(/^\s*(\w+)/.exec(n)![1]));
+        if (!isMember(depth)) plain[1].split(',').forEach((n) => local(/^\s*(\w+)/.exec(n)![1]));
         // `String a, b = text`
         const last = plain[2] === undefined ? undefined : plain[1].split(',').at(-1)!.trim();
         if (last) assignment(last, plain[2]);

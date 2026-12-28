@@ -778,4 +778,27 @@ export const REVIEW: TextCase[] = [
   written('Case', 'Rejection_Reason__c', 'none'),
   written('Case', 'Return_Reason__c', 'high'),
   written('CaseFeed', 'Body', 'medium'),
+  ...[
+    ['static field', 'o.summary = Inbox.LATEST;', `public static String LATEST = ${DESCRIPTION};`],
+    ['static getter', 'o.summary = Inbox.latest;', `public static String latest { get { return ${DESCRIPTION}; } }`],
+    ['getter that keeps its result', 'o.summary = new Inbox().latest;', `public String latest { get { if (latest == null) latest = ${DESCRIPTION}; return latest; } private set; }`],
+    ['getter over a record from the constructor', 'Inbox i = new Inbox(r.recordId); o.summary = i.latest;', 'Case c; public Inbox(Id x) { c = [SELECT Description FROM Case WHERE Id = :x]; } public String latest { get { return c.Description; } }'],
+    ['setter that fills another field', `Inbox i = new Inbox(); i.latest = ${DESCRIPTION}; o.summary = i.kept;`, 'public String kept; public String latest { get; set { kept = value; } }'],
+  ].map(([name, body, members]) => reading(`other class, ${name}`, 'high', body, '', { 'classes/Inbox.cls': `public class Inbox { ${members} }` })),
+  reading('other class, fields without customer text', 'none', 'o.summary = Inbox.GREETING;', '', { 'classes/Inbox.cls': `public class Inbox { public static String LATEST = ${DESCRIPTION}; public static String GREETING = 'Hello'; }` }),
+  reading('setter that fills another field', 'high', `latest = ${DESCRIPTION}; o.summary = kept;`, 'static String kept; static String latest { get; set { kept = value; } }'),
+  reading('setter that receives plain text', 'none', `latest = 'ok'; String other = ${DESCRIPTION}; o.summary = kept;`, 'static String kept; static String latest { get; set { kept = value; } }'),
+  ...['c.Phone = r.recordId;', `c.put('Email', r.recordId);`, 'c.Verified_On__c = System.now(); c.MailingAddress = null;'].map((set) =>
+    doing(`verification that also runs ${set}`, 'high', `Contact c = [SELECT Id FROM Contact WHERE Id = :r.recordId]; ${set} update c;`, { name: 'verify_customer' })
+  ),
+  doing('verification that makes the record with a new email', 'high', 'update new User(Id = r.recordId, Email = r.recordId);', { name: 'verify_new_address' }),
+  written('Fault_System_Report__c', 'Details__c', 'medium'),
+  written('Banner_Request__c', 'Message__c', 'medium'),
+  written('Denial_Appeal__c', 'Body__c', 'medium'),
+  written('Timesheet_Feedback__c', 'Text__c', 'medium'),
+  written('Holiday__c', 'Guest_Requests__c', 'high'),
+  written('Case', 'Resolution_Desired__c', 'medium'),
+  written('Expense_Claim__c', 'Description__c', 'none'),
+  written('Leave_Request__c', 'Reason__c', 'none'),
+  written('Error_Message__c', 'Text__c', 'none'),
 ];
