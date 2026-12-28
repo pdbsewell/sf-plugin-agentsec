@@ -6,6 +6,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { ApexProject, originalNames, type LinkedApex } from '../core/apexCalls.js';
 import { checksInput, recordScope, type OpenQuery } from '../core/apexScope.js';
 import { findAction, type ProgramActionUse, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
 import { findVerifiedIdentity, isLiteral, namesCustomerData, words } from '../core/verifiedIdentity.js';
@@ -49,7 +50,14 @@ export interface TaintEdge {
   trustedInputControlsSelection: boolean;
   /** Every record the class touches belongs to the employee talking to the agent. */
   limitedToSignedInUser: boolean;
+  /** Calls that pass chat input to code that can't be read. */
+  unfollowedCalls: string[];
   line?: number;
+}
+
+/** An action's class together with the methods it calls in other classes. */
+interface LinkedClass extends ParsedApexForTaint {
+  linked: LinkedApex;
 }
 
 const CLASS_RE =
@@ -61,6 +69,7 @@ const DYNAMIC_SOQL_RE = /Database\.(?:query|countQuery|getQueryLocator)(?:WithBi
 const DML_RE =
   /(?:^|[;{}])[ \t]*(insert|update|upsert|delete|undelete|merge)\b(?!\s*\()([ \t]*[A-Za-z_\[\(][^;\n]*)/gim;
 const DB_DML_RE = /Database\.(insert|update|upsert|delete|undelete|merge)(?:Immediate|Async)?\s*\(\s*([^,)\n]+)/gi;
+const APPROVAL_RE = /\bApproval\s*\.\s*(process|lock|unlock)\s*\(/gi;
 const CALLOUT_RE = /new\s+HttpRequest|setEndpoint\s*\(/i;
 const SHARING_RE = /^\s*(?:@\w+(?:\s*\([^)]*\))?\s*)*(?:global|public|private)?\s*(?:with sharing|without sharing|inherited sharing)/im;
 const IDENTITY_INPUT_RE =
@@ -117,21 +126,16 @@ function assemblesSoql(text: string, fileLabel: string): boolean {
   return [...findings, ...waived].some((f) => f.ruleId === 'AXJ-D3');
 }
 
-export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): ParsedApexForTaint {
-  const noComments = stripComments(text);
-  const plain = maskStrings(noComments);
-  const cm = CLASS_RE.exec(plain);
-  const invocableMethods = [...plain.matchAll(INVOCABLE_METHOD_RE)].map((m) => m[1]);
-  const invocableVariables = [...plain.matchAll(INVOCABLE_VAR_RE)].map((m) => m[1]);
-  const invocableVariablesUsed = invocableVariables.filter((v) => nameUsedOutsideDeclarations(plain, v));
+/** What the code reads and changes, and which invocable variables it uses for that. */
+function recordFacts(
+  code: string,
+  invocableVariables: string[]
+): Pick<ParsedApexForTaint, 'invocableVariablesUsed' | 'soqlObjects' | 'dml' | 'whereBindings' | 'dynamicSoql'> {
+  const plain = maskStrings(code);
   const dynamicSoql = DYNAMIC_SOQL_RE.test(plain);
-  const soqlText = extractSoqlSegments(noComments, plain, dynamicSoql).join('\n');
-  const soqlObjects = [...new Set([...soqlText.matchAll(/FROM\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]))].sort();
-  const dml = [
-    ...new Set(
-      collectApexDmlOperations(plain).map((op) => `${op.verb} ${op.operand.split(',')[0].trim()}`.trim())
-    ),
-  ].sort();
+  const soqlText = extractSoqlSegments(code, plain, dynamicSoql).join('\n');
+  const changes = collectApexDmlOperations(plain).map((op) => `${op.verb} ${op.operand.split(',')[0].trim()}`.trim());
+  const approvals = [...plain.matchAll(APPROVAL_RE)].map((m) => `Approval.${m[1].toLowerCase()}`);
   const whereSeen = new Set<string>();
   const whereBindings: Array<{ field: string; value: string }> = [];
   for (const m of soqlText.matchAll(WHERE_BIND_RE)) {
@@ -142,16 +146,27 @@ export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): Par
     }
   }
   return {
-    file: fileLabel,
-    className: cm ? cm[1] : path.basename(fileLabel, '.cls'),
-    invocableMethods,
-    invocableVariables,
-    invocableVariablesUsed,
-    soqlObjects,
-    dml,
+    invocableVariablesUsed: invocableVariables.filter((v) => nameUsedOutsideDeclarations(plain, v)),
+    soqlObjects: [...new Set([...soqlText.matchAll(/FROM\s+([A-Za-z_][A-Za-z0-9_]*)/gi)].map((m) => m[1]))].sort(),
+    dml: [...new Set([...changes, ...approvals])].sort(),
     whereBindings,
     dynamicSoql,
-    assembledSoql: dynamicSoql && assemblesSoql(text, fileLabel),
+  };
+}
+
+export function parseApexTextForTaint(text: string, fileLabel = '<memory>'): ParsedApexForTaint {
+  const noComments = stripComments(text);
+  const plain = maskStrings(noComments);
+  const cm = CLASS_RE.exec(plain);
+  const invocableVariables = [...plain.matchAll(INVOCABLE_VAR_RE)].map((m) => m[1]);
+  const facts = recordFacts(noComments, invocableVariables);
+  return {
+    file: fileLabel,
+    className: cm ? cm[1] : path.basename(fileLabel, '.cls'),
+    invocableMethods: [...plain.matchAll(INVOCABLE_METHOD_RE)].map((m) => m[1]),
+    invocableVariables,
+    ...facts,
+    assembledSoql: facts.dynamicSoql && assemblesSoql(text, fileLabel),
     callout: CALLOUT_RE.test(plain),
     withSharing: SHARING_RE.test(plain),
     code: noComments,
@@ -250,12 +265,24 @@ export function analyzeTaint(
   for (const [k, v] of Object.entries(apexClasses)) {
     apexByLower.set(k.toLowerCase(), v);
   }
-  const apexOf = (cls: string): ParsedApexForTaint | undefined => apexClasses[cls] ?? apexByLower.get(cls.toLowerCase());
+  const project = new ApexProject(Object.values(apexClasses).map((c) => c.code));
+  const linkedClasses = new Map<ParsedApexForTaint, LinkedClass>();
+  const apexOf = (cls: string): LinkedClass | undefined => {
+    const own = apexClasses[cls] ?? apexByLower.get(cls.toLowerCase());
+    if (!own) return undefined;
+    let found = linkedClasses.get(own);
+    if (!found) {
+      const linked = project.link(own.className, own.code);
+      found = { ...own, ...recordFacts(originalNames(linked.code), own.invocableVariables), linked };
+      linkedClasses.set(own, found);
+    }
+    return found;
+  };
   const identity = findVerifiedIdentity(program, (definition, input) => {
     const apex = definition.type === 'apex' ? apexOf(definition.target) : undefined;
     if (!apex) return true;
     const names = apex.invocableVariables.filter((v) => words(v).join() === words(input).join());
-    return names.length === 0 || names.some((v) => checksInput(apex.code, v));
+    return names.length === 0 || names.some((v) => checksInput(apex.linked.own, v));
   });
   const slots = resolveTaintSlots(program, identity.variables);
 
@@ -327,6 +354,7 @@ export function analyzeTaint(
       actionHasLinkedPrincipal: false,
       trustedInputControlsSelection: false,
       limitedToSignedInUser: false,
+      unfollowedCalls: [],
       line: slot.line,
     });
   }
@@ -334,6 +362,7 @@ export function analyzeTaint(
   const actionAnyTrusted: Record<string, boolean> = {};
   const actionTrustedControls: Record<string, boolean> = {};
   const actionLimitedToUser: Record<string, boolean> = {};
+  const actionUnfollowed: Record<string, string[]> = {};
   const employeeAgent = program.agentType?.toLowerCase() === 'agentforceemployeeagent';
   for (const e of edges) {
     actionAnyTrusted[e.scope] ??= false;
@@ -347,16 +376,20 @@ export function analyzeTaint(
     const apex = apexOf(inputs[0].targetClass);
     if (!apex) continue;
     const trustedVariables = inputs.filter((e) => e.trusted === true).flatMap((e) => apexVariablesFor(apex, e.arg));
-    if (actionTrustedControls[scope]) {
-      actionTrustedControls[scope] = recordScope(apex.code, trustedVariables, employeeAgent).limited;
+    const reach = recordScope(apex.linked, trustedVariables, employeeAgent);
+    actionUnfollowed[scope] = reach.unfollowed;
+    if (actionTrustedControls[scope]) actionTrustedControls[scope] = reach.limited;
+    for (const { label } of apex.linked.handOffs) {
+      gaps.push({ layer: 'taint', reason: `Apex class '${apex.className}' calls '${label}', which could not be followed, so its queries and changes were not checked` });
     }
     // In a service agent every customer runs as the same agent user, so UserInfo says nothing about the caller.
-    actionLimitedToUser[scope] = employeeAgent && recordScope(apex.code, [], true).limited;
+    actionLimitedToUser[scope] = employeeAgent && recordScope(apex.linked, [], true).limited;
   }
   for (const e of edges) {
     e.actionHasLinkedPrincipal = actionAnyTrusted[e.scope] ?? false;
     e.trustedInputControlsSelection = actionTrustedControls[e.scope] ?? false;
     e.limitedToSignedInUser = actionLimitedToUser[e.scope] ?? false;
+    e.unfollowedCalls = actionUnfollowed[e.scope] ?? [];
   }
 
   const findings: Finding[] = [];
@@ -432,7 +465,8 @@ export function analyzeTaint(
     const chainFor = (list: TaintEdge[]): string =>
       `action ${e.action} (${list.map((x) => `${x.arg}: ${x.source}`).join('; ')}, UNTRUSTED) -> class ${e.targetClass || '?'}` +
       (e.soqlObjects.length ? ` -> SOQL over ${e.soqlObjects.join(', ')}` : '') +
-      (e.dml.length ? ` -> DML ${e.dml.join(', ')}` : '');
+      (e.dml.length ? ` -> DML ${e.dml.join(', ')}` : '') +
+      (e.unfollowedCalls.length ? ` -> calls that could not be followed: ${e.unfollowedCalls.join(', ')}` : '');
     const chain = chainFor(group);
     const metadataFor = (list: TaintEdge[]): Finding['metadata'] => ({
       action: e.action,
@@ -442,6 +476,8 @@ export function analyzeTaint(
     });
     const common = { layer: 'taint' as const, location: locationOf(e), file: program.file, line: e.line };
     const touchesRecords = e.soqlObjects.length > 0 || e.dml.length > 0;
+    const definition = findAction(program, e.action, scope.split('::', 1)[0]);
+    const target = definition?.type === 'use' ? (findAction(program, definition.target, definition.owner) ?? definition) : definition;
     // The identity check itself has no verified customer yet. SBC-005 judges it instead.
     const needsCaller = !identityChecks.has(scope);
     const callerLimits = e.trustedInputControlsSelection || e.limitedToSignedInUser;
@@ -468,6 +504,22 @@ export function analyzeTaint(
           metadata: metadataFor(group),
         });
       }
+    }
+
+    // Nothing shows that records are read or changed, but nothing rules it out either. A check of a code
+    // or PIN has to pass it on, so there the gap is enough.
+    const verifies = identity.actions.some((c) => `${c.owner}::${c.name}` === scope);
+    if (!touchesRecords && e.unfollowedCalls.length > 0 && !verifies) {
+      const calls = e.unfollowedCalls.join(', ');
+      findings.push({
+        ruleId: e.actionHasLinkedPrincipal ? 'SBC-001b' : 'SBC-001',
+        ...common,
+        severity: target && actionRisk(target, false) === 'mutating' ? 'high' : 'medium',
+        title: `Chat input ${inputs} is passed to code that could not be checked`,
+        evidence: `${chain} — the records that this code reads or changes are unknown`,
+        remediation: `Add the source of ${calls} to the project and run the check again, or limit the records in ${e.targetClass} before the call.`,
+        metadata: { ...metadataFor(group), unfollowedCalls: e.unfollowedCalls },
+      });
     }
 
     if (e.dml.length > 0 && needsCaller) {
@@ -524,7 +576,7 @@ export function analyzeTaint(
     if (!e || !apex || untrustedByScope.has(scope) || identityChecks.has(scope) || e.trustedInputControlsSelection || e.limitedToSignedInUser) continue;
     if (inputs.some((x) => x.trustedDeclaredNotUsed)) continue; // SBC-004 already says so
     const trustedVariables = inputs.filter((x) => x.trusted === true).flatMap((x) => apexVariablesFor(apex, x.arg));
-    if (!recordScope(apex.code, trustedVariables, employeeAgent).open) continue;
+    if (!recordScope(apex.linked, trustedVariables, employeeAgent).open) continue;
     findings.push({
       ruleId: 'SBC-001b',
       layer: 'taint',
@@ -561,9 +613,9 @@ export function analyzeTaint(
   }
 
   // NOP-001: record-touching action with no linked input at all (if not already SBC-001)
-  const reportOpen = (scope: string, action: string, targetClass: string, apex: ParsedApexForTaint | undefined, always: boolean): void => {
+  const reportOpen = (scope: string, action: string, targetClass: string, apex: LinkedClass | undefined, always: boolean): void => {
     // In a service agent, an unfiltered query on customer data answers anyone with everyone's records.
-    const exposed = employeeAgent || !apex ? undefined : recordScope(apex.code, [], false).openQueries.find(readsEveryCustomer);
+    const exposed = employeeAgent || !apex ? undefined : recordScope(apex.linked, [], false).openQueries.find(readsEveryCustomer);
     if (!always && !exposed) return;
     findings.push({
       ruleId: 'NOP-001',
@@ -597,7 +649,7 @@ export function analyzeTaint(
     const apex = definition?.type === 'apex' ? apexOf(definition.target) : undefined;
     if (reported.has(scope) || !definition || !apex || (apex.soqlObjects.length === 0 && apex.dml.length === 0)) continue;
     reported.add(scope);
-    if (employeeAgent && recordScope(apex.code, [], true).limited) continue;
+    if (employeeAgent && recordScope(apex.linked, [], true).limited) continue;
     reportOpen(scope, use.action, definition.target, apex, Object.keys(definition.inputsDef ?? {}).length > 0);
   }
 

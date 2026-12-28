@@ -2,9 +2,11 @@
  * Checks whether an Apex class only reads and changes records that belong to one person: the trusted
  * customer ID an agent passes in, or the signed-in user.
  *
- * It clears a class only when every query and change can be shown to be limited. Code it can't
- * follow, such as another class or an unusual filter, counts as not limited.
+ * It clears a class only when every query and change can be shown to be limited, including those in
+ * the methods it calls in other classes (see apexCalls.ts). Code it can't follow counts as not limited.
  */
+
+import { OWN_END, OWN_START, type LinkedApex } from './apexCalls.js';
 
 const SIGNED_IN_USER_RE = /^UserInfo\s*\.\s*getUser(?:Id|Email|Name)\s*\(\s*\)$/i;
 const IGNORED_STATEMENT_RE = /@InvocableVariable|\bSystem\s*\.\s*debug\s*\(/i;
@@ -48,10 +50,12 @@ export interface RecordScope {
   open: boolean;
   /** Queries on business data that are not limited. */
   openQueries: OpenQuery[];
+  /** Calls that can't be followed and receive a value from the chat. */
+  unfollowed: string[];
 }
 
 /** End of the bracketed or quoted section that starts at `open`, exclusive. */
-function endOf(text: string, open: number): number {
+export function endOf(text: string, open: number): number {
   let depth = 0;
   let quoted = false;
   for (let i = open; i < text.length; i++) {
@@ -67,7 +71,7 @@ function endOf(text: string, open: number): number {
 }
 
 /** Splits on a separator outside brackets and quotes. */
-function splitTop(text: string, separator: RegExp): string[] {
+export function splitTop(text: string, separator: RegExp): string[] {
   const out: string[] = [];
   let from = 0;
   let i = 0;
@@ -92,9 +96,12 @@ function splitTop(text: string, separator: RegExp): string[] {
   return [...out, text.slice(from)];
 }
 
+/** `<Id, List<Order>>`, up to four levels deep. Stops at the matching bracket. */
+export const GENERIC = Array.from({ length: 3 }).reduce<string>((inner) => String.raw`<(?:[\w\s.,]|${inner})*>`, String.raw`<[\w\s.,]*>`);
+
 /** Arguments of a call whose opening bracket is at `open`. Commas inside `Map<Id, String>` don't split. */
-function argumentsAt(text: string, open: number): string[] {
-  const inside = text.slice(open + 1, endOf(text, open) - 1).replace(/<[\w\s.,<>]*>/g, (g) => g.replace(/,/g, ' '));
+export function argumentsAt(text: string, open: number): string[] {
+  const inside = text.slice(open + 1, endOf(text, open) - 1).replace(new RegExp(GENERIC, 'g'), (g) => g.replace(/,/g, ' '));
   return splitTop(inside, /,/).map((a) => a.trim());
 }
 
@@ -235,15 +242,23 @@ const ASSIGNMENT_RE =
   /^(?:(?:public|private|global|protected|static|final|transient)\s+)*(?:[A-Za-z_][\w.]*(?:\s*<[^=;()]*>)?(?:\s*\[\s*\])?\s+)?(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]*)$/i;
 const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s*:\s*([\s\S]*)\)$/i;
 
-export function recordScope(code: string, trusted: string[], signedInUser: boolean): RecordScope {
+/** Marks a value that the action's class read back from an object of another class. It is never trusted. */
+const READ_BACK = 'readBack_zz0_';
+/** Marks any other value that the action's class works out from a member of something. */
+const IN_ACTION = 'inAction_zz0_';
+const withoutMark = (value: string): string => {
+  const mark = [READ_BACK, IN_ACTION].find((m) => value.startsWith(`${m}(`));
+  return mark ? value.slice(mark.length + 1, -1) : value;
+};
+
+/** A variable, or an element of a collection, as the name of the variable. */
+const variableIn = (expression: string): string | undefined =>
+  /^([A-Za-z_]\w*)(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone)\s*\(\s*\)|\s*\.\s*get\s*\([^()]*\))*$/.exec(withoutMark(expression))?.[1].toLowerCase();
+
+export function recordScope({ code, requests, inputs, variables, contents, handOffs }: LinkedApex, trusted: string[], signedInUser: boolean): RecordScope {
   const { statements, queries } = extractQueries(code);
   const names = new Set(trusted.map((t) => t.toLowerCase()));
 
-  // Variables that hold an action request, so `r.contactId` is an input but `order.ContactId` is a field.
-  const classes = [...code.matchAll(/\bclass\s+([A-Za-z_]\w*)/gi)].map((m) => m[1]);
-  const requests = new Set(
-    [...code.matchAll(new RegExp(`\\b(?:${classes.join('|') || '$^'})\\b\\s*>?\\s*(?:\\[\\s*\\])?\\s+([A-Za-z_]\\w*)`, 'gi'))].map((m) => m[1].toLowerCase())
-  );
   const methods: Method[] = statements.flatMap((s, at) => {
     const m = s.end === '{' && !/^(?:return|new|else|throw)\b/i.test(s.text) ? DECLARATION_RE.exec(s.text) : null;
     if (!m) return [];
@@ -259,27 +274,83 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
   };
   const returned = new Map<string, string[]>();
   const inserted = new Set<string>();
-  const changed: Array<{ operand: string }> = [];
+  const changed: Array<{ operand: string; byId?: boolean }> = [];
+  /** Items added to each collection, and the variables that name the same object as another. */
+  const items = new Map<string, string[]>();
+  const sameObject: Array<[string, string]> = [];
   let inserts = false;
+  /** Statements with the filters of their queries, which can call methods too. */
+  const texts = statements.map((s, at) => [s.text, ...queries.filter((q) => q.at === at).map((q) => q.where)].join(' '));
+  /**
+   * Fields of other classes that hold more than a constant. The action can change what such an object holds in
+   * too many ways to follow, so a value it reads back from one is not trusted. The object's own methods can use it.
+   */
+  const filled = new Set<string>();
+  for (const { text } of statements) {
+    const set = /(?:^|\s)(\w+_zz\d+c_)\s*(\.|\[|\+?=(?!=))\s*([\s\S]*)$/i.exec(text);
+    const constant = set?.[2] === '=' && !/[A-Za-z_]/.test(set[3].replace(/'(?:\\.|[^'\\])*'|\bnew\s+[\w.]+(?:\s*<[\w\s.,<>]*>)?|\b(?:null|true|false)\b/gi, ''));
+    if (set && !constant) filled.add(set[1].toLowerCase());
+    // Another name for the field, or a method it is passed to, can fill it as well
+    for (const [, field] of text.matchAll(/[(,=]\s*(\w+_zz\d+c_)\s*(?=[,)]|$)/gi)) filled.add(field.toLowerCase());
+  }
+  const ownStart = methods.find((m) => m.name === OWN_START)?.at ?? 0;
+  const ownEnd = methods.find((m) => m.name === OWN_END)?.at ?? statements.length;
+  /** Methods of other classes that use such a field, directly or through another method. */
+  const users = new Set<string>();
+  const readsField = (text: string): boolean =>
+    (text.match(/\w+_zz\d+(?:c_(?!\w)|_(?=\s*\())/g) ?? []).some((n) => filled.has(n.toLowerCase()) || users.has(n.toLowerCase()));
+  const bodies = methods.map((m, i) => ({ name: m.name, text: texts.slice(m.at + 1, methods[i + 1]?.at).join('\n') }));
+  for (let size = -1; size !== users.size; ) {
+    size = users.size;
+    for (const { name, text } of bodies) if (!users.has(name) && readsField(text)) users.add(name);
+  }
+  const mark = (value: string, at: number): string => {
+    if (at <= ownStart || at >= ownEnd) return value;
+    if (readsField(value)) return `${READ_BACK}(${value.trim()})`;
+    return value.includes('.') ? `${IN_ACTION}(${value.trim()})` : value;
+  };
+
   statements.forEach((s, at) => {
     const body = s.text;
     const assigned = ASSIGNMENT_RE.exec(body);
-    if (assigned) give(assigned[1], assigned[2]);
+    if (assigned) {
+      // `String a = 'x', b = r.orderNumber`
+      const [first, ...others] = splitTop(assigned[2], /,/);
+      give(assigned[1], mark(first, at));
+      for (const other of others) {
+        const m = /^\s*([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(other);
+        if (m) give(m[1], mark(m[2], at));
+      }
+    }
+    // `text += r.orderNumber` or `list[0] = r.orderNumber`
+    const part = /^([A-Za-z_]\w*)\s*(?:\+=|\[[^\]]*\]\s*=(?!=))\s*([\s\S]+)$/.exec(body);
+    if (part) give(part[1], mark(/\+=/.test(body.slice(0, body.length - part[2].length)) ? `${part[1]} + ${part[2]}` : part[2], at));
     const loop = LOOP_RE.exec(s.text);
-    if (loop) give(loop[1], loop[2]);
-    const added = /^([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put)\s*(?=\()/i.exec(body);
-    if (added) give(added[1], argumentsAt(body, added[0].length).at(-1) ?? '');
+    if (loop) give(loop[1], mark(loop[2], at));
+    const added = /^([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put|set)\s*(?=\()/i.exec(body);
+    if (added) {
+      const item = mark(argumentsAt(body, added[0].length).at(-1) ?? '', at);
+      give(added[1], item);
+      items.set(added[1].toLowerCase(), [...(items.get(added[1].toLowerCase()) ?? []), item]);
+    }
     for (const method of methods) {
       if (method.at === at) continue;
-      for (const call of s.text.matchAll(new RegExp(`\\b${method.name}\\s*(?=\\()`, 'gi'))) {
-        argumentsAt(s.text, call.index + call[0].length).forEach((a, i) => {
-          if (method.parameters[i]) give(method.parameters[i], a);
+      for (const call of texts[at].matchAll(new RegExp(`\\b${method.name}\\s*(?=\\()`, 'gi'))) {
+        argumentsAt(texts[at], call.index + call[0].length).forEach((a, i) => {
+          if (!method.parameters[i]) return;
+          give(method.parameters[i], mark(a, at));
+          if (/^[A-Za-z_]\w*$/.test(a)) sameObject.push([method.parameters[i], a.toLowerCase()]);
         });
       }
     }
     const result = /^return\s+([\s\S]+)$/i.exec(body);
     const owner = methods.filter((m) => m.at < at).at(-1);
-    if (result && owner) returned.set(owner.name, [...(returned.get(owner.name) ?? []), result[1].trim()]);
+    if (result && owner) returned.set(owner.name, [...(returned.get(owner.name) ?? []), mark(result[1].trim(), at)]);
+
+    // Approving, rejecting, submitting and locking a record change it
+    for (const approval of body.matchAll(/\bApproval\s*\.\s*(?:process|lock|unlock)\s*(?=\()/gi)) {
+      changed.push({ operand: mark(argumentsAt(body, approval.index + approval[0].length)[0] ?? '', at), byId: true });
+    }
 
     const plain = /^(insert|update|upsert|delete|undelete|merge)\s+(?![=.])([\s\S]+)$/i.exec(body);
     const viaDatabase = /\bDatabase\s*\.\s*(insert|update|upsert|delete|undelete|merge)\w*\s*(?=\()/i.exec(s.text);
@@ -294,14 +365,59 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
     } else {
       // Without an Id or key field, an upsert of a new record only creates it.
       if (plain && verb === 'upsert') inserted.add(operand.toLowerCase());
-      changed.push({ operand });
+      changed.push({ operand: mark(operand, at) });
     }
   });
   // `record.Id = value` picks which record a later change hits.
   const setIds = new Map<string, string[]>();
+  const setFields = new Map<string, string[]>();
+  const record = (map: Map<string, string[]>, key: string, value: string): void => {
+    map.set(key.toLowerCase(), [...(map.get(key.toLowerCase()) ?? []), value]);
+  };
+  for (const [at, { text }] of statements.entries()) {
+    const m = /^([A-Za-z_]\w*)(?:\s*\[[^\]]*\])?\s*\.\s*([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(text);
+    if (m) record(setFields, `${m[1]}.${m[2]}`, mark(m[3].trim(), at));
+    if (m && /^Id$/i.test(m[2])) record(setIds, m[1], mark(m[3], at));
+    const nested = /^([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put|set)\s*(?=\()/i.exec(text);
+    if (nested) record(setFields, `${nested[1]}.${nested[2]}`, mark(argumentsAt(text, nested[0].length).at(-1) ?? '', at));
+    const chosen = /^([A-Za-z_]\w*)\s*\.\s*(?:setWorkitemId|setObjectId)\s*(?=\()/i.exec(text);
+    if (chosen) record(setIds, chosen[1], mark(argumentsAt(text, chosen[0].length)[0] ?? '', at));
+  }
+  // `other.who = x` also sets the field that the methods of the class read as `who`. There are too many ways
+  // to write a field from outside to follow them all, so such a value is never trusted.
+  const shared = new Set([...contents.values()].flat());
   for (const { text } of statements) {
-    const m = /^([A-Za-z_]\w*)(?:\s*\[[^\]]*\])?\s*\.\s*Id\s*=(?!=)\s*([\s\S]+)$/i.exec(text);
-    if (m) setIds.set(m[1].toLowerCase(), [...(setIds.get(m[1].toLowerCase()) ?? []), m[2]]);
+    const set = /^([A-Za-z_]\w*)([\s\S]*?)\.\s*([A-Za-z_]\w*)\s*(?:\+?=(?!=)\s*([\s\S]+)|\.\s*(?:add|addAll|put|set)\s*(\([\s\S]*))$/i.exec(text);
+    if (!set || !shared.has(set[3].toLowerCase())) continue;
+    const [, root, between, field, value, call] = set;
+    // A plain `order.who = x` on a record or another class is a different field
+    const direct = /^\s*(?:\[[^\]]*\]\s*)?$/.test(between);
+    if (direct && variables.has(root.toLowerCase()) && !contents.get(root.toLowerCase())?.includes(field.toLowerCase())) continue;
+    give(field, `argument_zz0_(${value ?? argumentsAt(call, 0).at(-1) ?? ''})`);
+  }
+  // What a method does to a collection or record it is given also happens to the caller's variable.
+  const addedTo = new Map(items);
+  for (let passes = 0, changes = true; changes && passes < 50; passes++) {
+    changes = false;
+    const pass = (map: Map<string, string[]>, from: string, to: string, also?: (value: string) => void): void => {
+      for (const value of map.get(from) ?? []) {
+        if (map.get(to)?.includes(value)) continue;
+        record(map, to, value);
+        also?.(value);
+        changes = true;
+      }
+    };
+    for (const [inner, outer] of sameObject) pass(addedTo, inner, outer, (value) => give(outer, value));
+    for (const [name, given] of values) {
+      for (const outer of new Set(given.map((v) => variableIn(v)))) {
+        if (!outer || outer === name) continue;
+        pass(setIds, name, outer);
+        if (given.some((v) => withoutMark(v.trim()).toLowerCase() === outer)) pass(addedTo, name, outer, (value) => give(outer, value));
+        for (const key of [...setFields.keys()]) {
+          if (key.startsWith(`${name}.`)) pass(setFields, key, `${outer}.${key.slice(name.length + 1)}`);
+        }
+      }
+    }
   }
 
   const identities = new Set<string>();
@@ -310,6 +426,7 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
 
   const unwrap = (expression: string): string => {
     let e = expression.trim();
+    if (e.startsWith(`${IN_ACTION}(`)) e = withoutMark(e);
     for (let before = ''; before !== e; ) {
       before = e;
       e = e.replace(/^\(\s*[A-Za-z_][\w.]*(?:<[\w\s.,<>]*>)?\s*\)\s*(?=[A-Za-z_])/, '');
@@ -327,26 +444,77 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
   };
   const isNothing = (e: string): boolean => /^(?:null|'')$/i.test(e) || collection(e)?.length === 0;
 
+  /** Whether the expression being checked is in the action's own class. */
+  let inAction = false;
+  const during = (own: boolean, test: () => boolean): boolean => {
+    const before = inAction;
+    inAction = own;
+    const result = test();
+    inAction = before;
+    return result;
+  };
+
+  /** Whether everything a method returns passes the check. A recursive call adds nothing new. */
+  const checking = new Set<string>();
+  const returnsOnly = (method: string, kind: 'identity' | 'owned', test: (value: string) => boolean): boolean => {
+    const key = `${kind}:${method}`;
+    if (checking.has(key)) return true;
+    const results = (returned.get(method) ?? []).filter((r) => !isNothing(unwrap(r)));
+    checking.add(key);
+    const passed = results.length > 0 && during(false, () => results.every(test));
+    checking.delete(key);
+    return passed;
+  };
+
+  /**
+   * Whether a field of a request, or of an object that passes its values on, always holds the ID. The action's
+   * class can overwrite a field of an object it made in too many ways to follow, so there only a request counts.
+   */
+  const resolving = new Set<string>();
+  const fieldIsIdentity = (variable: string, field: string): boolean => {
+    const key = `${variable}.${field}`;
+    if (resolving.has(key)) return true;
+    resolving.add(key);
+    const set = setFields.get(key) ?? [];
+    const given = (values.get(variable) ?? []).filter((v) => !isNothing(unwrap(v)));
+    const result =
+      set.every(isIdentity) &&
+      (inputs.has(variable) ? requests.has(variable) && names.has(field) : given.length > 0) &&
+      given.every((v) => {
+        const e = unwrap(v);
+        const outer = variableIn(e);
+        if (outer) return fieldIsIdentity(outer, field);
+        return !inAction && /^new\s+[A-Za-z_][\w.]*\s*\(\s*\)$/i.test(e) && set.length > 0;
+      });
+    resolving.delete(key);
+    return result;
+  };
+
   const isIdentity = (expression: string): boolean => {
+    if (expression.startsWith(`${IN_ACTION}(`)) return during(true, () => isIdentity(withoutMark(expression)));
     const e = unwrap(expression);
     if (signedInUser && SIGNED_IN_USER_RE.test(e)) return true;
     if (/^[A-Za-z_]\w*$/.test(e)) return identities.has(e.toLowerCase());
     const input = /^([A-Za-z_]\w*)\s*(?:\[\s*\w+\s*\]|\.\s*get\s*\(\s*\w+\s*\))?\s*\.\s*([A-Za-z_]\w*)$/.exec(e);
-    if (input && requests.has(input[1].toLowerCase()) && names.has(input[2].toLowerCase())) return true;
-    const items = collection(e);
-    if (items && items.length > 0) return items.every(isIdentity);
+    if (input && fieldIsIdentity(input[1].toLowerCase(), input[2].toLowerCase())) return true;
+    const called = /^([A-Za-z_]\w*)\s*(?=\()/.exec(e);
+    if (called && endOf(e, called[0].length) === e.length) return returnsOnly(called[1].toLowerCase(), 'identity', isIdentity);
+    const parts = collection(e);
+    if (parts && parts.length > 0) return parts.every(isIdentity);
     return OWN_FIELD_RE.test(e) && isOwned(e.replace(OWN_FIELD_RE, ''));
   };
   function isOwned(expression: string): boolean {
+    if (expression.startsWith(`${IN_ACTION}(`)) return during(true, () => isOwned(withoutMark(expression)));
     const e = unwrap(expression)
       .replace(/(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone|keySet)\s*\([^()]*\)|\s*\.\s*get\s*\([^()]*(?:\([^()]*\))?[^()]*\))+$/i, '');
     if (/^[A-Za-z_]\w*$/.test(e)) return owned.has(e.toLowerCase()) || limited.has(e);
-    const items = collection(e);
-    if (items && items.length > 0) return items.every(isOwned);
+    const parts = collection(e);
+    if (parts && parts.length > 0) return parts.every(isOwned);
     const [, choices] = splitTop(e, /\?/);
     if (choices) {
       const options = splitTop(choices, /:/).map((o) => o.trim());
-      return options.some(isOwned) && options.every((o) => isNothing(o) || isOwned(o));
+      const real = options.filter((o) => !isNothing(o));
+      return real.length > 0 && real.every(isOwned);
     }
     const made = /^new\s+[A-Za-z_]\w*\s*(?=\()/i.exec(e);
     if (made) {
@@ -354,32 +522,50 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
       return id !== undefined && isIdentity(id);
     }
     const call = /(?:^|\.)\s*([A-Za-z_]\w*)\s*(?=\()/.exec(e);
-    const results = call ? returned.get(call[1].toLowerCase()) : undefined;
-    return Boolean(results?.length) && results!.every((r) => isNothing(r) || isOwned(r)) && results!.some(isOwned);
+    return Boolean(call) && returnsOnly(call![1].toLowerCase(), 'owned', isOwned);
   }
 
   /** A condition limits the rows when no row of someone else's can match it. */
-  const limits = (condition: string): boolean => {
+  const limits = (condition: string, at: number): boolean => {
     const c = condition.trim();
-    if (c.startsWith('(') && endOf(c, 0) === c.length) return limits(c.slice(1, -1));
+    if (c.startsWith('(') && endOf(c, 0) === c.length) return limits(c.slice(1, -1), at);
     const either = splitTop(c, /\bor\b/);
-    if (either.length > 1) return either.every(limits);
+    if (either.length > 1) return either.every((e) => limits(e, at));
     const all = splitTop(c, /\band\b/);
-    if (all.length > 1) return all.some(limits);
+    if (all.length > 1) return all.some((e) => limits(e, at));
     const nested = /^[\w.]+\s+in\s*\(\s*(select\b[\s\S]*)\)$/i.exec(c);
-    if (nested) return limits(readSoql(nested[1]).where);
+    if (nested) return limits(readSoql(nested[1]).where, at);
     const bound = /^([\w.]+)\s*(?:=|\bin\b)\s*:\s*([\s\S]+)$/i.exec(c);
-    return Boolean(bound && (isIdentity(bound[2]) || (/^\w+\s*(?:=|in)/i.test(c) && isOwned(bound[2]))));
+    if (!bound) return false;
+    const value = mark(bound[2], at);
+    return isIdentity(value) || (/^\w+\s*(?:=|in)/i.test(c) && isOwned(value));
   };
 
+  const following = new Set<string>();
   /** `if (order.ContactId != r.contactId) throw ...`, before anything else uses the record. */
-  const checkedAfterwards = (q: Query): boolean => {
-    const holder = new RegExp(`(?:^|\\s)([A-Za-z_]\\w*)\\s*(?:=|:)\\s*${q.token}\\b`).exec(statements[q.at].text)?.[1];
+  const checkedAfterwards = (q: { token: string; at: number }): boolean => {
+    /** The check can also be where the method that returns the record was called, if only one place calls it. */
+    const checkedByCaller = (at: number): boolean => {
+      const method = methods.filter((m) => m.at < at).at(-1);
+      if (!method) return false;
+      const call = new RegExp(`\\b${method.name}\\s*(?=\\()`, 'gi');
+      const from = statements.flatMap((_, i) => (methods.some((m) => m.at === i) ? [] : [...texts[i].matchAll(call)].map(() => i)));
+      return from.length === 1 && from[0] !== at && !following.has(method.name) && follow(method.name, from[0]);
+    };
+    const follow = (name: string, at: number): boolean => {
+      following.add(name);
+      const checked = checkedAfterwards({ token: name, at });
+      following.delete(name);
+      return checked;
+    };
+    if (new RegExp(`^return\\s+${q.token}\\b(?:\\s*\\([\\s\\S]*\\))?$`, 'i').test(statements[q.at].text)) return checkedByCaller(q.at);
+    const holder = new RegExp(`(?:^|\\s)([A-Za-z_]\\w*)\\s*(?:=|:)\\s*${q.token}\\b`, 'i').exec(statements[q.at].text)?.[1];
     if (!holder || (values.get(holder.toLowerCase())?.length ?? 0) !== 1) return false;
     const uses = new RegExp(`\\b${holder}\\b`, 'i');
     for (let i = q.at + 1; i < statements.length; i++) {
       const { text, end, depth } = statements[i];
       if (depth < statements[q.at].depth) return false;
+      if (new RegExp(`^return\\s+(?:${holder}\\s*\\.\\s*isEmpty\\(\\s*\\)\\s*\\?\\s*null\\s*:\\s*)?${holder}(?:\\s*\\[\\s*0\\s*\\])?$`, 'i').test(text)) return depth === statements[q.at].depth && checkedByCaller(i);
       const m = /^if\s*(?=\()/i.exec(text);
       if (!m) {
         if (uses.test(text)) return false;
@@ -400,28 +586,90 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
       const differs = splitTop(condition, /\|\|/).some((part) => {
         const [left, right, more] = splitTop(part, /!==?/).map((p) => p.trim());
         if (!right || more) return false;
-        return (field.test(left) && isIdentity(right)) || (field.test(right) && isIdentity(left));
+        return (field.test(left) && isIdentity(mark(right, i))) || (field.test(right) && isIdentity(mark(left, i)));
       });
       if (always && leaves && differs) return true;
     }
     return false;
   };
 
+  /** The values behind a variable, through the variables it was copied from. A recursive call can lead back to it. */
+  const sourcesOf = (name: string, seen = new Set<string>()): string[] => {
+    seen.add(name);
+    const given = inputs.has(name) ? [name] : [];
+    return [...given, ...(values.get(name) ?? [])].flatMap((v) => {
+      const e = unwrap(v);
+      const other = e.toLowerCase();
+      if (v === name) return [v];
+      if (isNothing(e) || seen.has(other)) return [];
+      return /^[A-Za-z_]\w*$/.test(e) && values.has(other) && !queries.some((q) => q.token === e) ? sourcesOf(other, seen) : [v];
+    });
+  };
   for (let size = -1; size !== identities.size + owned.size + limited.size; ) {
     size = identities.size + owned.size + limited.size;
-    for (const q of queries) if (limits(q.where) || checkedAfterwards(q)) limited.add(q.token);
+    for (const q of queries) if (limits(q.where, q.at) || checkedAfterwards(q)) limited.add(q.token);
     for (const [name, given] of values) {
       // `c = [SELECT ... WHERE Id = :c.Id]` only reads the same record again.
       const reload = new RegExp(`^\\s*Id\\s*=\\s*:\\s*${name}\\s*\\.\\s*Id\\s*$`, 'i');
       const real = given.filter((v) => !isNothing(unwrap(v)) && !queries.some((q) => q.token === v && reload.test(q.where)));
+      const plain = real.map(withoutMark);
       if (real.length === 0) continue;
-      if (real.every(isIdentity)) identities.add(name);
+      const sources = sourcesOf(name);
+      if (sources.length > 0 && sources.every(isIdentity)) identities.add(name);
       const ids = setIds.get(name) ?? [];
-      const created = inserted.has(name) && real.every((v) => /^new\s+[A-Za-z_]\w*\s*\((?!\s*Id\s*=)(?![\s\S]*,\s*Id\s*=)/i.test(v));
-      const made = ids.length > 0 && real.every((v) => /^new\s+[A-Za-z_]\w*\s*\(\s*\)$/i.test(v));
+      const created = inserted.has(name) && plain.every((v) => /^new\s+[A-Za-z_]\w*\s*\((?!\s*Id\s*=)(?![\s\S]*,\s*Id\s*=)/i.test(v));
+      const made = ids.length > 0 && plain.every((v) => /^new\s+[A-Za-z_][\w.]*\s*\(\s*\)$/i.test(v));
       if ((created || made || real.every(isOwned)) && ids.every(isIdentity)) owned.add(name);
     }
   }
+
+  /** Values that end up somewhere in a variable: `q.order.id = x`, `generator.writeString(x)` or `map.put(x, y)`. */
+  const touched: Array<[string, string]> = [];
+  const written = new Set<string>();
+  for (const text of texts) {
+    const set = /^([A-Za-z_]\w*)\s*(?:\.\s*\w+|\[[^\]]*\]|\s)*(?:\.\s*\w+|\])\s*\+?=(?!=)\s*([\s\S]+)$/.exec(text);
+    if (set && variables.has(set[1].toLowerCase())) touched.push([set[1].toLowerCase(), set[2]]);
+    for (const call of text.matchAll(/(?<![\w.])([A-Za-z_]\w*)(?:\s*\??\.\s*\w+|\s*\[[^\]]*\])*?\s*\??\.\s*([A-Za-z_]\w*)\s*(?=\()/g)) {
+      const name = call[1].toLowerCase();
+      if (!variables.has(name) || /^(?:contains|get|equals|startsWith|endsWith|indexOf|lastIndexOf|is[A-Z]|has[A-Z]|matches)/.test(call[2])) continue;
+      for (const value of argumentsAt(text, call.index + call[0].length)) touched.push([name, value]);
+    }
+    // `((Map<String, Object>) body.get('order')).put('id', x)`
+    for (const call of text.matchAll(/\)\s*\??\.\s*(?:add|put|set|write|append)\w*\s*(?=\()/gi)) {
+      const holders = (text.slice(0, call.index).match(/(?<![\w.])[A-Za-z_]\w*/g) ?? []).map((n) => n.toLowerCase()).filter((n) => variables.has(n));
+      for (const value of argumentsAt(text, call.index + call[0].length)) for (const name of holders) touched.push([name, value]);
+    }
+  }
+  /** Whether the value comes from the chat, or can't be told apart from it. */
+  const tainted = new Set(inputs);
+  const fromChat = (expression: string): boolean => {
+    if (isIdentity(expression)) return false;
+    const plain = unwrap(expression.replace(/'(?:\\.|[^'\\])*'/g, "''"));
+    return [...plain.matchAll(/(?<![\w.])([A-Za-z_]\w*)((?:\s*\[\s*\w+\s*\]|\s*\.\s*get\s*\([^()]*\))?\s*\.\s*[A-Za-z_]\w*)?/g)].some(
+      ([, name, member = '']) => tainted.has(name.toLowerCase()) && !isIdentity(name) && !(member && isIdentity(name + member))
+    );
+  };
+  for (let size = -1; size !== tainted.size; ) {
+    size = tainted.size;
+    for (const [name, given] of [...values, ...returned]) if (given.some(fromChat)) tainted.add(name);
+    for (const [name, value] of touched) {
+      if (written.has(name) || !fromChat(value)) continue;
+      written.add(name);
+      tainted.add(name);
+    }
+    // `Dto copy = dto; copy.id = x` changes `dto` too, and so does changing a part taken from it
+    for (const name of written) {
+      for (const value of values.get(name) ?? []) {
+        const whole = /^[A-Za-z_]\w*/.exec(unwrap(withoutMark(value)))?.[0].toLowerCase();
+        if (!whole || !variables.has(whole)) continue;
+        written.add(whole);
+        tainted.add(whole);
+      }
+    }
+    for (const [name, fields] of contents) if (fields.some((f) => tainted.has(f))) tainted.add(name);
+    for (const [inner, outer] of sameObject) if (tainted.has(inner)) tainted.add(outer);
+  }
+  const unfollowed = [...new Set(handOffs.filter((h) => h.always || h.args.some(fromChat)).map((h) => h.label))];
 
   const business = queries.filter((q) => !REFERENCE_OBJECT_RE.test(q.object));
   const open = business.filter((q) => !limited.has(q.token));
@@ -435,13 +683,14 @@ export function recordScope(code: string, trusted: string[], signedInUser: boole
         return (f !== text || /^\w+(?:\[\w+\])?\s*\./.test(f)) && value !== undefined && isIdentity(value);
       });
     });
-  const touchesOthers = open.length > 0 || !changed.every((c) => isOwned(c.operand));
+  const touchesOthers = open.length > 0 || unfollowed.length > 0 || !changed.every((c) => isOwned(c.operand) || (c.byId && isIdentity(c.operand)));
   return {
     open: touchesOthers,
     limited:
       !touchesOthers &&
       (business.length > 0 || changed.length > 0 || setsIdentity),
     openQueries: open.map((q) => ({ object: q.object, selected: q.selected, filtered: q.where.trim() !== '' })),
+    unfollowed,
   };
 }
 

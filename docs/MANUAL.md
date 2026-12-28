@@ -614,7 +614,14 @@ The taint rules report one finding per action and name every chat input involved
 - **Verified ID:** the variable names a customer, contact, account or similar, and only verification actions set it from their outputs. An action counts as verification if its name or target says so (`verify`, `authenticate`, `validate`, `login`), or if it returns a `verified` or `authenticated` output. `SBC-005` reports checks that are too weak.
 - **Signed-in employee:** in an `AgentforceEmployeeAgent`, the Apex class limits every query and change to `UserInfo`. This doesn't count in a service agent, where every customer runs as the same agent user.
 
-A trusted ID only clears an action if every query and change in the Apex class is limited to it. A query is limited when its `WHERE` requires a field to equal the ID, or when the class compares the record with the ID and leaves before using it. The check follows variables, collections and methods within the class. Code it can't follow, such as a call to another class, is not treated as a limit, so a safe class can still be reported. Queries and changes made inside other classes are not checked here.
+A trusted ID only clears an action if every query and change in the Apex class is limited to it. A query is limited when its `WHERE` requires a field to equal the ID, or when the class compares the record with the ID and leaves before using it. The check follows variables, collections and method calls, including calls to other Apex classes in the project. An ID that the action's class reads back from an object it made (`helper.customerId`) is not trusted, because it could have been overwritten. `Approval.process`, `Approval.lock` and `Approval.unlock` count as changes.
+
+In other classes, only the methods that the action reaches are checked, with the arguments it passes. Constructors, properties, interfaces, superclasses and queued or batch jobs are followed too. Some calls can't be followed, such as a call to a managed package, a class missing from the project, a Flow started from Apex, a class created by name, or a call nested more than 100 levels deep:
+
+- If the call receives chat input, the action is reported, and the evidence names the call. With no other sign of records being read or changed, this is `SBC-001` (or `SBC-001b` when a trusted ID is passed), rated high for actions that change things and medium otherwise.
+- Every such call is also listed as a coverage gap, so `--fail-on-gaps` fails on it.
+
+Triggers, and HTTP callouts or dynamic SOQL in other classes, are not part of this check. Any other code that can't be read is not treated as a limit, so a safe class can still be reported.
 
 Constants, and optional inputs that no call binds, are not reported as chat input. The action itself can still be reported by `NOP-001`.
 
