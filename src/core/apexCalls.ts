@@ -29,6 +29,8 @@ export interface LinkedApex {
   inputs: Set<string>;
   /** Every variable, parameter and field, by its name in the joined code. */
   variables: Set<string>;
+  /** Fields of the class behind a variable, for classes that keep what their methods receive. */
+  contents: Map<string, string[]>;
   handOffs: HandOff[];
 }
 
@@ -65,6 +67,7 @@ interface ApexClass {
   outer?: ApexClass;
   parents: string[];
   isTest: boolean;
+  isEnum: boolean;
   inner: ApexClass[];
   methods: Method[];
   fields: Field[];
@@ -118,7 +121,7 @@ const PLATFORM_METHOD_RE =
   /^(?:add|addAll|addDays|addHours|addMinutes|addMonths|addSeconds|addYears|abbreviate|capitalize|charAt|contains|containsAll|containsAny|containsIgnoreCase|containsKey|containsNone|containsOnly|countMatches|date|day|daysBetween|deepClone|deleteWhitespace|difference|divide|doubleValue|endsWith|endsWithIgnoreCase|equalsIgnoreCase|escapeHtml4|find|format|formatGmt|getBody|getBodyAsBlob|getCause|getChildRelationships|getDescribe|getDmlFieldNames|getDmlMessage|getErrors|getGlobalDescribe|getId|getInaccessibleFields|getLabel|getLineNumber|getMap|getMessage|getName|getNumDml|getPicklistValues|getRecordTypeInfosByDeveloperName|getRecordTypeInfosByName|getRecordTypeId|getRecords|getRemovedFields|getSObjectField|getStackTraceString|getStatus|getStatusCode|getTime|getTypeName|getValue|group|groupCount|hasMoreElements|hasNext|hour|indexOf|indexOfIgnoreCase|initCause|intValue|intersect|isAccessible|isAlpha|isAlphanumeric|isAutoNumber|isCreateable|isDeletable|isEmpty|isNumeric|isSameDay|isSuccess|isUpdateable|iterator|join|keySet|lastIndexOf|left|leftPad|length|longValue|matches|mid|millisecond|minute|month|monthsBetween|name|newInstance|next|normalizeSpace|ordinal|pow|precision|remove|removeAll|removeEnd|removeEndIgnoreCase|removeStart|removeStartIgnoreCase|repeat|replace|replaceAll|replaceFirst|retainAll|reverse|right|rightPad|round|scale|second|send|set|setMessage|setScale|size|sort|split|splitByCharacterType|startsWith|startsWithIgnoreCase|stripHtmlTags|stripTrailingZeros|substring|substringAfter|substringAfterLast|substringBefore|substringBeforeLast|substringBetween|swapCase|time|to15|to18|toLowerCase|toPlainString|toStartOfMonth|toStartOfWeek|toUpperCase|trim|uncapitalize|unescapeHtml4|values|year)$/i;
 /** Standard objects, for calls on a record that the project never queries. */
 const STANDARD_OBJECT_RE =
-  /^(?:Account|AggregateResult|Asset|Attachment|Campaign|CampaignMember|Case|CaseComment|Contact|ContentDocument|ContentDocumentLink|ContentVersion|Contract|EmailMessage|Event|FeedComment|FeedItem|Group|GroupMember|Lead|MessagingSession|Opportunity|OpportunityLineItem|Order|OrderItem|PermissionSet|PermissionSetAssignment|Pricebook2|PricebookEntry|Product2|Profile|Quote|QuoteLineItem|RecordType|ServiceAppointment|Task|User|WorkOrder|\w+__\w+)$/i;
+  /^(?:Account|AggregateResult|Asset|Attachment|Campaign|CampaignMember|AccountContactRelation|AccountTeamMember|AgentWork|AssignedResource|Case|CaseComment|Contact|ContentDocument|ContentDocumentLink|ContentVersion|Contract|ContractLineItem|CreditMemo|EmailMessage|Entitlement|Event|FeedComment|FeedItem|FulfillmentOrder|Group|GroupMember|Individual|Invoice|Lead|LiveChatTranscript|MessagingEndUser|MessagingSession|Opportunity|OpportunityContactRole|OpportunityLineItem|Order|OrderItem|OrderSummary|Payment|PermissionSet|PermissionSetAssignment|Pricebook2|PricebookEntry|Product2|Profile|Quote|QuoteLineItem|RecordType|ReturnOrder|ReturnOrderLineItem|ServiceAppointment|ServiceContract|ServiceResource|ServiceTerritory|Survey|SurveyInvitation|SurveyResponse|Task|Topic|TopicAssignment|User|VoiceCall|WorkOrder|WorkOrderLineItem|\w+__\w+)$/i;
 /** Classes that Salesforce runs later, after they are queued or scheduled. */
 const ASYNC_PARENT_RE = /(?:^|\.)(?:Queueable|Batchable|Schedulable|Finalizer)$/i;
 
@@ -130,6 +133,12 @@ export function originalNames(text: string): string {
 /** `Refund_Policy__mdt.getInstance('Default')` reads custom metadata or a custom setting. */
 const isSetting = (path: string[], method: string): boolean =>
   path.length === 1 && /__(?:mdt|c)$/i.test(path[0]) && /^(?:getInstance|getAll|getValues|getOrgDefaults)$/i.test(method);
+
+/** `System.Callable` is `Callable`: every class in that namespace can be written without it. */
+const isPlatformType = (name: string): boolean => {
+  const [first, second] = baseType(name).split('.');
+  return PLATFORM_RE.test(second !== undefined && /^System$/i.test(first) ? second : first);
+};
 
 const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 const baseType = (type: string): string => type.replace(/\s*<[\s\S]*$/, '').replace(/\s*\[\s*\]/g, '').trim();
@@ -155,6 +164,18 @@ function endOfString(text: string, at: number): number {
   let i = at + 1;
   while (i < text.length && text[i] !== "'") i += text[i] === '\\' ? 2 : 1;
   return i + 1;
+}
+
+/** End of `a.b(c)[0].d`, `new T(a).b()` or `(x).b()` at the start of the text. */
+function endOfChain(text: string): number {
+  const made = new RegExp(String.raw`^new\s+${PLAIN_TYPE}\s*(?=[({[])`, 'i').exec(text)?.[0];
+  let end = text.startsWith('(') ? endOf(text, 0) : (made ?? /^\w+/.exec(text)?.[0] ?? '').length;
+  for (;;) {
+    const next = /^\s*(?:\??\.\s*[A-Za-z_]\w*|(?=[(\[]))/.exec(text.slice(end))?.[0];
+    if (next === undefined && !(made && /^\s*\{/.test(text.slice(end)))) return end;
+    const at = end + (next ?? /^\s*/.exec(text.slice(end))![0]).length;
+    end = '([{'.includes(text[at] ?? ' ') && !next?.trim() ? endOf(text, at) : at;
+  }
 }
 
 /** Text with strings and queries emptied, at the same length. */
@@ -238,8 +259,8 @@ function readClass(file: string, header: string, open: number, nextId: () => num
   const [, name = '', rest = ''] = /\b(?:class|interface|enum)\s+([A-Za-z_]\w*)([\s\S]*)$/i.exec(header) ?? [];
   const parents = splitTop(rest.replace(/\b(?:extends|implements)\b/gi, ',').replace(/<[\s\S]*?>/g, ''), /,/).map((p) => p.trim());
   const isTest = outer?.isTest ?? /@isTest\b/i.test(header);
-  const cls: ApexClass = { id: nextId(), name, file, outer, isTest, parents: parents.filter(Boolean), inner: [], methods: [], fields: [], blocks: [] };
-  if (!/\benum\b/i.test(header)) readMembers(cls, open, nextId);
+  const cls: ApexClass = { id: nextId(), name, file, outer, isTest, isEnum: /\benum\b/i.test(header), parents: parents.filter(Boolean), inner: [], methods: [], fields: [], blocks: [] };
+  if (!cls.isEnum) readMembers(cls, open, nextId);
   return cls;
 }
 
@@ -273,7 +294,7 @@ export class ApexProject {
     if (known) return known;
     const entry = this.all.find((c) => !c.outer && c.file === code);
     // Without a class to read, nothing about this file can be cleared
-    const unread: LinkedApex = { code, own: code, requests: new Set(), inputs: new Set(), variables: new Set(), handOffs: [{ label: name, args: [], always: true }] };
+    const unread: LinkedApex = { code, own: code, requests: new Set(), inputs: new Set(), variables: new Set(), contents: new Map(), handOffs: [{ label: name, args: [], always: true }] };
     const result = entry ? new Joiner(this, entry).join() : unread;
     this.linked.set(key, result);
     return result;
@@ -331,6 +352,7 @@ class Joiner {
   private readonly handOffs: HandOff[] = [];
   private readonly requests = new Set<string>();
   private readonly others = new Set<string>();
+  private readonly contents = new Map<string, string[]>();
   private readonly loaded = new Set<ApexClass>();
   /** Methods being copied now, so that a recursive call goes back to the same copy. */
   private readonly active = new Map<string, string>();
@@ -382,6 +404,7 @@ class Joiner {
       requests: new Set([...this.requests].filter((r) => !this.others.has(r))),
       inputs,
       variables: new Set([...this.requests, ...this.others]),
+      contents: this.contents,
       handOffs: this.handOffs,
     };
   }
@@ -395,6 +418,14 @@ class Joiner {
     for (let next: string | undefined = inner; next !== undefined; next = elementType(inner)) inner = next;
     const cls = this.project.resolve(inner, from);
     (cls && this.isEntry(cls) ? this.requests : this.others).add(name.toLowerCase());
+    if (cls) this.noteContents(name, cls);
+  }
+
+  private noteContents(name: string, cls: ApexClass): void {
+    const fields = this.project.lineage(cls).flatMap((c) => (c.methods.some((m) => m.body) ? c.fields : []));
+    if (fields.length === 0) return;
+    const known = this.contents.get(name.toLowerCase()) ?? [];
+    this.contents.set(name.toLowerCase(), [...new Set([...known, ...fields.map((f) => this.fieldName(f).toLowerCase())])]);
   }
 
   private scopeOf(owner: ApexClass, body: [number, number], parameters: Parameter[], suffix: string): Scope {
@@ -484,8 +515,11 @@ class Joiner {
 
   /** Whether a member missing from the class can only come from a platform class such as Exception. */
   private isPlatformMember(cls: ApexClass, name: string): boolean {
+    if (cls.isEnum) return /^(?:equals|hashCode|name|ordinal|toString|valueOf|values)$/i.test(name);
+    // Declared here without a body, so the code that runs is somewhere else
+    if (this.project.lineage(cls).some((c) => c.methods.some((m) => same(m.name, name)))) return false;
     const parents = this.project.lineage(cls).flatMap((c) => c.parents.filter((p) => !this.project.resolve(p, c)));
-    return (PLATFORM_METHOD_RE.test(name) || RECORD_METHOD_RE.test(name)) && parents.every((p) => PLATFORM_RE.test(baseType(p).split('.')[0]) || ASYNC_PARENT_RE.test(p));
+    return (PLATFORM_METHOD_RE.test(name) || RECORD_METHOD_RE.test(name)) && parents.every((p) => isPlatformType(p) || ASYNC_PARENT_RE.test(p));
   }
 
   private isException(cls: ApexClass): boolean {
@@ -494,7 +528,10 @@ class Joiner {
 
   /** `new Service(...)`: runs the constructor, and the rest later when it is an async job. */
   private construct(cls: ApexClass, args: string[]): void {
-    if (this.isEntry(cls)) return;
+    if (this.isEntry(cls)) {
+      this.passToOwn(cls, args);
+      return;
+    }
     this.load(cls);
     this.runConstructor(cls, args);
     if (!this.project.lineage(cls).some((c) => c.parents.some((p) => ASYNC_PARENT_RE.test(p)))) return;
@@ -505,6 +542,13 @@ class Joiner {
     const start = run('start', ['null']);
     const later = [start, run('execute', ['null']), run('execute', ['null', start ?? 'null']), run('finish', ['null'])];
     for (const call of later) if (call) this.calls.push(`${call};`);
+  }
+
+  /** Constructors in the action's own file are already in the text, so only their parameters are filled. */
+  private passToOwn(cls: ApexClass, args: string[]): void {
+    for (const m of cls.methods.filter((c) => same(c.name, cls.name) && c.parameters.length === args.length)) {
+      m.parameters.forEach((p, i) => this.calls.push(`${p.name} = ${args[i]};`));
+    }
   }
 
   private runConstructor(cls: ApexClass, args: string[]): void {
@@ -571,29 +615,49 @@ class Joiner {
   /** Reads `(...)` and what is called on it, as in `((OrderService) x).cancel(id)`. */
   private readGroup(text: string, at: number, scope: Scope): Read {
     const end = endOf(text, at);
-    const inside = text.slice(at + 1, end - 1);
-    const out = `(${this.rewrite(inside, scope)})`;
-    // Not followed by a call, so its type doesn't matter
-    if (!/^\s*(?:\??\.\s*[A-Za-z_]|\[)/.test(text.slice(end))) return { out, end };
-    return this.readCalls(text, end, scope, { out, ...this.typeOf(inside, scope) });
+    const read = this.evaluate(text.slice(at + 1, end - 1), scope);
+    return this.readCalls(text, end, scope, { ...read, out: `(${read.out})` });
   }
 
-  /** Type of the expression inside brackets. */
-  private typeOf(inside: string, scope: Scope): { type: TypeRef | undefined; platform?: boolean } {
-    const text = inside.trim();
+  /** Rewrites a whole expression and finds the type of its value. */
+  private evaluate(expression: string, scope: Scope): Omit<Read, 'end'> {
+    const text = expression.trim();
     const cast = new RegExp(String.raw`^\(\s*(${TYPE})\s*\)\s*(?=[A-Za-z_('\[])`, 'i').exec(text);
-    if (cast) return { type: { name: cast[1], from: scope.owner } };
-    if (text.startsWith('(') && endOf(text, 0) === text.length) return this.typeOf(text.slice(1, -1), scope);
-    if (/^[A-Za-z_]/.test(text)) {
-      // Read it on the side: the calls in it are already noted
-      const { handOffs, calls } = { handOffs: this.handOffs.length, calls: this.calls.length };
-      const read = this.readChain(text, 0, scope);
-      this.handOffs.splice(handOffs);
-      this.calls.splice(calls);
-      if (read.end === text.length) return { type: read.type, platform: read.platform };
+    if (cast) return { out: cast[0] + this.rewrite(text.slice(cast[0].length), scope), type: { name: cast[1], from: scope.owner } };
+
+    const word = /^\w*/.exec(text)![0];
+    if (/^[A-Za-z_(]/.test(text) && !KEYWORD_RE.test(word) && endOfChain(text) === text.length) {
+      return text.startsWith('(') ? this.readGroup(text, 0, scope) : this.readChain(text, 0, scope);
     }
-    // Operators give text, numbers and Booleans, except for the ones that pick a value
-    return { type: undefined, platform: splitTop(text, /\?/).length === 1 };
+    const [target, ...assigned] = splitTop(text, /(?<![=!<>+\-*/])=(?![=>])/);
+    if (assigned.length > 0) {
+      const value = this.evaluate(assigned.join('='), scope);
+      return { ...value, out: `${this.rewrite(target, scope)} = ${value.out}` };
+    }
+    const [condition, ...picks] = splitTop(text, /(?<!\?)\?(?![.?])/);
+    const [first, ...rest] = splitTop(picks.join('?'), /:/);
+    if (picks.length > 0 && rest.length > 0) {
+      const values = [first, rest.join(':')].map((v) => this.evaluate(v, scope));
+      return { ...this.eitherOf(values), out: `${this.rewrite(condition, scope)} ? ${values.map((v) => v.out).join(' : ')}` };
+    }
+    const fallbacks = splitTop(text, /\?\?/);
+    if (fallbacks.length > 1) {
+      const values = fallbacks.map((v) => this.evaluate(v, scope));
+      return { ...this.eitherOf(values), out: values.map((v) => v.out).join(' ?? ') };
+    }
+    // Other operators and literals give text, numbers and Booleans. A query gives records.
+    const plain = /^(?:['\d[!-]|(?:true|false|null)$)/i.test(text) || splitTop(text, /[+\-*/<>&|^]|[=!]=|\binstanceof\b/).length > 1;
+    return { out: this.rewrite(text, scope), platform: plain };
+  }
+
+  /** The type of a value that is one of several, if they agree. */
+  private eitherOf(values: Array<Omit<Read, 'end'>>): { type?: TypeRef; platform?: boolean } {
+    const real = values.filter((v) => !/^null$/i.test(v.out.trim()));
+    const isPlatform = (v: Omit<Read, 'end'>): boolean => v.platform === true || (v.type !== undefined && !this.project.resolve(v.type.name, v.type.from) && isPlatformType(v.type.name) && !v.type.name.includes('<'));
+    if (real.every(isPlatform)) return { platform: true };
+    const [first] = real;
+    const cls = first.type && this.project.resolve(first.type.name, first.type.from);
+    return cls && real.every((v) => v.type && this.project.resolve(v.type.name, v.type.from) === cls) ? { type: first.type } : {};
   }
 
   /** Only the bound values of a query are code. */
@@ -669,7 +733,7 @@ class Joiner {
       const args = this.argumentsOf(text, next, scope, true);
       const cls = this.project.resolve(m[1], owner);
       if (cls) this.construct(cls, args);
-      else if (!PLATFORM_RE.test(baseType(m[1]).split('.')[0]) && args.some((a) => !/^[A-Za-z_]\w*\s*=(?!=)/.test(a))) this.handOff(`new ${baseType(m[1])}`, args);
+      else if (!isPlatformType(m[1]) && args.some((a) => !/^[A-Za-z_]\w*\s*=(?!=)/.test(a))) this.handOff(`new ${baseType(m[1])}`, args);
       return this.readCalls(text, endOf(text, next), scope, { out: `new ${m[1]}(${args.join(', ')})`, type: made });
     }
     if (/^(?:this|super)$/i.test(word)) {
@@ -677,13 +741,19 @@ class Joiner {
       const parent = self ? owner : this.project.lineage(owner)[1];
       if (open >= 0) {
         const args = this.argumentsOf(text, open, scope);
+        if (this.isEntry(owner) && self) this.passToOwn(owner, args);
         if (this.isEntry(owner) && self) return { out: `${word}(${args.join(', ')})`, end: endOf(text, open) };
         if (parent && !this.isEntry(parent)) this.runConstructor(parent, args);
         else if (args.length > 0 && !this.isException(owner)) this.handOff(word, args);
         return { out: '', end: endOf(text, open) };
       }
       const member = /^\s*\.\s*([A-Za-z_]\w*)/.exec(text.slice(end));
-      if (!member) return { out: word, end };
+      if (!member) {
+        const whole = `${word}_zz${owner.id}s_`;
+        this.noteContents(whole, owner);
+        this.others.add(whole.toLowerCase());
+        return { out: whole, end };
+      }
       const from = end + member[0].length;
       if (/^\s*\(/.test(text.slice(from))) {
         const called: TypeRef | undefined = parent && { name: parent.outer ? `${parent.outer.name}.${parent.name}` : parent.name, from: owner };
@@ -693,7 +763,7 @@ class Joiner {
       if (!field) return { out: text.slice(at, from), end: from };
       this.load(field.owner);
       const name = this.fieldName(field);
-      return this.readCalls(text, from, scope, { out: this.isEntry(field.owner) ? `this.${name}` : name, type: { name: field.type, from: field.owner } });
+      return this.readCalls(text, from, scope, { out: name, type: { name: field.type, from: field.owner } });
     }
     if (open >= 0) {
       const args = this.argumentsOf(text, open, scope);
@@ -721,7 +791,7 @@ class Joiner {
     text: string,
     at: number,
     scope: Scope,
-    start: { out: string; type: TypeRef | undefined; path?: string[]; exact?: boolean; platform?: boolean }
+    start: { out: string; type?: TypeRef; path?: string[]; exact?: boolean; platform?: boolean }
   ): Read {
     let { out, type, path, platform } = start;
     let end = at;
@@ -755,8 +825,8 @@ class Joiner {
           if (path && !field) path = [...path, name];
           else path = undefined;
         }
-        const owner = type && baseType(type.name).split('.')[0];
-        platform = !path && !field && (platform === true || (owner !== undefined && !holder && (PLATFORM_RE.test(owner) || this.project.isRecord(owner))));
+        const owner = type && baseType(type.name);
+        platform = !path && !field && (platform === true || (owner !== undefined && !holder && (isPlatformType(owner) || this.project.isRecord(owner))));
         type = inner ? undefined : field && { name: field.type, from: field.owner };
         end = next;
         continue;
@@ -779,13 +849,13 @@ class Joiner {
         path = undefined;
         continue;
       }
-      const base = path ? path[0] : type && baseType(type.name).split('.')[0];
+      const base = path ? path.join('.') : type && baseType(type.name);
       const record = base !== undefined && !path && this.project.isRecord(base);
       const known =
         platform === true ||
         (type !== undefined && isArray(type.name)) ||
         (record && RECORD_METHOD_RE.test(name)) ||
-        (base !== undefined && !/^(?:Flow|Invocable)$/i.test(base) && PLATFORM_RE.test(base)) ||
+        (base !== undefined && isPlatformType(base)) ||
         (path !== undefined &&
           (path.some((p) => /^(?:class|sObjectType)$/i.test(p)) ||
             /^(?:getSObjectType|getDescribe)$/i.test(name) ||

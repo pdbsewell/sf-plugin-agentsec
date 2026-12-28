@@ -246,7 +246,7 @@ const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s
 const variableIn = (expression: string): string | undefined =>
   /^([A-Za-z_]\w*)(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone)\s*\(\s*\)|\s*\.\s*get\s*\([^()]*\))*$/.exec(expression)?.[1].toLowerCase();
 
-export function recordScope({ code, requests, inputs, variables, handOffs }: LinkedApex, trusted: string[], signedInUser: boolean): RecordScope {
+export function recordScope({ code, requests, inputs, variables, contents, handOffs }: LinkedApex, trusted: string[], signedInUser: boolean): RecordScope {
   const { statements, queries } = extractQueries(code);
   const names = new Set(trusted.map((t) => t.toLowerCase()));
 
@@ -562,6 +562,11 @@ export function recordScope({ code, requests, inputs, variables, handOffs }: Lin
       if (!variables.has(name) || /^(?:contains|get|equals|startsWith|endsWith|indexOf|lastIndexOf|is[A-Z]|has[A-Z]|matches)/.test(call[2])) continue;
       for (const value of argumentsAt(text, call.index + call[0].length)) touched.push([name, value]);
     }
+    // `((Map<String, Object>) body.get('order')).put('id', x)`
+    for (const call of text.matchAll(/\)\s*\??\.\s*(?:add|put|set|write|append)\w*\s*(?=\()/gi)) {
+      const holders = (text.slice(0, call.index).match(/(?<![\w.])[A-Za-z_]\w*/g) ?? []).map((n) => n.toLowerCase()).filter((n) => variables.has(n));
+      for (const value of argumentsAt(text, call.index + call[0].length)) for (const name of holders) touched.push([name, value]);
+    }
   }
   /** Whether the value comes from the chat, or can't be told apart from it. */
   const tainted = new Set(inputs);
@@ -576,6 +581,7 @@ export function recordScope({ code, requests, inputs, variables, handOffs }: Lin
     size = tainted.size;
     for (const [name, given] of [...values, ...returned]) if (given.some(fromChat)) tainted.add(name);
     for (const [name, value] of touched) if (!tainted.has(name) && fromChat(value)) tainted.add(name);
+    for (const [name, fields] of contents) if (fields.some((f) => tainted.has(f))) tainted.add(name);
     for (const [inner, outer] of sameObject) if (tainted.has(inner)) tainted.add(outer);
   }
   const unfollowed = [...new Set(handOffs.filter((h) => h.always || h.args.some(fromChat)).map((h) => h.label))];

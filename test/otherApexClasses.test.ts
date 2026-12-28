@@ -180,9 +180,11 @@ describe('queries and changes in other Apex classes (#83)', () => {
 
   it('follows calls on a value in brackets', () => {
     const service2 = cls('OrderSvc', 'public static Object make() { return new OrderSvc(); }\npublic void remove(String who) { delete new Contact(Id = who); }');
-    for (const apex of ['Object x = OrderSvc.make();\n((OrderSvc) x).remove(X);', '(new OrderSvc()).remove(X);', "((OrderSvc) JSON.deserialize('{}', OrderSvc.class)).remove(X);", 'new List<OrderSvc>{ new OrderSvc() }.get(0).remove(X);']) {
-      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes: [service2] }), CHANGE, apex);
-      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes: [service2] }), OWN_CHANGE, apex);
+    const maker = cls('Maker', 'public OrderSvc make() { return new OrderSvc(); }');
+    for (const apex of ['Object x = OrderSvc.make();\n((OrderSvc) x).remove(X);', '(new OrderSvc()).remove(X);', "((OrderSvc) JSON.deserialize('{}', OrderSvc.class)).remove(X);", 'new List<OrderSvc>{ new OrderSvc() }.get(0).remove(X);',
+      '((new Maker()).make()).remove(X);', 'Object m = new Maker();\n(((Maker) m).make()).remove(X);', 'OrderSvc s;\n(s = new OrderSvc()).remove(X);', '(c == null ? new OrderSvc() : new Maker().make()).remove(X);']) {
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes: [service2, maker] }), CHANGE, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes: [service2, maker] }), OWN_CHANGE, apex);
     }
   });
 
@@ -286,9 +288,14 @@ describe('calls that cannot be followed (#83)', () => {
       "OrderStore s = new OrderStore();\ns.put(r.orderNumber, 'Cancelled');",
       'Refunds.getInstance().send(r.orderNumber);',
       'Services.orders().remove(r.orderNumber);',
+      '((Services.all()).orders()).remove(r.orderNumber);',
+      "System.Callable k = (System.Callable) Type.forName('X').newInstance();\nk.call('cancel', new Map<String, Object>{ 'id' => r.orderNumber });",
+      "Store s = (Store) Type.forName('X').newInstance();\ns.remove(r.orderNumber);",
+      "Sender s = (Sender) Type.forName('X').newInstance();\ns.send(r.orderNumber);",
     ]) {
-      assert.deepEqual(check({ apex: PROFILE + apex }), READ, apex);
-      assert.deepEqual(check({ apex: PROFILE + apex.replace('r.orderNumber', 'r.contactId') }), [], apex);
+      const classes = ['public interface Store { void remove(String id); }', '@IsTest private class MockStore implements Store { public void remove(String id) {} }', 'public abstract class Sender { public abstract void send(String id); }'];
+      assert.deepEqual(check({ apex: PROFILE + apex, classes }), READ, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('r.orderNumber', 'r.contactId'), classes }), [], apex);
     }
   });
 
@@ -301,11 +308,27 @@ describe('calls that cannot be followed (#83)', () => {
       'Missing.Req q = new Missing.Req();\nq.ids.add(X);\nMissing.cancel(q);',
       'Missing.Req q = new Missing.Req();\nq.order.id = X;\nMissing.cancel(q);',
       "JSONGenerator g = JSON.createGenerator(true);\ng.writeStringField('id', X);\nMissing.cancel(g.getAsString());",
+      "Map<String, Object> m = new Map<String, Object>();\n((Map<String, Object>) m.get('a')).put('id', X);\nMissing.cancel(m);",
       'Builder b = new Builder();\nb.fill(X);\nMissing.cancel(b.text);',
     ]) {
       const classes = [cls('Builder', "public String text = '';\npublic void fill(String v) { text += v; }")];
       assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes }), READ, apex);
       assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes }), [], apex);
+    }
+  });
+
+  it('keeps track of chat input held in the fields of an object', () => {
+    const job = (send: string): string => `class Job { String id; List<String> ids = new List<String>(); Job() {} Job(String i) { this.id = i; } void setId(String i) { id = i; } void add(String i) { this.ids.add(i); } void go() { ${send} } }`;
+    for (const [apex, send] of [
+      ['new Job(X).go();', 'Missing.cancel(this.id);'],
+      ['new Job(X).go();', 'Missing.cancel(this);'],
+      ['Job j = new Job();\nj.add(X);\nj.go();', 'Missing.cancel(this.ids);'],
+      ['Job j = new Job();\nj.setId(X);\nMissing.cancel(j);', ''],
+    ]) {
+      for (const where of [{ members: job(send) }, { classes: [`public ${job(send)}`] }]) {
+        assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), ...where }), READ, apex + send);
+        assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), ...where }), [], apex + send);
+      }
     }
   });
 
@@ -352,13 +375,17 @@ list1.add(c);
 List<Task> tasks = new List<Task>();
 insert as user tasks;
 tasks.add(new Task(Subject = n));
+String either = (r.orderNumber == null ? '' : r.orderNumber).trim() + (r.orderNumber ?? 'x').replace('a', n);
+Level level = Level.valueOf(n);
+Entitlement e1 = new Entitlement();
+e1.put('Name', n);
 Boolean same = c.LastName.contains(n) || (n + 'x').contains(n) || 'abc'.contains(n) || tasks[0].Subject.equals(n) || new Set<String>{ 'a' }.contains(n);
 String type = WorkService.class.getName() + Contact.SObjectType.getDescribe().getName();
 if (n == 'X') { throw new WorkException(n); }
 try { parts.clear(); } catch (WorkException e) { c.addError(e.getMessage() + n); }
 Order copy = new Order(OrderNumber = n);
 if (String.isBlank(n)) { throw new AuraHandledException(n); }`;
-    const { findings, gaps } = analyze({ apex, members: 'public class WorkException extends Exception {}' });
+    const { findings, gaps } = analyze({ apex, members: 'public class WorkException extends Exception {}\npublic enum Level { LOW, HIGH }' });
     assert.deepEqual([findings.map((f) => f.severity), gaps], [['medium'], []]);
   });
 });
