@@ -289,6 +289,35 @@ public List<Order> find(String id) { return [SELECT Id FROM Order WHERE ContactI
     }
   });
 
+  it('does not trust what the action reads back from a data object it made', () => {
+    const fields = 'public String who;\npublic Dto part;';
+    const orders = cls('Orders', 'public static void close(Dto d) { update [SELECT Id FROM Order WHERE ContactId = :d.who]; }');
+    const util = cls('Util', 'public static void fill(Object x, String v) { ((Dto) x).who = v; }\npublic static void each(List<Dto> l, String v) { for (Dto e : l) { e.who = v; } }');
+    for (const own of [true, false]) {
+      const classes = own ? [util] : [util, cls('Dto', fields), orders];
+      const members = own ? `public class Dto { ${fields} }` : '';
+      const run = (apex: string): string[] =>
+        check({ apex: `${PROFILE}Dto d = new Dto();\nd.who = r.contactId;\nList<Dto> l = new List<Dto>{ d };\n${apex}`, classes, members });
+      const use = 'update [SELECT Id FROM Order WHERE ContactId = :d.who];';
+      for (const write of [
+        'for (Dto e : l) { e.who = r.orderNumber; }',
+        'l[0].who = r.orderNumber;',
+        'd.who += r.orderNumber;',
+        'Object x = d;\n((Dto) x).who = r.orderNumber;',
+        'd.part = d;\nd.part.who = r.orderNumber;',
+        'String z = d.who = r.orderNumber;',
+        'Util.fill(d, r.orderNumber);',
+        'Util.each(l, r.orderNumber);',
+      ]) {
+        assert.deepEqual(run(`${write}\n${use}`), CHANGE, write);
+        assert.deepEqual(run(`${write}\nString w = d.who;\nupdate [SELECT Id FROM Order WHERE ContactId = :w];`), CHANGE, write);
+      }
+      // A class that receives the object can use the field
+      if (!own) assert.deepEqual(run('Orders.close(d);'), OWN_CHANGE);
+    }
+    assert.deepEqual(check({ apex: `${PROFILE}Req q = r;\nupdate [SELECT Id FROM Order WHERE ContactId = :q.contactId];` }), OWN_CHANGE);
+  });
+
   it('is not confused by a variable with the same name as a type, field or method', () => {
     const service2 = cls('OrderService', "public static void run(String contactId, String status) { Order order = [SELECT Id, Status FROM Order WHERE ContactId = :contactId LIMIT 1];\norder.Status = status;\nupdate order; }");
     assert.deepEqual(check({ apex: 'OrderService.run(r.contactId, r.orderNumber);', classes: [service2] }), OWN_CHANGE);

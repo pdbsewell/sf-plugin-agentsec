@@ -244,7 +244,12 @@ const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s
 
 /** Marks a value that the action's class read back from an object of another class. It is never trusted. */
 const READ_BACK = 'readBack_zz0_';
-const withoutMark = (value: string): string => (value.startsWith(`${READ_BACK}(`) ? value.slice(READ_BACK.length + 1, -1) : value);
+/** Marks any other value that the action's class works out from a member of something. */
+const IN_ACTION = 'inAction_zz0_';
+const withoutMark = (value: string): string => {
+  const mark = [READ_BACK, IN_ACTION].find((m) => value.startsWith(`${m}(`));
+  return mark ? value.slice(mark.length + 1, -1) : value;
+};
 
 /** A variable, or an element of a collection, as the name of the variable. */
 const variableIn = (expression: string): string | undefined =>
@@ -299,8 +304,11 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     size = users.size;
     for (const { name, text } of bodies) if (!users.has(name) && readsField(text)) users.add(name);
   }
-  const readBack = (value: string, at: number): boolean => at > ownStart && at < ownEnd && readsField(value);
-  const mark = (value: string, at: number): string => (readBack(value, at) ? `${READ_BACK}(${value.trim()})` : value);
+  const mark = (value: string, at: number): string => {
+    if (at <= ownStart || at >= ownEnd) return value;
+    if (readsField(value)) return `${READ_BACK}(${value.trim()})`;
+    return value.includes('.') ? `${IN_ACTION}(${value.trim()})` : value;
+  };
 
   statements.forEach((s, at) => {
     const body = s.text;
@@ -418,6 +426,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
 
   const unwrap = (expression: string): string => {
     let e = expression.trim();
+    if (e.startsWith(`${IN_ACTION}(`)) e = withoutMark(e);
     for (let before = ''; before !== e; ) {
       before = e;
       e = e.replace(/^\(\s*[A-Za-z_][\w.]*(?:<[\w\s.,<>]*>)?\s*\)\s*(?=[A-Za-z_])/, '');
@@ -435,6 +444,16 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   };
   const isNothing = (e: string): boolean => /^(?:null|'')$/i.test(e) || collection(e)?.length === 0;
 
+  /** Whether the expression being checked is in the action's own class. */
+  let inAction = false;
+  const during = (own: boolean, test: () => boolean): boolean => {
+    const before = inAction;
+    inAction = own;
+    const result = test();
+    inAction = before;
+    return result;
+  };
+
   /** Whether everything a method returns passes the check. A recursive call adds nothing new. */
   const checking = new Set<string>();
   const returnsOnly = (method: string, kind: 'identity' | 'owned', test: (value: string) => boolean): boolean => {
@@ -442,12 +461,15 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     if (checking.has(key)) return true;
     const results = (returned.get(method) ?? []).filter((r) => !isNothing(unwrap(r)));
     checking.add(key);
-    const passed = results.length > 0 && results.every(test);
+    const passed = results.length > 0 && during(false, () => results.every(test));
     checking.delete(key);
     return passed;
   };
 
-  /** Whether a field of a request, or of an object that passes its values on, always holds the ID. */
+  /**
+   * Whether a field of a request, or of an object that passes its values on, always holds the ID. The action's
+   * class can overwrite a field of an object it made in too many ways to follow, so there only a request counts.
+   */
   const resolving = new Set<string>();
   const fieldIsIdentity = (variable: string, field: string): boolean => {
     const key = `${variable}.${field}`;
@@ -462,13 +484,14 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
         const e = unwrap(v);
         const outer = variableIn(e);
         if (outer) return fieldIsIdentity(outer, field);
-        return /^new\s+[A-Za-z_][\w.]*\s*\(\s*\)$/i.test(e) && set.length > 0;
+        return !inAction && /^new\s+[A-Za-z_][\w.]*\s*\(\s*\)$/i.test(e) && set.length > 0;
       });
     resolving.delete(key);
     return result;
   };
 
   const isIdentity = (expression: string): boolean => {
+    if (expression.startsWith(`${IN_ACTION}(`)) return during(true, () => isIdentity(withoutMark(expression)));
     const e = unwrap(expression);
     if (signedInUser && SIGNED_IN_USER_RE.test(e)) return true;
     if (/^[A-Za-z_]\w*$/.test(e)) return identities.has(e.toLowerCase());
@@ -481,6 +504,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     return OWN_FIELD_RE.test(e) && isOwned(e.replace(OWN_FIELD_RE, ''));
   };
   function isOwned(expression: string): boolean {
+    if (expression.startsWith(`${IN_ACTION}(`)) return during(true, () => isOwned(withoutMark(expression)));
     const e = unwrap(expression)
       .replace(/(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone|keySet)\s*\([^()]*\)|\s*\.\s*get\s*\([^()]*(?:\([^()]*\))?[^()]*\))+$/i, '');
     if (/^[A-Za-z_]\w*$/.test(e)) return owned.has(e.toLowerCase()) || limited.has(e);
@@ -512,7 +536,9 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     const nested = /^[\w.]+\s+in\s*\(\s*(select\b[\s\S]*)\)$/i.exec(c);
     if (nested) return limits(readSoql(nested[1]).where, at);
     const bound = /^([\w.]+)\s*(?:=|\bin\b)\s*:\s*([\s\S]+)$/i.exec(c);
-    return Boolean(bound && !readBack(bound[2], at) && (isIdentity(bound[2]) || (/^\w+\s*(?:=|in)/i.test(c) && isOwned(bound[2]))));
+    if (!bound) return false;
+    const value = mark(bound[2], at);
+    return isIdentity(value) || (/^\w+\s*(?:=|in)/i.test(c) && isOwned(value));
   };
 
   const following = new Set<string>();
@@ -617,8 +643,8 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   /** Whether the value comes from the chat, or can't be told apart from it. */
   const tainted = new Set(inputs);
   const fromChat = (expression: string): boolean => {
+    if (isIdentity(expression)) return false;
     const plain = unwrap(expression.replace(/'(?:\\.|[^'\\])*'/g, "''"));
-    if (isIdentity(plain)) return false;
     return [...plain.matchAll(/(?<![\w.])([A-Za-z_]\w*)((?:\s*\[\s*\w+\s*\]|\s*\.\s*get\s*\([^()]*\))?\s*\.\s*[A-Za-z_]\w*)?/g)].some(
       ([, name, member = '']) => tainted.has(name.toLowerCase()) && !isIdentity(name) && !(member && isIdentity(name + member))
     );
