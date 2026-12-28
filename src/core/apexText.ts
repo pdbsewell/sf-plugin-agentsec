@@ -222,7 +222,7 @@ class ApexTracer {
     private readonly knowsType: (name: string) => boolean
   ) {
     this.unfollowed = new Set(linked.handOffs.map((h) => h.label.toLowerCase()));
-    this.readSteps(this.takeQueries(linked.code));
+    this.readSteps(this.takeQueries(linked.inPlace));
     for (const [name, value] of inputs) {
       this.grow(this.members, name, value);
       this.grow(this.variables, name, value);

@@ -801,4 +801,21 @@ export const REVIEW: TextCase[] = [
   written('Expense_Claim__c', 'Description__c', 'none'),
   written('Leave_Request__c', 'Reason__c', 'none'),
   written('Error_Message__c', 'Text__c', 'none'),
+  ...[
+    ['constructor given a local record', 'Card k = new Card(c); o.summary = k.line;', 'public String line; public Card(Case source) { line = source.Description; }'],
+    ['constructor given a local record, read at once', 'o.summary = new Card(c).line;', 'public String line; public Card(Case source) { this.line = source.Description; }'],
+    ['constructor that passes a local on to another class', 'o.summary = new Card(c).line;', 'public String line; public Card(Case source) { String t = source.Description; Note n = new Note(t); line = n.body; }'],
+    ['factory given a local record', 'o.summary = Card.make(c).line;', 'public String line; public static Card make(Case source) { Card k = new Card(); k.line = source.Description; return k; }'],
+    ['factory whose own local goes into a constructor', 'o.summary = Card.make(c).line;', 'public String line; public Card(String t) { line = t; } public static Card make(Case source) { String text = source.Description; return new Card(text); }'],
+    ['getter whose local goes into a constructor', 'Card k = new Card(); k.source = c; o.summary = k.shown;', 'public Case source; public String shown { get { String t = source.Description; return new Note(t).body; } }'],
+    ['constructor in a helper of the action', 'o.summary = wrap(c);', 'public String line; public Card(Case source) { line = source.Description; }', 'static String wrap(Case given) { Case mine = given; return new Card(mine).line; }'],
+  ].map(([name, body, members, extra = '']) =>
+    reading(`other class, ${name}`, 'high', `Case c = [SELECT Description FROM Case LIMIT 1]; ${body}`, extra, {
+      'classes/Card.cls': `public class Card { ${members} }`,
+      'classes/Note.cls': 'public class Note { public String body; public Note(String b) { body = b; } }',
+    })
+  ),
+  reading('other class, constructor given a local with a common name', 'none', `String c = 'fixed'; o.summary = new Card(c).line;`, `static void other() { String c = ${DESCRIPTION}; }`, {
+    'classes/Card.cls': 'public class Card { public String line; public Card(String t) { line = t; } }',
+  }),
 ];
