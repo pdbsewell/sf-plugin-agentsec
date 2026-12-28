@@ -630,16 +630,16 @@ Constants, and optional inputs that no call binds, are not reported as chat inpu
 
 The rule reports one finding per topic. It needs both parts in the same topic:
 
-1. **An action returns text that customers wrote.** The rule follows the text through prompt templates (merge fields, related lists, record snapshots, and Apex and Flow data providers), Apex classes and what they call in other classes, and Flows with their subflows. Outputs marked `filter_from_agent: True` don't count, unless the instructions show them through a variable.
-2. **Another action could do harm.** It changes or deletes records, sends an email or message, sends data to another system, or reads sensitive data that isn't limited to the caller. Identity checks and actions that only write a log don't count.
+1. **An action returns text that customers wrote.** The rule follows the text through prompt templates (merge fields, related lists, record snapshots, and Apex and Flow data providers), Apex classes and what they call in other classes, and Flows with their subflows. Outputs marked `filter_from_agent: True` don't count, unless the instructions show them through a variable, or a variable passes them to another action that returns them.
+2. **Another action could do harm.** It changes or deletes records, sends an email or message, sends data to another system, resets a password, or reads sensitive data that isn't limited to the caller. Adding a log entry doesn't count, but changing or deleting one does. Identity checks may send a code, read identity details and note the result; anything else that their code does counts. Actions that only the script runs count when customer text or the model decides their inputs or condition.
 
 Which fields count as customer-written:
 
 | Counts as | Fields |
 |---|---|
 | Customer-written | Subject and description of cases, case comments, emails, chat transcripts, survey answers, web lead descriptions and similar standard fields. Text on custom objects when the object or field name says so, such as `Review`, `Feedback`, `Comment`, `Guest` or `Complaint` |
-| Possibly customer-written | Other long text on custom objects, activities, Chatter posts and uploaded files |
-| Not customer-written | Knowledge articles, products, custom metadata, and names that point to staff, such as `Internal_Notes__c`, `Policy__c` or `Resolution__c` |
+| Possibly customer-written | Other long text on custom objects, activities, Chatter posts and uploaded files. Names that point both ways, such as `Policy_Claim__c` or `Agent_Feedback__c` |
+| Not customer-written | Knowledge articles, products, custom metadata, survey questions, and names that point to staff, such as `Internal_Notes__c`, `Return_Policy__c`, `Announcement__c` or `Resolution__c` |
 
 Field types come from the object files in the project. Without them, the name decides.
 
@@ -650,7 +650,7 @@ The finding is high, or medium in any of these cases:
 - The harmful actions only open a case, task, event or lead.
 - They wait for a confirmation variable that the model fills in. `require_user_confirmation: True` removes the action from the finding.
 
-If the source of an output can't be read, and the topic has a harmful action, the audit lists a coverage gap. Examples are a class, Flow or template that isn't in the project, a query built at run time, a managed package, or a response from another system.
+If the source of an output can't be read, and the topic has a harmful action, the audit lists a coverage gap. Examples are a class, Flow or template that isn't in the project, a query built at run time, a managed package, a `ConnectApi` call, or a response from another system. A gap is also listed when a topic has customer text and an action that can't be read, such as an external service or MCP tool whose name doesn't say what it does.
 
 The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, or instructions that a customer types in the chat.
 

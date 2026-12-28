@@ -8,7 +8,7 @@ import { auditCustomerText } from '../lib/auditors/customerText.js';
 import { analyzeTaint, loadApexForTaint } from '../lib/auditors/taintAnalyzer.js';
 import { parseProgramText } from '../lib/core/agentProgram.js';
 import { loadTextSources, TextSources } from '../lib/core/textSources.js';
-import { SAFE, SECOND_SAFE, SECOND_UNSAFE, type TextCase, UNFOLLOWED, UNSAFE } from './fixtures/customer-text-cases.ts';
+import { REVIEW, SAFE, SECOND_SAFE, SECOND_UNSAFE, type TextCase, UNFOLLOWED, UNSAFE } from './fixtures/customer-text-cases.ts';
 
 function run({ agent, files }: Pick<TextCase, 'agent' | 'files'>): ReturnType<typeof auditCustomerText> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-text-'));
@@ -40,5 +40,6 @@ describe('Customer-written text that can steer an agent (#75)', () => {
   for (const c of UNFOLLOWED) it(`lists a coverage gap: ${c.name}`, () => matches(c));
   for (const c of SECOND_UNSAFE) it(`reports, second set: ${c.name}`, () => matches(c));
   for (const c of SECOND_SAFE) it(`second set: ${c.name}`, () => matches(c));
+  for (const c of REVIEW) it(`${c.expect}, from the review: ${c.name}`, () => matches(c));
   for (const c of SAFE) it(`stays quiet: ${c.name}`, () => matches(c));
 });

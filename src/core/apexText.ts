@@ -139,6 +139,8 @@ function readSearch(schema: ObjectSchema, sosl: string): Records[] {
 /** Stands for part of a dynamic query that is only known at run time. */
 const UNKNOWN = '\u0001';
 const UNKNOWN_RE = /\u0001/;
+/** Pieces of a dynamic query that are read before it counts as unknown. */
+const MAX_QUERY_PARTS = 5000;
 const NAME = String.raw`[A-Za-z_]\w*`;
 const CAST_RE = new RegExp(String.raw`^\(\s*[A-Za-z_][\w.]*(?:\s*${GENERIC})?(?:\s*\[\s*\])*\s*\)\s*(?=[A-Za-z_('\[])`);
 /** Methods whose result says something about a value without containing it. */
@@ -153,6 +155,8 @@ const TYPE = String.raw`[A-Za-z_][\w.]*(?:\s*${GENERIC})?(?:\s*\[\s*\])*`;
 const DECLARED_RE = new RegExp(String.raw`^${MODIFIERS}(${TYPE})\s+(${NAME})\s*=(?!=)([\s\S]*)$`, 'i');
 const ASSIGNED_RE = /^([^=!<>+'"]+?)\s*\+?=(?!=)([\s\S]*)$/;
 const FIELD_RE = new RegExp(String.raw`^${MODIFIERS}${TYPE}\s+(${NAME})\s*(?:=(?!=)|,|$)`, 'i');
+/** A declaration without a value, or with one only for the last name. */
+const UNSET_RE = new RegExp(String.raw`^${MODIFIERS}${TYPE}\s+(${NAME}(?:\s*,\s*${NAME})*)\s*(?:=(?!=)([\s\S]+))?$`, 'i');
 const PROPERTY_RE = new RegExp(String.raw`^${MODIFIERS}${TYPE}\s+(${NAME})$`, 'i');
 
 interface Part {
@@ -168,16 +172,19 @@ export interface ApexText {
 }
 
 interface Assignment {
+  scope: number;
   kind: 'set';
   target: string;
   value: string;
 }
 interface Returned {
+  scope: number;
   kind: 'return';
   from: string;
   value: string;
 }
 interface Run {
+  scope: number;
   kind: 'run';
   value: string;
 }
@@ -188,7 +195,14 @@ class ApexTracer {
   /** Fields of the project's own classes, by name. */
   private readonly members = new Map<string, Value>();
   private readonly returned = new Map<string, Value>();
-  private readonly methods = new Map<string, Array<string[]>>();
+  private readonly methods = new Map<string, Array<{ parameters: string[]; scope: number }>>();
+  /** Names declared in each method. The same name in another method is another variable. */
+  private readonly locals: Array<Set<string>> = [new Set()];
+  /** Method that the step being read belongs to. */
+  private scope = 0;
+  private readonly constructors = new Set<string>();
+  private readonly properties = new Set<string>();
+  private readonly dynamic = new Map<string, Value>();
   /** Variables whose object is filled after it was assigned or passed in. */
   private readonly filled = new Set<string>();
   /** Fields of the classes in the text, which their own methods set without naming the object. */
@@ -201,22 +215,30 @@ class ApexTracer {
   public constructor(
     private readonly linked: LinkedApex,
     private readonly schema: ObjectSchema,
-    records: Array<{ name: string; type: string }>
+    /** What the inputs hold, by name. */
+    inputs: Map<string, Value>,
+    /** Name of the invocable method. */
+    private readonly entry: string,
+    private readonly knowsType: (name: string) => boolean
   ) {
     this.unfollowed = new Set(linked.handOffs.map((h) => h.label.toLowerCase()));
-    // An input can be a record, as in the data provider of a prompt template
-    for (const { name, type } of records) {
-      const value = Value.records({ object: type, related: new Map() });
+    this.readSteps(this.takeQueries(linked.code));
+    for (const [name, value] of inputs) {
       this.grow(this.members, name, value);
       this.grow(this.variables, name, value);
+      this.locals.forEach((names, scope) => {
+        if (names.has(name.toLowerCase()) && this.isEntryScope(scope)) this.grow(this.variables, this.inScope(name, scope), value);
+      });
     }
-    this.readSteps(this.takeQueries(linked.code));
   }
 
   public run(): void {
-    for (let before = -1; before !== this.size; ) {
+    const backwards = [...this.steps].reverse();
+    for (let before = -1, round = 0; before !== this.size; round++) {
       before = this.size;
-      for (const s of this.steps) {
+      // Arguments mostly travel down the text and results up, so take turns
+      for (const s of round % 2 === 0 ? this.steps : backwards) {
+        this.scope = s.scope;
         if (s.kind === 'set') this.assign(s.target, this.evaluate(s.value));
         else if (s.kind === 'return') this.grow(this.returned, s.from, this.evaluate(s.value));
         else this.evaluate(s.value);
@@ -229,6 +251,23 @@ class ApexTracer {
     const out = new Value().add(this.members.get(key), this.variables.get(key));
     for (const [variable, value] of this.variables) if (new RegExp(`^${key}_zz\\d+c_$`).test(variable)) out.add(value);
     return asText(this.schema, out);
+  }
+
+  /** The name under which a variable is kept, which includes the method that declares it. */
+  private inScope(name: string, scope = this.scope): string {
+    const key = name.toLowerCase();
+    return this.locals[scope].has(key) ? `${key}#${scope}` : key;
+  }
+
+  private isEntryScope(scope: number): boolean {
+    return (this.methods.get(this.entry) ?? []).some((m) => m.scope === scope);
+  }
+
+  private variable(name: string): Value {
+    const property = this.properties.has(name.toLowerCase()) ? this.returned.get(name.toLowerCase()) : undefined;
+    const key = this.inScope(name);
+    // A field can be set from outside the class, through the object
+    return new Value().add(this.variables.get(key), property, this.ownFields.has(key) ? this.members.get(key) : undefined);
   }
 
   public result(method: string): Value {
@@ -272,6 +311,18 @@ class ApexTracer {
 
   private readSteps(code: string): void {
     let method = '';
+    let scope = 0;
+    const local = (name: string): void => {
+      this.locals[scope].add(name.toLowerCase());
+    };
+    const step = (s: { kind: 'set'; target: string; value: string } | { kind: 'return'; from: string; value: string } | { kind: 'run'; value: string }): void => {
+      this.steps.push({ ...s, scope });
+    };
+    /** `a = b = c` gives both the last value. */
+    const assignment = (target: string, value: string): void => {
+      const parts = splitTop(value, /(?<![=!<>+\-*/])=(?![=>])/);
+      for (const t of [target, ...parts.slice(0, -1)]) step({ kind: 'set', target: t.replace(/\+$/, '').trim(), value: parts.at(-1)! });
+    };
     const classes: number[] = [];
     for (const { text, end, depth } of statementsOf(code)) {
       if (!text) continue;
@@ -280,6 +331,8 @@ class ApexTracer {
       else if (classes.at(-1) === depth - 1) {
         const field = FIELD_RE.exec(text)?.[1];
         if (field) this.ownFields.add(field.toLowerCase());
+        // Between methods, names are fields
+        scope = 0;
       }
       if (end === '{' && !/^(?:return|new|else|throw|if|for|while|do|try|catch|switch|when)\b/i.test(text)) {
         const declared = DECLARATION_RE.exec(text);
@@ -288,52 +341,65 @@ class ApexTracer {
         if (m) {
           method = m[1].toLowerCase();
           const names = argumentsAt(text, m[0].length).flatMap((p) => /([A-Za-z_]\w*)\s*$/.exec(p)?.[1].toLowerCase() ?? []);
-          this.methods.set(method, [...(this.methods.get(method) ?? []), names]);
+          scope = this.locals.push(new Set()) - 1;
+          names.forEach(local);
+          if (constructor) this.constructors.add(method);
+          this.methods.set(method, [...(this.methods.get(method) ?? []), { parameters: names, scope }]);
           continue;
         }
         const property = PROPERTY_RE.exec(text);
-        if (property && !/\b(?:class|interface|enum)\b/i.test(text)) method = `${property[1]}`.toLowerCase();
+        if (property && !/\b(?:class|interface|enum)\b/i.test(text)) {
+          method = property[1].toLowerCase();
+          this.properties.add(method);
+          scope = this.locals.push(new Set(['value'])) - 1;
+        }
         continue;
       }
       const loop = LOOP_RE.exec(text);
       if (loop) {
-        this.steps.push({ kind: 'set', target: loop[1], value: loop[2] });
+        local(loop[1]);
+        step({ kind: 'set', target: loop[1], value: loop[2] });
         continue;
       }
       const returned = /^return\b([\s\S]+)$/i.exec(text);
       if (returned) {
-        this.steps.push({ kind: 'return', from: method, value: returned[1] });
+        step({ kind: 'return', from: method, value: returned[1] });
         continue;
       }
       const inside = /^(?:if|while|for|switch\s+on)\s*(?=\()/i.exec(text);
       if (inside) {
-        this.steps.push({ kind: 'run', value: text.slice(inside[0].length) });
+        step({ kind: 'run', value: text.slice(inside[0].length) });
         continue;
       }
       const declared = DECLARED_RE.exec(text);
       if (declared) {
-        const [first, ...more] = splitTop(declared[3], /,/);
-        if (VALUE_TYPE_RE.test(declared[1].trim())) this.steps.push({ kind: 'run', value: declared[3] });
+        const isField = classes.at(-1) === depth - 1;
+        if (!isField) local(declared[2]);
+        const [first, ...more] = splitTop(declared[3].replace(new RegExp(GENERIC, 'g'), ''), /,/);
+        if (VALUE_TYPE_RE.test(declared[1].trim())) step({ kind: 'run', value: declared[3] });
         else {
-          this.readAssignment(declared[2], first);
+          assignment(declared[2], first);
           for (const m of more) {
-            const next = /^\s*([A-Za-z_]\w*)\s*=(?!=)([\s\S]+)$/.exec(m);
-            if (next) this.readAssignment(next[1], next[2]);
+            const next = /^\s*([A-Za-z_]\w*)\s*(?:=(?!=)([\s\S]+))?$/.exec(m);
+            if (next && !isField) local(next[1]);
+            if (next?.[2]) assignment(next[1], next[2]);
           }
         }
         continue;
       }
+      const plain = UNSET_RE.exec(text);
+      if (plain && !/^(?:return|throw|insert|update|upsert|delete|undelete|merge|new|else)\b/i.test(text)) {
+        if (classes.at(-1) !== depth - 1) plain[1].split(',').forEach((n) => local(/^\s*(\w+)/.exec(n)![1]));
+        // `String a, b = text`
+        const last = plain[2] === undefined ? undefined : plain[1].split(',').at(-1)!.trim();
+        if (last) assignment(last, plain[2]);
+        continue;
+      }
       const assigned = ASSIGNED_RE.exec(text);
       // The name of an `f(a = b)` argument isn't assigned
-      if (assigned && (assigned[1].match(/\(/g) ?? []).length === (assigned[1].match(/\)/g) ?? []).length) this.readAssignment(assigned[1], assigned[2]);
-      else this.steps.push({ kind: 'run', value: text });
+      if (assigned && (assigned[1].match(/\(/g) ?? []).length === (assigned[1].match(/\)/g) ?? []).length) assignment(assigned[1], assigned[2]);
+      else step({ kind: 'run', value: text });
     }
-  }
-
-  /** `a = b = c` gives both the last value. */
-  private readAssignment(target: string, value: string): void {
-    const parts = splitTop(value, /(?<![=!<>+\-*/])=(?![=>])/);
-    for (const t of [target, ...parts.slice(0, -1)]) this.steps.push({ kind: 'set', target: t.replace(/\+$/, '').trim(), value: parts.at(-1)! });
   }
 
   /** Puts a value in a variable or in the field at the end of a path, and in the object that holds it. */
@@ -344,7 +410,13 @@ class ApexTracer {
     const last = parts.at(-1)!;
     const [head] = parts;
     if (parts.length === 1) {
-      this.grow(this.variables, head.name, value);
+      const name = head.name.toLowerCase();
+      this.grow(this.variables, this.inScope(name), value);
+      // Joined code has `line = line` for `this.line = line`, so this can be the field
+      if (this.ownFields.has(name) && this.locals[this.scope].has(name)) {
+        this.grow(this.variables, name, value);
+        this.grow(this.members, name, value);
+      }
       return;
     }
     if (!last.args) {
@@ -353,9 +425,10 @@ class ApexTracer {
       if (/^this(?:_zz\d+s_)?$/i.test(head.name)) this.grow(this.variables, last.name, value);
     }
     if (!/^this$/i.test(head.name)) {
-      this.grow(this.variables, head.name, asText(this.schema, value));
-      if (last.args) this.grow(this.variables, head.name, value);
-      this.filled.add(head.name.toLowerCase());
+      const key = this.inScope(head.name);
+      this.grow(this.variables, key, asText(this.schema, value));
+      if (last.args) this.grow(this.variables, key, value);
+      this.filled.add(key);
     }
   }
 
@@ -381,7 +454,7 @@ class ApexTracer {
     const parts = this.parts(text);
     if (parts && parts.length > 0) return this.follow(parts);
     // Not understood, so any value named in it could come through
-    return new Value().add(...(text.match(/[A-Za-z_]\w*/g) ?? []).map((n) => this.variables.get(n.toLowerCase())));
+    return new Value().add(...(text.match(/[A-Za-z_]\w*/g) ?? []).map((n) => this.variable(n)));
   }
 
   /** Splits `a.b(c)[0].d` into its names and calls. A group or a literal comes first as `(...)`. */
@@ -443,7 +516,10 @@ class ApexTracer {
     else if (head.args) value = this.call(head.name, head.args, new Value(), label);
     else {
       const query = /^query(\d+)_zzq$/.exec(head.name);
-      value = query ? this.queries[Number(query[1])] : new Value().add(this.variables.get(head.name.toLowerCase()));
+      value = query ? this.queries[Number(query[1])] : this.variable(head.name);
+      // `Missing.latestText`: a class that isn't there
+      const first = rest[0];
+      if (!query && first && !first.args && !/^(?:this|super|null)$/i.test(head.name) && this.isUnknownClass(head.name)) value.unread.add(`${head.name}.${first.name}`);
     }
     let path = head.name;
     rest.forEach((part, i) => {
@@ -452,7 +528,7 @@ class ApexTracer {
       if (!part.args) {
         const holder = value;
         const key = part.name.toLowerCase();
-        value = readField(this.schema, holder.records.values(), part.name).add(this.members.get(key), this.ownFields.has(key) ? this.variables.get(key) : undefined);
+        value = readField(this.schema, holder.records.values(), part.name).add(this.members.get(key), this.ownFields.has(key) ? this.variables.get(key) : undefined, this.properties.has(key) ? this.returned.get(key) : undefined);
         holder.unread.forEach((u) => value.unread.add(u));
         return;
       }
@@ -465,8 +541,15 @@ class ApexTracer {
         this.fill(parts.slice(0, -1), given);
       }
       value = this.call(part.name, part.args, value, label);
+      // Feeds, prompt templates and Data Cloud queries return text that others wrote
+      if (/^ConnectApi\./i.test(path)) value = new Value().add(value, Value.unread(path));
     });
     return value;
+  }
+
+  private isUnknownClass(name: string): boolean {
+    const known = this.locals[this.scope].has(name.toLowerCase()) || this.ownFields.has(name.toLowerCase()) || this.linked.variables.has(name.toLowerCase());
+    return !known && !/_zz/.test(name) && !this.knowsType(name) && /^[A-Z]/.test(name);
   }
 
   private fill(receiver: Part[], value: Value): void {
@@ -475,12 +558,14 @@ class ApexTracer {
     if (fields.length > 0) this.grow(this.members, fields.at(-1)!.name, value);
     const [head] = receiver;
     if (head.args || /^this$/i.test(head.name)) return;
-    this.grow(this.variables, head.name, value);
-    this.filled.add(head.name.toLowerCase());
+    this.grow(this.variables, this.inScope(head.name), value);
+    this.filled.add(this.inScope(head.name));
   }
 
   private construct({ name, args = [] }: Part): Value {
     const type = name.slice(4);
+    const key = type.split('.').at(-1)!.toLowerCase();
+    if (this.constructors.has(key)) this.pass(key, args, args.map((a) => this.evaluate(a)));
     const out = new Value();
     for (const a of args) {
       // `new Case(Description = text)`, `new Map<Id, String>{ id => text }`
@@ -491,21 +576,26 @@ class ApexTracer {
     return out;
   }
 
+  /** Gives the arguments to the methods of that name. False when there is none. */
+  private pass(key: string, args: string[], values: Value[]): boolean {
+    const overloads = (this.methods.get(key) ?? []).filter((m) => m.parameters.length === args.length);
+    for (const { parameters, scope } of overloads) {
+      parameters.forEach((name, i) => {
+        const p = this.inScope(name, scope);
+        this.grow(this.variables, p, values[i]);
+        // A list that the method adds to is the caller's own list
+        const argument = args[i].trim();
+        if (this.filled.has(p) && /^[A-Za-z_]\w*$/.test(argument)) this.assign(argument, this.variables.get(p) ?? new Value());
+      });
+    }
+    return overloads.length > 0;
+  }
+
   private call(name: string, args: string[], receiver: Value, label: string): Value {
     const key = name.toLowerCase();
     const values = args.map((a) => this.evaluate(a));
-    const overloads = (this.methods.get(key) ?? []).filter((p) => p.length === args.length);
-    if (overloads.length > 0) {
-      for (const parameters of overloads) {
-        parameters.forEach((p, i) => {
-          this.grow(this.variables, p, values[i]);
-          // A list that the method adds to is the caller's own list
-          const argument = args[i].trim();
-          if (this.filled.has(p) && /^[A-Za-z_]\w*$/.test(argument)) this.assign(argument, this.variables.get(p) ?? new Value());
-        });
-      }
-      return new Value().add(this.returned.get(key));
-    }
+    if (/^(?:this|super)$/.test(key)) for (const c of this.constructors) this.pass(c, args, values);
+    if (this.pass(key, args, values)) return new Value().add(this.returned.get(key));
     if (FACT_RE.test(name)) return new Value();
     const out = new Value().add(receiver, ...values);
     const unread = this.unfollowed.has(label.toLowerCase());
@@ -520,26 +610,47 @@ class ApexTracer {
     return /^(?:serialize\w*|valueOf|format|join|escape\w*|toString)$/i.test(name) ? asText(this.schema, out) : out;
   }
 
-  /** Every string that the expression can be, with unknown parts marked. */
-  private literal(expression: string, depth = 0): string {
+  /**
+   * Every string that the expression can be, with unknown parts marked. `seen` holds the variables being
+   * read, because `q = q + '...'` only adds to what is already there.
+   */
+  private literal(expression: string, seen: string[], budget: { left: number }): string {
+    if (budget.left <= 0) return UNKNOWN;
     return splitTop(expression, /\+/)
       .map((part) => {
+        budget.left -= 1;
         const text = part.trim();
         if (/^'[\s\S]*'$/.test(text)) return text.slice(1, -1).replace(/\\'/g, "'");
         const format = /^String\s*\.\s*format\s*(?=\()/i.exec(text);
-        if (format && depth < 4) return this.literal(argumentsAt(text, format[0].length)[0] ?? '', depth + 1).replace(/\{\d+\}/g, UNKNOWN);
-        const builds = /^(?:this\s*\.\s*)?([A-Za-z_]\w*)$/.exec(text);
-        const values = builds && this.steps.flatMap((s) => (s.kind === 'set' && s.target.replace(/^this\s*\.\s*/i, '').toLowerCase() === builds[1].toLowerCase() ? [s.value] : []));
-        if (!values || values.length === 0 || depth >= 4) return UNKNOWN;
-        return values.map((v) => (v.trim() === text ? '' : this.literal(v, depth + 1))).join(' ');
+        if (format) return this.literal(argumentsAt(text, format[0].length)[0] ?? '', seen, budget).replace(/\{\d+\}/g, UNKNOWN);
+        const name = /^(?:this\s*\.\s*)?([A-Za-z_]\w*)$/.exec(text)?.[1];
+        const key = name && this.inScope(name);
+        if (!key) return UNKNOWN;
+        if (seen.includes(key)) return '';
+        const builds = this.steps.flatMap((s) => (s.kind === 'set' && this.inScope(s.target.replace(/^this\s*\.\s*/i, ''), s.scope) === key ? [s] : []));
+        if (builds.length === 0) return UNKNOWN;
+        const { scope } = this;
+        const values = builds.map((b) => {
+          this.scope = b.scope;
+          return this.literal(b.value, [...seen, key], budget);
+        });
+        this.scope = scope;
+        return values.join(' ');
       })
       .join('');
   }
 
   private dynamicQuery(argument: string): Value {
-    const soql = this.literal(argument);
-    const records = /^\s*find\b/i.test(soql) ? readSearch(this.schema, soql) : [...soql.split(/(?=\bselect\b)/i)].reduce<string[]>(joinSubqueries, []).flatMap((q) => readSelect(this.schema, q) ?? []);
-    return records.length > 0 ? Value.records(...records) : Value.unread('a query built at run time');
+    const key = `${this.scope}:${argument}`;
+    let value = this.dynamic.get(key);
+    if (!value) {
+      const budget = { left: MAX_QUERY_PARTS };
+      const soql = this.literal(argument, [], budget);
+      const records = /^\s*find\b/i.test(soql) ? readSearch(this.schema, soql) : soql.split(/(?=\bselect\b)/i).reduce<string[]>(joinSubqueries, []).flatMap((q) => readSelect(this.schema, q) ?? []);
+      value = records.length > 0 && budget.left > 0 ? Value.records(...records) : Value.unread('a query built at run time');
+      this.dynamic.set(key, value);
+    }
+    return value;
   }
 }
 
@@ -552,7 +663,13 @@ function joinSubqueries(done: string[], next: string): string[] {
 }
 
 /** Traces an action's class, joined with the methods it calls in other classes. */
-export function traceApexText(linked: LinkedApex, schema: ObjectSchema): ApexText {
+export function traceApexText(
+  linked: LinkedApex,
+  schema: ObjectSchema,
+  knowsType: (name: string) => boolean,
+  /** Values passed in, by the name of the input. */
+  given = new Map<string, Value>()
+): ApexText {
   const fields = [...linked.own.matchAll(new RegExp(String.raw`@InvocableVariable\s*(?:\((?:'(?:\\.|[^'\\])*'|[^')])*\))?\s*${MODIFIERS}(${TYPE})\s+(${NAME})`, 'gi'))].map((m) => ({ type: m[1], name: m[2] }));
   const element = (type: string): string => /<\s*(?:\w+\s*,\s*)?([\w.]+)\s*>$/.exec(type)?.[1] ?? type.replace(/\s*\[\s*\]$/, '');
   const [, entry = '', open = ''] = /@InvocableMethod\b(?:\s*\((?:'(?:\\.|[^'\\])*'|[^')])*\))?[^;{}(]*?([A-Za-z_]\w*)\s*(\()/i.exec(linked.own) ?? [];
@@ -563,19 +680,28 @@ export function traceApexText(linked: LinkedApex, schema: ObjectSchema): ApexTex
   const start = request ? new RegExp(String.raw`\bclass\s+${request.split('.').at(-1)}\b[^{]*(?=\{)`, 'i').exec(linked.own) : null;
   const body = start ? linked.own.slice(start.index, endOf(linked.own, start.index + start[0].length)) : '';
   const isObject = (type: string): boolean => /__c$/i.test(type) || schema.textOf(type).length > 0;
-  const inputs = [
-    ...fields.filter((f) => new RegExp(String.raw`\s${f.name}\s*[;{=]`).test(body)).map((f) => ({ name: f.name, type: element(f.type) })),
-    ...(parameter ? [{ name: parameter, type: request }] : []),
-  ].filter((f) => isObject(f.type));
-  const tracer = new ApexTracer(linked, schema, inputs);
+  const requested = fields.filter((f) => new RegExp(String.raw`\s${f.name}\s*[;{=]`).test(body)).map((f) => ({ name: f.name, type: element(f.type) }));
+  const inputs = new Map<string, Value>();
+  for (const { name, type } of [...requested, ...(parameter ? [{ name: parameter, type: request }] : [])]) {
+    const passed = name === parameter ? [...given.values()] : [...given].filter(([n]) => n.toLowerCase() === name.toLowerCase()).map(([, v]) => v);
+    const value = new Value().add(isObject(type) ? Value.records({ object: type, related: new Map() }) : undefined);
+    // A list of plain values receives them itself. A request class has a field for each.
+    if (!VALUE_TYPE_RE.test(type) && (name !== parameter || requested.length === 0)) value.add(...passed);
+    if (value.size > 0) inputs.set(name, value);
+  }
+  // The request can be a class of another file, whose fields aren't listed here
+  for (const [name, value] of given) if (!fields.some((f) => f.name.toLowerCase() === name.toLowerCase())) inputs.set(name, value);
+  const tracer = new ApexTracer(linked, schema, inputs, entry.toLowerCase(), knowsType);
   tracer.run();
+  // Without the parent class, it is not known what its constructor keeps
+  const parent = linked.handOffs.some((h) => /^super$/i.test(h.label)) ? Value.unread('the constructor of a parent class') : undefined;
   const named = new Map(fields.map((f) => [f.name.toLowerCase(), f]));
   return {
     outputs: fields.filter((f) => !VALUE_TYPE_RE.test(element(f.type))).map((f) => f.name),
     output(name) {
       const known = named.get(name.toLowerCase());
-      if (known) return VALUE_TYPE_RE.test(element(known.type)) ? new Value() : tracer.field(name);
-      return tracer.result(entry).add(tracer.field(name));
+      if (known) return VALUE_TYPE_RE.test(element(known.type)) ? new Value() : tracer.field(name).add(parent);
+      return tracer.result(entry).add(tracer.field(name), parent);
     },
   };
 }

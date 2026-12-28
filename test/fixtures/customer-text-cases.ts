@@ -20,6 +20,7 @@ interface ActionSpec {
   confirm?: boolean;
   bind?: string[];
   gate?: string;
+  set?: string[];
 }
 
 const pad = (n: number, lines: string[]): string => lines.map((l) => ' '.repeat(n) + l).join('\n');
@@ -38,6 +39,7 @@ export function topic(name: string, actions: ActionSpec[], kind = 'subagent'): s
   const uses = actions.flatMap((a) => [
     `${a.name}: @actions.${a.name}`,
     ...(a.bind ?? ['recordId = ...']).map((b) => `    with ${b}`),
+    ...(a.set ?? []).map((v) => `    set ${v}`),
     ...(a.gate ? [`    available when ${a.gate}`] : []),
   ]);
   return `${kind} ${name}:
@@ -57,6 +59,8 @@ export function agentOf(topics: string, employee = false): string {
     agent_type: "${employee ? 'AgentforceEmployeeAgent' : 'AgentforceServiceAgent'}"
 variables:
     confirmed: mutable boolean = False
+    urgent: mutable boolean = False
+    kept: mutable string = ""
     contact_id: linked string
         source: @MessagingEndUser.ContactId
 ${topics}`;
@@ -677,4 +681,101 @@ export const SECOND_SAFE: TextCase[] = [
     agent: one([read('apex://Two'), credit]),
     files: { ...CREDIT, ...apex('Two', ['String summary'], `Case c = [SELECT CaseNumber, Description FROM Case WHERE Id = :r.recordId]; Integer n = c.Description == null ? 0 : c.Description.length(); o.summary = c.CaseNumber + ' (' + n + ')';`) },
   },
+];
+
+/** An action whose class reads text, next to one that changes an account. */
+const reading = (name: string, expect: TextCase['expect'], body: string, extra = '', files: Record<string, string> = {}): TextCase => ({
+  name, expect, agent: one([read('apex://Reader'), credit]), files: { ...CREDIT, ...apex('Reader', ['String summary'], body, extra), ...files },
+});
+/** An action that returns case text, next to one with this class. */
+const doing = (name: string, expect: TextCase['expect'], body: string, more: Partial<ActionSpec> = {}, extra = ''): TextCase => ({
+  name, expect, agent: one([caseReader, act('apex://Doer', more)]), files: { ...CASE_READER, ...apex('Doer', ['Boolean done'], body, extra) },
+});
+const targeting = (name: string, expect: TextCase['expect'], target: string, files: Record<string, string> = {}): TextCase => ({
+  name, expect, agent: one([caseReader, act(target, { name: 'crm_step' })]), files: { ...CASE_READER, ...files },
+});
+const written = (object: string, name: string, expect: TextCase['expect']): TextCase =>
+  reading(`who wrote ${object}.${name}`, expect, `${object} x = [SELECT ${name} FROM ${object} WHERE Id = :r.recordId]; o.summary = x.${name};`, '', field(object, name, 'LongTextArea'));
+const HIDDEN = read('apex://CaseReader', ['summary: string|filter_from_agent: True'], { set: ['@variables.kept = @outputs.summary'] });
+const DESCRIPTION = '[SELECT Description FROM Case LIMIT 1].Description';
+
+/** Causes found in the review of the first version, with other examples than the reviewer's. */
+export const REVIEW: TextCase[] = [
+  reading('map of lists', 'high', `Map<Id, List<CaseComment>> m = new Map<Id, List<CaseComment>>(); for (CaseComment c : [SELECT ParentId, CommentBody FROM CaseComment]) { m.put(c.ParentId, new List<CaseComment>()); m.get(c.ParentId).add(c); } o.summary = m.get(r.recordId)[0].CommentBody;`),
+  reading('map filled where it is declared', 'high', `Case c = [SELECT Subject FROM Case LIMIT 1]; Map<String, String> m = new Map<String, String>{ 'a' => c.Subject, 'b' => 'x' }; o.summary = m.get('a');`),
+  reading('getter that uses another getter', 'high', 'o.summary = shown;', `static Case current { get { if (current == null) { current = [SELECT Description FROM Case LIMIT 1]; } return current; } set; } static String shown { get { return current.Description; } }`),
+  reading('getter over a field set from outside', 'high', `Box b = new Box(); b.c = [SELECT Description FROM Case LIMIT 1]; o.summary = b.shown;`, 'class Box { Case c; String shown { get { return this.c.Description; } } }'),
+  reading('constructor that calls another', 'high', `Card k = new Card(${DESCRIPTION}); o.summary = k.line;`, 'class Card { String line; Card(String a) { this(a, 1); } Card(String b, Integer n) { line = b; } }'),
+  reading('Chatter feed', 'gap', 'ConnectApi.FeedElementPage p = ConnectApi.ChatterFeeds.getFeedElementsFromFeed(null, ConnectApi.FeedType.Record, r.recordId); o.summary = p.elements[0].body.text;'),
+  reading('field of a class that is missing', 'gap', 'String n = Helper.LAST_NOTE; o.summary = n;'),
+  reading('enums, labels and the user', 'none', `o.summary = Mode.FAST.name() + System.Label.Hello + UserInfo.getName();`, 'enum Mode { FAST, SLOW }'),
+  reading('same loop variable in another method', 'none', 'for (Order x : [SELECT Status FROM Order]) o.summary = x.Status;', `static void other() { for (Case x : [SELECT Description FROM Case]) { String t = x.Description; } }`),
+  reading('same local without a first value', 'none', `String msg; msg = 'ok'; o.summary = msg;`, `static String other() { String msg; msg = ${DESCRIPTION}; return msg; }`),
+  reading('same constructor parameter name', 'none', `Card k = new Card('fixed'); o.summary = k.line;`, `static void other() { String text = ${DESCRIPTION}; } class Card { String line; Card(String text) { line = text; } }`),
+  reading('query built in forty steps', 'high', `String q = 'SELECT Description FROM Case WHERE IsClosed = false'; ${`q = q + ' AND Id != null'; `.repeat(40)} o.summary = (String) Database.query(q)[0].get('Description');`),
+  {
+    name: 'hidden text handed to a class', expect: 'high',
+    agent: one([HIDDEN, read('apex://Tidy', text, { name: 'tidy', bind: ['recordId = @variables.kept'] }), credit]),
+    files: { ...CREDIT, ...CASE_READER, ...apex('Tidy', ['String summary'], 'o.summary = r.recordId.trim();') },
+  },
+  {
+    name: 'hidden text handed to a template', expect: 'high',
+    agent: one([HIDDEN, read('generatePromptResponse://Tidy', ['promptResponse: string'], { name: 'tidy', bind: ['"Input:Draft" = @variables.kept'] }), credit]),
+    files: { ...CREDIT, ...CASE_READER, ...template('Tidy', 'Shorten: {!$Input:Draft}', input('Draft', 'primitive://String')) },
+  },
+  {
+    name: 'hidden text that only decides a yes or no', expect: 'none',
+    agent: one([HIDDEN, read('apex://Tidy', ['summary: boolean'], { name: 'tidy', bind: ['recordId = @variables.kept'] }), credit]),
+    files: { ...CREDIT, ...CASE_READER, ...apex('Tidy', ['Boolean summary'], `o.summary = r.recordId.contains('x');`) },
+  },
+  {
+    name: 'Flow hands case text to a class', expect: 'high',
+    agent: one([read('flow://Pass'), credit]),
+    files: {
+      ...CREDIT, ...apex('Tidy', ['String summary'], 'o.summary = r.recordId.trim();'),
+      ...flow('Pass', variable('summary') + lookup('Get_Case', 'Case') + '<actionCalls><name>T</name><actionName>Tidy</actionName><actionType>apex</actionType><inputParameters><name>recordId</name><value><elementReference>Get_Case.Description</elementReference></value></inputParameters><outputParameters><assignToReference>summary</assignToReference><name>summary</name></outputParameters></actionCalls>'),
+    },
+  },
+  doing('object whose name only ends in "log"', 'high', 'Dialog__c d = new Dialog__c(Id = r.recordId); update d;'),
+  doing('log that is deleted', 'high', 'delete [SELECT Id FROM Access_Log__c];'),
+  doing('new log entry', 'none', 'CallLog__c l = new CallLog__c(); insert l;'),
+  doing('parameter that is a log in another method', 'high', 'pay(new List<Payout__c>{ new Payout__c() });', {}, 'static void note(List<Event_Log__c> items) { insert items; } static void pay(List<Payout__c> items) { insert items; }'),
+  doing('verification that waives a fee', 'high', 'Fee__c f = new Fee__c(Id = r.recordId, Waived__c = true); update f;', { name: 'verify_otp' }),
+  doing('verification that reads pay', 'high', 'Contact c = [SELECT Annual_Salary__c FROM Contact WHERE Id = :r.recordId];', { name: 'authenticate_person' }),
+  doing('verification that reads a birth date and notes the result', 'none', 'Contact c = [SELECT Id, Birthdate FROM Contact WHERE Id = :r.recordId]; c.Verified_On__c = System.now(); update c;', { name: 'verify_customer' }),
+  doing('password reset', 'high', 'System.resetPassword(r.recordId, true);'),
+  doing('confirmation together with another condition', 'medium', 'delete new Asset(Id = r.recordId);', { gate: '(@variables.confirmed == True) and not @variables.urgent' }),
+  doing('confirmation or another condition', 'high', 'delete new Asset(Id = r.recordId);', { gate: '@variables.confirmed or @variables.urgent' }),
+  doing('private field in a query built from strings', 'high', `String f = 'Id, Passport_Number__c'; List<SObject> x = Database.query('SELECT ' + f + ' FROM Contact');`),
+  doing('sentence with select and from', 'none', `String m = 'Please select a bank account from the list';`),
+  ...['Tax_File_Number__c', 'DateOfBirth__c', 'Medical_Notes__c', 'SSN__c'].map((f) => doing(`reads ${f}`, 'high', `List<Contact> c = [SELECT ${f} FROM Contact];`)),
+  ...['River_Bank__c', 'Tax_Rate__c', 'Account_Type__c', 'Salary_Review_Date__c'].map((f) => doing(`reads ${f}`, 'none', `List<Contact> c = [SELECT ${f} FROM Contact];`)),
+  targeting('external service with a neutral name', 'gap', 'externalService://Crm.call'),
+  targeting('tool on another server', 'gap', 'mcpTool://crm.step'),
+  targeting('knowledge search', 'none', 'standardInvocableAction://streamKnowledgeSearch'),
+  targeting('Flow with a subflow that is missing', 'gap', 'flow://Outer', flow('Outer', '<subflows><name>S</name><flowName>Elsewhere</flowName></subflows>')),
+  targeting('Flow that stores all fields and uses pay', 'high', 'flow://Pay', flow('Pay', variable('done') + lookup('Get_Person', 'Employee__c') + assign('done', 'Get_Person.Base_Salary__c'))),
+  {
+    name: 'script passes the text to a harmful action', expect: 'high',
+    agent: `${one([{ ...caseReader, set: ['@variables.kept = @outputs.summary'] }])}    after_reasoning:\n        run @actions.act_on_it\n            with recordId = @variables.kept\n`.replace('    actions:\n', '    actions:\n        act_on_it:\n            description: "x"\n            target: "apex://CreditDesk"\n            inputs:\n                recordId: string\n'),
+    files: { ...CREDIT, ...CASE_READER },
+  },
+  {
+    name: 'script runs an action that the text cannot reach', expect: 'none',
+    agent: `${one([caseReader])}    after_reasoning:\n        run @actions.act_on_it\n            with recordId = @variables.contact_id\n`.replace('    actions:\n', '    actions:\n        act_on_it:\n            description: "x"\n            target: "apex://CreditDesk"\n            inputs:\n                recordId: string\n'),
+    files: { ...CREDIT, ...CASE_READER },
+  },
+  written('Knowledge_Feedback__c', 'Body__c', 'medium'),
+  written('Employee_Complaint__c', 'Details__c', 'medium'),
+  written('Chat_Log__c', 'Body__c', 'medium'),
+  written('Support_Request__c', 'Details__c', 'high'),
+  written('Survey_Response__c', 'Answer__c', 'high'),
+  written('Survey_Response__c', 'Question__c', 'none'),
+  written('Quiz_Question__c', 'Text__c', 'none'),
+  written('Refund_Policy__c', 'Text__c', 'none'),
+  written('News_Item__c', 'Body__c', 'none'),
+  written('Canned_Reply__c', 'Message__c', 'none'),
+  written('Case', 'Rejection_Reason__c', 'none'),
+  written('Case', 'Return_Reason__c', 'high'),
+  written('CaseFeed', 'Body', 'medium'),
 ];

@@ -183,8 +183,8 @@ const SOURCE_RE = /^source:\s*(.+)$/;
 const VISIBILITY_RE = /^visibility:\s*"?(\w+)"?/;
 
 const RUN_WITH_RE = /^run\s+@actions\.([A-Za-z_][A-Za-z0-9_]*)/;
-const WITH_RE = /with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)/;
-const WITH_RE_GLOBAL = /with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^,\n]+)/g;
+const WITH_RE = /with\s+"?([A-Za-z_][\w:.]*)"?\s*=\s*(.+)/;
+const WITH_RE_GLOBAL = /with\s+"?([A-Za-z_][\w:.]*)"?\s*=\s*([^,\n]+)/g;
 const SET_RE = /^set\s+@variables\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)/;
 const TRANS_RE = /transition to @(?:subagent|topic)\.([A-Za-z_][A-Za-z0-9_]*)/;
 
@@ -194,7 +194,8 @@ const ACTION_USE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@actions\.([A-Za-z_][A-Za
 const ACTION_ESCALATE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@utils\.escalate/;
 const ACTION_BARE_RE = /^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*:\s*(\|.*)?$/;
 const AVAILABLE_RE = /^available when (.+)$/;
-const WITH_ARG_RE = /^with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
+/** Inputs of prompt templates have quoted names, as in `with "Input:Draft" = ...`. */
+const WITH_ARG_RE = /^with\s+"?([A-Za-z_][\w:.]*)"?\s*=\s*(.*)$/;
 const SETVAR_RE = /^set @variables\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)/;
 const TARGET_RE = /^target:\s*"?([A-Za-z]+):\/\/([^"\s]+)"?/;
 const TYPED_FIELD_RE = /^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*:\s*([a-zA-Z]+)\s*$/;

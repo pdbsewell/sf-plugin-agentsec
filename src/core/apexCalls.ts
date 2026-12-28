@@ -317,6 +317,11 @@ export class ApexProject {
     return this.all.filter((c) => c === cls || this.lineage(c).includes(cls));
   }
 
+  /** Whether a name is a class of the project, a platform class or a record type. */
+  public knowsType(name: string): boolean {
+    return isPlatformType(name) || this.isRecord(name) || this.all.some((c) => same(c.name, name));
+  }
+
   public isRecord(type: string): boolean {
     return STANDARD_OBJECT_RE.test(type) || this.objects.has(type.toLowerCase());
   }

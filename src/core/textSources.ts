@@ -66,57 +66,58 @@ export class TextSources {
   }
 
   /** What each output of an action can carry. Outputs that can only hold numbers and the like are left out. */
-  public outputsOf(action: ProgramAction): Map<string, Value> {
+  public outputsOf(action: ProgramAction, given = new Map<string, Value>()): Map<string, Value> {
     const declared = Object.entries(action.outputsDef ?? {});
     const canHoldText = ([, field]: (typeof declared)[number]): boolean => !/^(?:boolean|number|integer|long|date|datetime|time|id)$/i.test(field.type.replace(/^list\[(\w+)\]$/i, '$1'));
     const names = declared.filter(canHoldText).map(([name]) => name);
     if (declared.length > 0 && names.length === 0) return new Map();
     const target = action.target.split('?')[0];
-    if (/^apex$/i.test(action.type)) return this.fromApex(target, names);
-    if (/^flow$/i.test(action.type)) return this.fromFlow(target, names);
-    if (PROMPT_TYPE_RE.test(action.type)) return new Map([[names[0] ?? 'promptResponse', this.template(target)]]);
+    if (/^apex$/i.test(action.type)) return this.fromApex(target, names, given);
+    if (/^flow$/i.test(action.type)) return this.fromFlow(target, names, given);
+    if (PROMPT_TYPE_RE.test(action.type)) return new Map([[names[0] ?? 'promptResponse', this.template(target, given)]]);
     // Articles that staff wrote
     if (/knowledge/i.test(`${action.type} ${target}`) || NO_TEXT_ACTION_RE.test(target)) return new Map();
     return new Map([[names[0] ?? 'output', Value.unread(`${action.type || 'action'} '${target || action.name}'`)]]);
   }
 
-  private fromApex(name: string, declared: string[]): Map<string, Value> {
-    const found = this.apex(name);
+  private fromApex(name: string, declared: string[], given: Map<string, Value>): Map<string, Value> {
+    const found = this.apex(name, given);
     if (!found) return new Map([[declared[0] ?? 'output', Value.unread(`Apex class '${name}', which is not in the project`)]]);
     const names = declared.length > 0 ? declared : [...found.outputs, 'output'];
     return new Map(names.map((n) => [n, found.output(n)]));
   }
 
-  private fromFlow(name: string, declared: string[]): Map<string, Value> {
-    const outputs = this.flow(name);
+  private fromFlow(name: string, declared: string[], given: Map<string, Value>): Map<string, Value> {
+    const outputs = this.flow(name, given);
     if (!outputs) return new Map([[declared[0] ?? 'output', Value.unread(`Flow '${name}', which is not in the project`)]]);
     if (declared.length === 0) return outputs;
     return new Map(declared.map((n) => [n, outputs.get(n.toLowerCase()) ?? new Value().add(...outputs.values())]));
   }
 
-  private apex(name: string): ApexText | undefined {
-    const key = name.toLowerCase();
+  private apex(name: string, given = new Map<string, Value>()): ApexText | undefined {
+    const key = `${name.toLowerCase()}|${describeInputs(given)}`;
     if (!this.apexText.has(key)) {
       const linked = this.linkedApex(name);
-      this.apexText.set(key, linked && traceApexText(linked, this.files.schema));
+      this.apexText.set(key, linked && traceApexText(linked, this.files.schema, (n) => this.project.knowsType(n), given));
     }
     return this.apexText.get(key);
   }
 
   /** The text that a template puts in its prompt, which its answer can repeat. */
-  private template(name: string): Value {
+  private template(name: string, given = new Map<string, Value>()): Value {
     const xml = this.files.templates.get(name.toLowerCase());
     if (xml === undefined) return Value.unread(`prompt template '${name}', which is not in the project`);
     const key = `template:${name.toLowerCase()}`;
     if (this.active.has(key)) return new Value();
     this.active.add(key);
     const out = new Value();
-    for (const version of activeVersions(xml)) out.add(this.templateVersion(version));
+    for (const version of activeVersions(xml)) out.add(this.templateVersion(version, given));
     this.active.delete(key);
     return out;
   }
 
-  private templateVersion(xml: string): Value {
+  private templateVersion(xml: string, given: Map<string, Value>): Value {
+    const inputs = new Map([...given].map(([n, v]) => [n.replace(/^Input:/i, '').toLowerCase(), v]));
     const { schema } = this.files;
     const out = new Value();
     const objects = new Map<string, string>();
@@ -138,7 +139,7 @@ export class TextSources {
       switch (kind.toLowerCase()) {
         case 'input': {
           const path = names.slice(1);
-          let value = Value.records(...record);
+          let value = new Value().add(Value.records(...record), path.length === 0 ? inputs.get(names[0].toLowerCase()) : undefined);
           for (const name of path) value = readField(schema, value.records.values(), name);
           out.add(asText(schema, value));
           break;
@@ -152,12 +153,12 @@ export class TextSources {
           break;
         }
         case 'apex': {
-          const found = this.apex(target);
+          const found = this.apex(target, inputs);
           out.add(found ? found.output('Prompt') : Value.unread(`Apex class '${target}', which is not in the project`));
           break;
         }
         case 'flow': {
-          const outputs = this.flow(target);
+          const outputs = this.flow(target, inputs);
           out.add(...(outputs ? outputs.values() : [Value.unread(`Flow '${target}', which is not in the project`)]));
           break;
         }
@@ -171,17 +172,18 @@ export class TextSources {
   }
 
   /** What each output of a Flow can carry, by lower-case name. */
-  private flow(name: string, given?: Map<string, Value>): Map<string, Value> | undefined {
+  private flow(name: string, given = new Map<string, Value>()): Map<string, Value> | undefined {
     const key = name.toLowerCase();
     const xml = this.files.flows.get(key);
     if (xml === undefined) return undefined;
-    const known = given ? undefined : this.flowText.get(key);
+    const cached = `${key}|${describeInputs(given)}`;
+    const known = this.flowText.get(cached);
     if (known) return known;
     if (this.active.has(`flow:${key}`)) return new Map();
     this.active.add(`flow:${key}`);
-    const outputs = this.traceFlow(xml, given ?? new Map());
+    const outputs = this.traceFlow(xml, given);
     this.active.delete(`flow:${key}`);
-    if (!given) this.flowText.set(key, outputs);
+    this.flowText.set(cached, outputs);
     return outputs;
   }
 
@@ -285,17 +287,22 @@ export class TextSources {
     const type = extractFirstTag(block, 'actionType') ?? '';
     const target = extractFirstTag(block, 'actionName') ?? '';
     if (flowName || /^flow$/i.test(type)) {
-      const outputs = this.flow(flowName ?? target, inputs.size > 0 ? inputs : undefined);
+      const outputs = this.flow(flowName ?? target, inputs);
       return outputs ? (o) => outputs.get(o.toLowerCase()) ?? new Value() : always(Value.unread(`Flow '${flowName ?? target}', which is not in the project`));
     }
     if (/^apex$/i.test(type)) {
-      const found = this.apex(target);
+      const found = this.apex(target, inputs);
       return found ? (o) => found.output(o) : always(Value.unread(`Apex class '${target}', which is not in the project`));
     }
-    if (PROMPT_TYPE_RE.test(type)) return always(this.template(target).add(...inputs.values()));
+    if (PROMPT_TYPE_RE.test(type)) return always(this.template(target, inputs));
     if (NO_TEXT_ACTION_RE.test(type) || /knowledge/i.test(`${type} ${target}`)) return always(new Value());
     return always(Value.unread(`${type} '${target}'`));
   }
+}
+
+/** Tells calls with different inputs apart. */
+function describeInputs(given: Map<string, Value>): string {
+  return [...given].map(([name, v]) => `${name}=${[...v.text.keys(), ...v.records.keys(), ...v.unread].join()}`).join(';').toLowerCase();
 }
 
 /** The version in use: the one the template names as active, or else the published ones. */
