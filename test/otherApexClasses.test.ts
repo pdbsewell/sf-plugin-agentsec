@@ -178,9 +178,28 @@ describe('queries and changes in other Apex classes (#83)', () => {
     }
   });
 
+  it('follows calls on a value in brackets', () => {
+    const service2 = cls('OrderSvc', 'public static Object make() { return new OrderSvc(); }\npublic void remove(String who) { delete new Contact(Id = who); }');
+    for (const apex of ['Object x = OrderSvc.make();\n((OrderSvc) x).remove(X);', '(new OrderSvc()).remove(X);', "((OrderSvc) JSON.deserialize('{}', OrderSvc.class)).remove(X);", 'new List<OrderSvc>{ new OrderSvc() }.get(0).remove(X);']) {
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes: [service2] }), CHANGE, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes: [service2] }), OWN_CHANGE, apex);
+    }
+  });
+
+  it('ignores test classes that stand in for the real one', () => {
+    const source = 'public interface Source { List<Order> mine(String c); }';
+    const real = 'public class RealSource implements Source { public List<Order> mine(String c) { return [SELECT Id FROM Order WHERE ContactId = :c]; } }';
+    const mock = '@IsTest private class MockSource implements Source { public List<Order> mine(String c) { return [SELECT Id FROM Order]; } }';
+    const apex = 'Source s = new RealSource();\nList<Order> o = s.mine(r.contactId);';
+    assert.deepEqual(check({ apex, classes: [source, real, mock] }), []);
+    assert.deepEqual(check({ apex, classes: [source, real, mock.replace('@IsTest private', 'public')] }), READ);
+  });
+
   it('follows work that runs later', () => {
     const job = 'public class CancelJob implements Queueable { private String id; public CancelJob(String id) { this.id = id; } public void execute(QueueableContext ctx) { delete new Order(Id = this.id); } }';
     assert.deepEqual(check({ apex: `${PROFILE}System.enqueueJob(new CancelJob(r.orderNumber));`, classes: [job] }), CHANGE);
+    const last = 'public class Last implements Finalizer { String id; public Last(String id) { this.id = id; } public void execute(FinalizerContext ctx) { delete new Order(Id = id); } }';
+    assert.deepEqual(check({ apex: `${PROFILE}System.attachFinalizer(new Last(r.orderNumber));`, classes: [last] }), CHANGE);
     const batch = (where: string): string =>
       `public class CancelBatch implements Database.Batchable<SObject> { String num; String who; public CancelBatch(String num, String who) { this.num = num; this.who = who; }
       public Database.QueryLocator start(Database.BatchableContext ctx) { return Database.getQueryLocator([SELECT Id FROM Order WHERE ${where}]); }
@@ -214,6 +233,8 @@ describe('queries and changes in other Apex classes (#83)', () => {
     const move = cls('Ids', 'public static void move(Order target, String v) { target.Id = v; }');
     const moved = 'Order o = [SELECT Id FROM Order WHERE ContactId = :r.contactId LIMIT 1];\nIds.move(o, r.orderNumber);\nupdate o;';
     assert.deepEqual(check({ apex: moved, classes: [move] }), CHANGE);
+    const put = cls('Ids', 'public static void move(List<Order> target, String v) { target.set(0, new Order(Id = v)); }');
+    assert.deepEqual(check({ apex: moved.replace('Order o =', 'List<Order> o ='), classes: [put] }), CHANGE);
     const swap = cls('Ids', 'public static void swap(WorkService.Req q) { q.contactId = q.orderNumber; }');
     assert.deepEqual(check({ apex: `${PROFILE}Ids.swap(r);\nList<Order> o = [SELECT Id FROM Order WHERE ContactId = :r.contactId];`, classes: [swap] }), READ);
   });
@@ -259,6 +280,42 @@ describe('calls that cannot be followed (#83)', () => {
     assert.deepEqual(check({ apex: apex('contactId'), classes: [store] }), []);
   });
 
+  it('does not trust a method name that platform classes also use', () => {
+    for (const apex of [
+      "((IOrders) Type.forName('X').newInstance()).remove(r.orderNumber);",
+      "OrderStore s = new OrderStore();\ns.put(r.orderNumber, 'Cancelled');",
+      'Refunds.getInstance().send(r.orderNumber);',
+      'Services.orders().remove(r.orderNumber);',
+    ]) {
+      assert.deepEqual(check({ apex: PROFILE + apex }), READ, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('r.orderNumber', 'r.contactId') }), [], apex);
+    }
+  });
+
+  it('keeps track of chat input on its way to the call', () => {
+    for (const apex of [
+      "String s = '';\ns += X;\nMissing.cancel(s);",
+      "String a = 'x', b = X;\nMissing.cancel(b);",
+      'String[] a = new String[1];\na[0] = X;\nMissing.cancel(a);',
+      "Map<String, String> m = new Map<String, String>();\nm.put(X, 'Cancelled');\nMissing.setStatus(m);",
+      'Missing.Req q = new Missing.Req();\nq.ids.add(X);\nMissing.cancel(q);',
+      'Missing.Req q = new Missing.Req();\nq.order.id = X;\nMissing.cancel(q);',
+      "JSONGenerator g = JSON.createGenerator(true);\ng.writeStringField('id', X);\nMissing.cancel(g.getAsString());",
+      'Builder b = new Builder();\nb.fill(X);\nMissing.cancel(b.text);',
+    ]) {
+      const classes = [cls('Builder', "public String text = '';\npublic void fill(String v) { text += v; }")];
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes }), READ, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes }), [], apex);
+    }
+  });
+
+  it('reports calls nested too deeply to follow, instead of failing', () => {
+    const chain = Array.from({ length: 3000 }, (_, i) => cls(`K${i}`, `public static void go(String a) { ${i < 2999 ? `K${i + 1}.go(a);` : 'delete new Order(Id = a);'} }`));
+    const { findings, gaps } = analyze({ apex: `${PROFILE}K0.go(r.orderNumber);`, classes: chain });
+    assert.deepEqual(findings.map((f) => f.ruleId), ['SBC-001b']);
+    assert.match(gaps.map((g) => g.reason).join(), /'K100\.go'/);
+  });
+
   it('names the call in the finding and in a coverage gap', () => {
     const { findings, gaps } = analyze({ apex: `${PROFILE}OrderCancelService.cancel(r.orderNumber);` });
     assert.match(findings[0].evidence, /could not be followed: OrderCancelService\.cancel/);
@@ -295,6 +352,7 @@ list1.add(c);
 List<Task> tasks = new List<Task>();
 insert as user tasks;
 tasks.add(new Task(Subject = n));
+Boolean same = c.LastName.contains(n) || (n + 'x').contains(n) || 'abc'.contains(n) || tasks[0].Subject.equals(n) || new Set<String>{ 'a' }.contains(n);
 String type = WorkService.class.getName() + Contact.SObjectType.getDescribe().getName();
 if (n == 'X') { throw new WorkException(n); }
 try { parts.clear(); } catch (WorkException e) { c.addError(e.getMessage() + n); }

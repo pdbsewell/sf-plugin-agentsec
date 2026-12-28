@@ -246,7 +246,7 @@ const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s
 const variableIn = (expression: string): string | undefined =>
   /^([A-Za-z_]\w*)(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone)\s*\(\s*\)|\s*\.\s*get\s*\([^()]*\))*$/.exec(expression)?.[1].toLowerCase();
 
-export function recordScope({ code, requests, inputs, handOffs }: LinkedApex, trusted: string[], signedInUser: boolean): RecordScope {
+export function recordScope({ code, requests, inputs, variables, handOffs }: LinkedApex, trusted: string[], signedInUser: boolean): RecordScope {
   const { statements, queries } = extractQueries(code);
   const names = new Set(trusted.map((t) => t.toLowerCase()));
 
@@ -275,10 +275,21 @@ export function recordScope({ code, requests, inputs, handOffs }: LinkedApex, tr
   statements.forEach((s, at) => {
     const body = s.text;
     const assigned = ASSIGNMENT_RE.exec(body);
-    if (assigned) give(assigned[1], assigned[2]);
+    if (assigned) {
+      // `String a = 'x', b = r.orderNumber`
+      const [first, ...others] = splitTop(assigned[2], /,/);
+      give(assigned[1], first);
+      for (const other of others) {
+        const m = /^\s*([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(other);
+        if (m) give(m[1], m[2]);
+      }
+    }
+    // `text += r.orderNumber` or `list[0] = r.orderNumber`
+    const part = /^([A-Za-z_]\w*)\s*(?:\+=|\[[^\]]*\]\s*=(?!=))\s*([\s\S]+)$/.exec(body);
+    if (part) give(part[1], /\+=/.test(body.slice(0, body.length - part[2].length)) ? `${part[1]} + ${part[2]}` : part[2]);
     const loop = LOOP_RE.exec(s.text);
     if (loop) give(loop[1], loop[2]);
-    const added = /^([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put)\s*(?=\()/i.exec(body);
+    const added = /^([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put|set)\s*(?=\()/i.exec(body);
     if (added) {
       const item = argumentsAt(body, added[0].length).at(-1) ?? '';
       give(added[1], item);
@@ -329,6 +340,8 @@ export function recordScope({ code, requests, inputs, handOffs }: LinkedApex, tr
     const m = /^([A-Za-z_]\w*)(?:\s*\[[^\]]*\])?\s*\.\s*([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(text);
     if (m) record(setFields, `${m[1]}.${m[2]}`, m[3].trim());
     if (m && /^Id$/i.test(m[2])) record(setIds, m[1], m[3]);
+    const nested = /^([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put|set)\s*(?=\()/i.exec(text);
+    if (nested) record(setFields, `${nested[1]}.${nested[2]}`, argumentsAt(text, nested[0].length).at(-1) ?? '');
     const chosen = /^([A-Za-z_]\w*)\s*\.\s*(?:setWorkitemId|setObjectId)\s*(?=\()/i.exec(text);
     if (chosen) record(setIds, chosen[1], argumentsAt(text, chosen[0].length)[0] ?? '');
   }
@@ -539,6 +552,17 @@ export function recordScope({ code, requests, inputs, handOffs }: LinkedApex, tr
     }
   }
 
+  /** Values that end up somewhere in a variable: `q.order.id = x`, `generator.writeString(x)` or `map.put(x, y)`. */
+  const touched: Array<[string, string]> = [];
+  for (const text of texts) {
+    const set = /^([A-Za-z_]\w*)\s*(?:\.\s*\w+|\[[^\]]*\]|\s)*\+?=(?!=)\s*([\s\S]+)$/.exec(text);
+    if (set && variables.has(set[1].toLowerCase())) touched.push([set[1].toLowerCase(), set[2]]);
+    for (const call of text.matchAll(/(?<![\w.])([A-Za-z_]\w*)(?:\s*\??\.\s*\w+|\s*\[[^\]]*\])*?\s*\??\.\s*([A-Za-z_]\w*)\s*(?=\()/g)) {
+      const name = call[1].toLowerCase();
+      if (!variables.has(name) || /^(?:contains|get|equals|startsWith|endsWith|indexOf|lastIndexOf|is[A-Z]|has[A-Z]|matches)/.test(call[2])) continue;
+      for (const value of argumentsAt(text, call.index + call[0].length)) touched.push([name, value]);
+    }
+  }
   /** Whether the value comes from the chat, or can't be told apart from it. */
   const tainted = new Set(inputs);
   const fromChat = (expression: string): boolean => {
@@ -551,7 +575,8 @@ export function recordScope({ code, requests, inputs, handOffs }: LinkedApex, tr
   for (let size = -1; size !== tainted.size; ) {
     size = tainted.size;
     for (const [name, given] of [...values, ...returned]) if (given.some(fromChat)) tainted.add(name);
-    for (const [key, given] of setFields) if (given.some(fromChat)) tainted.add(key.split('.')[0]);
+    for (const [name, value] of touched) if (!tainted.has(name) && fromChat(value)) tainted.add(name);
+    for (const [inner, outer] of sameObject) if (tainted.has(inner)) tainted.add(outer);
   }
   const unfollowed = [...new Set(handOffs.filter((h) => h.always || h.args.some(fromChat)).map((h) => h.label))];
 

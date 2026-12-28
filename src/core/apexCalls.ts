@@ -14,7 +14,7 @@ export interface HandOff {
   label: string;
   /** Arguments, and the object the method is called on, in the names used by the joined code. */
   args: string[];
-  /** Counts as not limited whatever is passed, because the class itself could not be read. */
+  /** Counts as not limited whatever is passed, because code that is there was not read. */
   always: boolean;
 }
 
@@ -27,6 +27,8 @@ export interface LinkedApex {
   requests: Set<string>;
   /** Parameters of the invocable method: everything the agent sends arrives here. */
   inputs: Set<string>;
+  /** Every variable, parameter and field, by its name in the joined code. */
+  variables: Set<string>;
   handOffs: HandOff[];
 }
 
@@ -62,11 +64,21 @@ interface ApexClass {
   file: string;
   outer?: ApexClass;
   parents: string[];
+  isTest: boolean;
   inner: ApexClass[];
   methods: Method[];
   fields: Field[];
   /** `static { ... }` and `{ ... }` blocks. */
   blocks: Array<[number, number]>;
+}
+
+/** A piece of code that was read, with the type of its value. */
+interface Read {
+  out: string;
+  end: number;
+  type?: TypeRef;
+  /** The value comes from a platform class or a record, so calls on it can be trusted. */
+  platform?: boolean;
 }
 
 interface Scope {
@@ -86,6 +98,8 @@ interface TypeRef {
 /** After this many copies of one method, or of all methods, further calls share a copy that gets all their arguments. */
 const MAX_COPIES_EACH = 6;
 const MAX_COPIES = 300;
+/** Calls inside calls that are followed. Anything deeper is reported as not read. */
+const MAX_DEPTH = 100;
 const SUFFIX_RE = /_zz\w*?_(?!\w)/g;
 const PLAIN_TYPE = String.raw`[A-Za-z_][\w.]*(?:\s*${GENERIC})?`;
 const TYPE = String.raw`${PLAIN_TYPE}(?:\s*\[\s*\])*`;
@@ -99,11 +113,14 @@ const PLATFORM_RE =
 /** Methods that every record has. */
 const RECORD_METHOD_RE =
   /^(?:addError|clear|clone|equals|get|getAll|getErrors|getPopulatedFieldsAsMap|getSObject|getSObjects|getSObjectType|hasErrors|hashCode|isClone|isSet|put|putSObject|recalculateFormulas|setOptions|toString)$/i;
-/** Methods of platform types, for calls on a value whose type can't be read. */
+/** Methods that a class of the project can inherit from a platform type. */
 const PLATFORM_METHOD_RE =
   /^(?:add|addAll|addDays|addHours|addMinutes|addMonths|addSeconds|addYears|abbreviate|capitalize|charAt|contains|containsAll|containsAny|containsIgnoreCase|containsKey|containsNone|containsOnly|countMatches|date|day|daysBetween|deepClone|deleteWhitespace|difference|divide|doubleValue|endsWith|endsWithIgnoreCase|equalsIgnoreCase|escapeHtml4|find|format|formatGmt|getBody|getBodyAsBlob|getCause|getChildRelationships|getDescribe|getDmlFieldNames|getDmlMessage|getErrors|getGlobalDescribe|getId|getInaccessibleFields|getLabel|getLineNumber|getMap|getMessage|getName|getNumDml|getPicklistValues|getRecordTypeInfosByDeveloperName|getRecordTypeInfosByName|getRecordTypeId|getRecords|getRemovedFields|getSObjectField|getStackTraceString|getStatus|getStatusCode|getTime|getTypeName|getValue|group|groupCount|hasMoreElements|hasNext|hour|indexOf|indexOfIgnoreCase|initCause|intValue|intersect|isAccessible|isAlpha|isAlphanumeric|isAutoNumber|isCreateable|isDeletable|isEmpty|isNumeric|isSameDay|isSuccess|isUpdateable|iterator|join|keySet|lastIndexOf|left|leftPad|length|longValue|matches|mid|millisecond|minute|month|monthsBetween|name|newInstance|next|normalizeSpace|ordinal|pow|precision|remove|removeAll|removeEnd|removeEndIgnoreCase|removeStart|removeStartIgnoreCase|repeat|replace|replaceAll|replaceFirst|retainAll|reverse|right|rightPad|round|scale|second|send|set|setMessage|setScale|size|sort|split|splitByCharacterType|startsWith|startsWithIgnoreCase|stripHtmlTags|stripTrailingZeros|substring|substringAfter|substringAfterLast|substringBefore|substringBeforeLast|substringBetween|swapCase|time|to15|to18|toLowerCase|toPlainString|toStartOfMonth|toStartOfWeek|toUpperCase|trim|uncapitalize|unescapeHtml4|values|year)$/i;
+/** Standard objects, for calls on a record that the project never queries. */
+const STANDARD_OBJECT_RE =
+  /^(?:Account|AggregateResult|Asset|Attachment|Campaign|CampaignMember|Case|CaseComment|Contact|ContentDocument|ContentDocumentLink|ContentVersion|Contract|EmailMessage|Event|FeedComment|FeedItem|Group|GroupMember|Lead|MessagingSession|Opportunity|OpportunityLineItem|Order|OrderItem|PermissionSet|PermissionSetAssignment|Pricebook2|PricebookEntry|Product2|Profile|Quote|QuoteLineItem|RecordType|ServiceAppointment|Task|User|WorkOrder|\w+__\w+)$/i;
 /** Classes that Salesforce runs later, after they are queued or scheduled. */
-const ASYNC_PARENT_RE = /(?:^|\.)(?:Queueable|Batchable|Schedulable)$/i;
+const ASYNC_PARENT_RE = /(?:^|\.)(?:Queueable|Batchable|Schedulable|Finalizer)$/i;
 
 /** Turns names in joined code back into the ones in the source. */
 export function originalNames(text: string): string {
@@ -220,7 +237,8 @@ function readMembers(cls: ApexClass, open: number, nextId: () => number): void {
 function readClass(file: string, header: string, open: number, nextId: () => number, outer?: ApexClass): ApexClass {
   const [, name = '', rest = ''] = /\b(?:class|interface|enum)\s+([A-Za-z_]\w*)([\s\S]*)$/i.exec(header) ?? [];
   const parents = splitTop(rest.replace(/\b(?:extends|implements)\b/gi, ',').replace(/<[\s\S]*?>/g, ''), /,/).map((p) => p.trim());
-  const cls: ApexClass = { id: nextId(), name, file, outer, parents: parents.filter(Boolean), inner: [], methods: [], fields: [], blocks: [] };
+  const isTest = outer?.isTest ?? /@isTest\b/i.test(header);
+  const cls: ApexClass = { id: nextId(), name, file, outer, isTest, parents: parents.filter(Boolean), inner: [], methods: [], fields: [], blocks: [] };
   if (!/\benum\b/i.test(header)) readMembers(cls, open, nextId);
   return cls;
 }
@@ -230,12 +248,14 @@ export class ApexProject {
   private readonly classes = new Map<string, ApexClass>();
   private readonly linked = new Map<string, LinkedApex>();
   private readonly all: ApexClass[] = [];
+  private readonly objects = new Set<string>();
 
   /** Takes the source of each file, without comments. */
   public constructor(files: string[]) {
     let id = 0;
     const nextId = (): number => (id += 1);
     for (const file of files) {
+      for (const m of file.matchAll(/\bfrom\s+([A-Za-z_]\w*)/gi)) this.objects.add(m[1].toLowerCase());
       const plain = blank(file);
       const open = /\b(?:class|interface|enum)\s+[A-Za-z_]\w*[^{;]*\{/i.exec(plain);
       if (!open) continue;
@@ -253,10 +273,14 @@ export class ApexProject {
     if (known) return known;
     const entry = this.all.find((c) => !c.outer && c.file === code);
     // Without a class to read, nothing about this file can be cleared
-    const unread: LinkedApex = { code, own: code, requests: new Set(), inputs: new Set(), handOffs: [{ label: name, args: [], always: true }] };
+    const unread: LinkedApex = { code, own: code, requests: new Set(), inputs: new Set(), variables: new Set(), handOffs: [{ label: name, args: [], always: true }] };
     const result = entry ? new Joiner(this, entry).join() : unread;
     this.linked.set(key, result);
     return result;
+  }
+
+  public isRecord(type: string): boolean {
+    return STANDARD_OBJECT_RE.test(type) || this.objects.has(type.toLowerCase());
   }
 
   public resolve(type: string, from: ApexClass): ApexClass | undefined {
@@ -290,7 +314,7 @@ export class ApexProject {
     const own = (c: ApexClass): Method[] => c.methods.filter((m) => m.body && same(m.name, name) && m.parameters.length === count);
     const inherited = this.lineage(cls).map(own).find((m) => m.length > 0) ?? [];
     if (exact) return inherited;
-    const replaced = this.all.filter((c) => c !== cls && this.lineage(c).includes(cls)).flatMap(own);
+    const replaced = this.all.filter((c) => c !== cls && !c.isTest && this.lineage(c).includes(cls)).flatMap(own);
     return [...new Set([...inherited, ...replaced])];
   }
 
@@ -315,6 +339,7 @@ class Joiner {
   private readonly shared = new Map<string, string>();
   private readonly countOf = new Map<string, number>();
   private count = 0;
+  private depth = 0;
 
   public constructor(
     private readonly project: ApexProject,
@@ -356,6 +381,7 @@ class Joiner {
       own: file,
       requests: new Set([...this.requests].filter((r) => !this.others.has(r))),
       inputs,
+      variables: new Set([...this.requests, ...this.others]),
       handOffs: this.handOffs,
     };
   }
@@ -390,6 +416,11 @@ class Joiner {
   /** Adds the fields of a class, with their initial values and property code. */
   private load(cls: ApexClass): void {
     if (this.loaded.has(cls) || this.isEntry(cls)) return;
+    if (this.depth >= MAX_DEPTH) {
+      this.handOff(cls.name, [], true);
+      return;
+    }
+    this.depth += 1;
     this.loaded.add(cls);
     for (const parent of this.project.lineage(cls).slice(1)) this.load(parent);
     const suffix = `_zz${cls.id}p_`;
@@ -407,17 +438,20 @@ class Joiner {
       this.before.push(`Object ${given} = ${name};`, `{${accessors}}`);
     }
     for (const at of cls.blocks) this.before.push(`{${code(at)}}`);
+    this.depth -= 1;
   }
 
   private fieldName(field: Field): string {
     return this.isEntry(field.owner) ? field.name : `${field.name}_zz${field.owner.id}c_`;
   }
 
-  /** Copies the methods for a call with these arguments, and returns the name of the copy. */
-  private copy(methods: Method[], args: string[]): string {
+  /** Copies the methods for a call with these arguments, and returns the name of the copy. Undefined when it is too deep. */
+  private copy(methods: Method[], args: string[]): string | undefined {
     const key = methods.map((m) => `${m.owner.id}:${m.body![0]}`).join();
     const running = this.active.get(key) ?? this.made.get(`${key}(${args.join()})`) ?? this.shared.get(key);
     if (running) return running;
+    if (this.depth >= MAX_DEPTH) return undefined;
+    this.depth += 1;
     this.count += 1;
     const each = (this.countOf.get(key) ?? 0) + 1;
     this.countOf.set(key, each);
@@ -433,11 +467,19 @@ class Joiner {
       this.copies.push(`static ${m.returnType} ${name}(${parameters}) {${this.rewrite(m.owner.file.slice(...m.body!), scope)}}`);
     }
     this.active.delete(key);
+    this.depth -= 1;
     return name;
   }
 
-  private handOff(label: string, args: string[]): void {
-    this.handOffs.push({ label, args, always: false });
+  private handOff(label: string, args: string[], always = false): void {
+    this.handOffs.push({ label, args, always });
+  }
+
+  /** The call to a copy of the methods, or undefined after noting that it was too deep to follow. */
+  private follow(methods: Method[], args: string[], label: string): string | undefined {
+    const copy = this.copy(methods, args);
+    if (!copy) this.handOff(label, args, true);
+    return copy && `${copy}(${args.join(', ')})`;
   }
 
   /** Whether a member missing from the class can only come from a platform class such as Exception. */
@@ -458,7 +500,7 @@ class Joiner {
     if (!this.project.lineage(cls).some((c) => c.parents.some((p) => ASYNC_PARENT_RE.test(p)))) return;
     const run = (name: string, values: string[]): string | undefined => {
       const methods = this.project.methods(cls, name, values.length, true);
-      return methods.length > 0 ? `${this.copy(methods, values)}(${values.join(', ')})` : undefined;
+      return methods.length > 0 ? this.follow(methods, values, `${cls.name}.${name}`) : undefined;
     };
     const start = run('start', ['null']);
     const later = [start, run('execute', ['null']), run('execute', ['null', start ?? 'null']), run('finish', ['null'])];
@@ -471,7 +513,8 @@ class Joiner {
       if (args.length > 0 && !this.isException(cls)) this.handOff(`new ${cls.name}`, args);
       return;
     }
-    this.calls.push(`${this.copy(methods, args)}(${args.join(', ')});`);
+    const run = this.follow(methods, args, `new ${cls.name}`);
+    if (run) this.calls.push(`${run};`);
   }
 
   /** Renames variables in a piece of code and points its calls at copies of the methods. */
@@ -508,12 +551,14 @@ class Joiner {
         const number = /^\w+/.exec(text.slice(i))![0];
         out += number;
         i += number.length;
-      } else if (text[i] === '.' && /^\.\s*[A-Za-z_]/.test(text.slice(i))) {
-        // A call on something in brackets, such as a cast
-        const read = this.readCalls(text, i, scope, { out: '', type: undefined });
-        const receiver = out;
+      } else if (text[i] === '(') {
+        const read = this.readGroup(text, i, scope);
         out += read.out;
-        if (read.handed) this.handOffs.at(-1)?.args.push(receiver.slice(Math.max(0, receiver.lastIndexOf('('))).replace(/[()]/g, ' '));
+        i = read.end;
+      } else if (text[i] === '.' && /^\.\s*[A-Za-z_]/.test(text.slice(i))) {
+        // `'text'.contains(x)` or `[SELECT ...].Name.contains(x)`
+        const read = this.readCalls(text, i, scope, { out: '', type: undefined, platform: /['\]]\s*$/.test(out) });
+        out += read.out;
         i = read.end;
       } else {
         out += text[i];
@@ -521,6 +566,34 @@ class Joiner {
       }
     }
     return out;
+  }
+
+  /** Reads `(...)` and what is called on it, as in `((OrderService) x).cancel(id)`. */
+  private readGroup(text: string, at: number, scope: Scope): Read {
+    const end = endOf(text, at);
+    const inside = text.slice(at + 1, end - 1);
+    const out = `(${this.rewrite(inside, scope)})`;
+    // Not followed by a call, so its type doesn't matter
+    if (!/^\s*(?:\??\.\s*[A-Za-z_]|\[)/.test(text.slice(end))) return { out, end };
+    return this.readCalls(text, end, scope, { out, ...this.typeOf(inside, scope) });
+  }
+
+  /** Type of the expression inside brackets. */
+  private typeOf(inside: string, scope: Scope): { type: TypeRef | undefined; platform?: boolean } {
+    const text = inside.trim();
+    const cast = new RegExp(String.raw`^\(\s*(${TYPE})\s*\)\s*(?=[A-Za-z_('\[])`, 'i').exec(text);
+    if (cast) return { type: { name: cast[1], from: scope.owner } };
+    if (text.startsWith('(') && endOf(text, 0) === text.length) return this.typeOf(text.slice(1, -1), scope);
+    if (/^[A-Za-z_]/.test(text)) {
+      // Read it on the side: the calls in it are already noted
+      const { handOffs, calls } = { handOffs: this.handOffs.length, calls: this.calls.length };
+      const read = this.readChain(text, 0, scope);
+      this.handOffs.splice(handOffs);
+      this.calls.splice(calls);
+      if (read.end === text.length) return { type: read.type, platform: read.platform };
+    }
+    // Operators give text, numbers and Booleans, except for the ones that pick a value
+    return { type: undefined, platform: splitTop(text, /\?/).length === 1 };
   }
 
   /** Only the bound values of a query are code. */
@@ -570,7 +643,7 @@ class Joiner {
   }
 
   /** Reads `a.b(c)[0].d` from its first name on. */
-  private readChain(text: string, at: number, scope: Scope): { out: string; end: number } {
+  private readChain(text: string, at: number, scope: Scope): Read {
     const { owner } = scope;
     const word = /^\w+/.exec(text.slice(at))![0];
     const end = at + word.length;
@@ -584,6 +657,14 @@ class Joiner {
       if (!m) return { out: word, end };
       const next = type.lastIndex;
       const made: TypeRef = { name: m[1], from: owner };
+      if (text[next] === '{' || text[next] === '[') {
+        // `new List<Id>{ a, b }`, `new Id[2]` or `new Id[]{ a, b }`
+        const array = text[next] === '[' ? endOf(text, next) : next;
+        const items = array + /^\s*/.exec(text.slice(array))![0].length;
+        const close = text[items] === '{' ? endOf(text, items) : array;
+        const type = array === next ? made : { ...made, name: `${m[1]}[]` };
+        return this.readCalls(text, close, scope, { out: text.slice(at, next) + this.rewrite(text.slice(next, close), scope), type });
+      }
       if (text[next] !== '(') return { out: text.slice(at, next), end: next };
       const args = this.argumentsOf(text, next, scope, true);
       const cls = this.project.resolve(m[1], owner);
@@ -641,10 +722,9 @@ class Joiner {
     at: number,
     scope: Scope,
     start: { out: string; type: TypeRef | undefined; path?: string[]; exact?: boolean; platform?: boolean }
-  ): { out: string; end: number; handed?: boolean } {
+  ): Read {
     let { out, type, path, platform } = start;
     let end = at;
-    let handed = false;
     for (;;) {
       const rest = text.slice(end);
       if (/^\s*\[/.test(rest) && !path && !/^\s*\[\s*(?:select|find)\b/i.test(rest)) {
@@ -657,7 +737,7 @@ class Joiner {
         continue;
       }
       const m = /^\s*\??\.\s*([A-Za-z_]\w*)(\s*\()?/.exec(rest);
-      if (!m) return { out, end, handed };
+      if (!m) return { out, end, type, platform };
       const [, name] = m;
       const next = end + m[0].length;
       // A class of the project named by the path so far, unless a longer path names an inner class
@@ -675,6 +755,8 @@ class Joiner {
           if (path && !field) path = [...path, name];
           else path = undefined;
         }
+        const owner = type && baseType(type.name).split('.')[0];
+        platform = !path && !field && (platform === true || (owner !== undefined && !holder && (PLATFORM_RE.test(owner) || this.project.isRecord(owner))));
         type = inner ? undefined : field && { name: field.type, from: field.owner };
         end = next;
         continue;
@@ -687,37 +769,40 @@ class Joiner {
         const methods = this.project.methods(holder, name, args.length, start.exact && out === start.out);
         if (methods.length === 0 && this.isPlatformMember(holder, name)) out += `.${name}(${args.join(', ')})`;
         else {
-          const before = this.handOffs.length;
-          const read = this.call(methods, `${out}.${name}`, label, args, path ? '' : out);
-          handed = this.handOffs.length > before;
-          ({ out, type } = read);
+          ({ out, type } = this.call(methods, `${out}.${name}`, label, args, path ? '' : out));
+          platform = undefined;
           path = undefined;
           continue;
         }
         type = undefined;
+        platform = true;
         path = undefined;
         continue;
       }
       const base = path ? path[0] : type && baseType(type.name).split('.')[0];
-      const flows = /^(?:Flow|Invocable)$/i.test(base ?? '');
-      const known: boolean =
+      const record = base !== undefined && !path && this.project.isRecord(base);
+      const known =
         platform === true ||
         (type !== undefined && isArray(type.name)) ||
-        (path !== undefined && path.some((p) => /^(?:class|sObjectType)$/i.test(p))) ||
-        (base === undefined
-          ? PLATFORM_METHOD_RE.test(name) || RECORD_METHOD_RE.test(name)
-          : !flows && (PLATFORM_RE.test(base) || (path ? /^(?:getSObjectType|getDescribe)$/i.test(name) || isSetting(path, name) : RECORD_METHOD_RE.test(name))));
+        (record && RECORD_METHOD_RE.test(name)) ||
+        (base !== undefined && !/^(?:Flow|Invocable)$/i.test(base) && PLATFORM_RE.test(base)) ||
+        (path !== undefined &&
+          (path.some((p) => /^(?:class|sObjectType)$/i.test(p)) ||
+            /^(?:getSObjectType|getDescribe)$/i.test(name) ||
+            isSetting(path, name) ||
+            // A value of an enum in the project
+            (path.length > 1 && /^(?:name|ordinal|equals|hashCode|toString)$/i.test(name) && this.project.resolve(path.slice(0, -1).join('.'), scope.owner) !== undefined)));
+      const receiver = out;
       out += `.${name}(${args.join(', ')})`;
       if (!known) {
-        this.handOff(label, path ? args : [...args, out.slice(0, out.length - name.length - args.join(', ').length - 3)]);
-        handed = true;
+        this.handOff(label, path ? args : [...args, receiver]);
       }
       const element = type && elementType(type.name);
       if (element !== undefined && /^(?:get|remove|next)$/i.test(name)) type = { name: element, from: type!.from };
       else if (element !== undefined && /^(?:values|clone|deepClone|iterator)$/i.test(name)) type = { name: `List<${element}>`, from: type!.from };
       else {
         type = undefined;
-        platform = known && base !== undefined && PLATFORM_RE.test(base);
+        platform = known;
       }
       path = undefined;
     }
@@ -736,9 +821,10 @@ class Joiner {
     if (others.length === 0) return { out: raw, type };
     if (receiver.includes('(')) this.calls.push(`${receiver};`);
     if (others.length < methods.length) {
-      this.calls.push(`${this.copy(others, args)}(${args.join(', ')});`);
+      const extra = this.follow(others, args, label);
+      if (extra) this.calls.push(`${extra};`);
       return { out: raw, type };
     }
-    return { out: `${this.copy(others, args)}(${args.join(', ')})`, type };
+    return { out: this.follow(others, args, label) ?? raw, type };
   }
 }
