@@ -1,0 +1,324 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { analyzeTaint, parseApexTextForTaint } from '../lib/auditors/taintAnalyzer.js';
+import { parseProgramText } from '../lib/core/agentProgram.js';
+
+interface Options {
+  /** What the action does with each request `r`. */
+  apex: string;
+  /** Other classes in the project. */
+  classes?: string[];
+  /** Members added to the action's class. */
+  members?: string;
+  header?: string;
+  bindings?: string[];
+  agentType?: string;
+  action?: string;
+}
+
+const VERIFIED = ['orderNumber = ...', 'contactId = @variables.customer_contact_id'];
+
+function analyze(options: Options): ReturnType<typeof analyzeTaint> {
+  const { apex, classes = [], members = '', header = 'WorkService', bindings = VERIFIED, agentType = 'AgentforceServiceAgent', action = 'do_work' } = options;
+  const agent = `config:
+    agent_type: "${agentType}"
+variables:
+    customer_contact_id: linked string
+        source: @MessagingEndUser.ContactId
+start_agent main:
+    actions:
+        ${action}:
+            inputs:
+                orderNumber: string
+                    is_required: False
+                contactId: string
+                    is_required: False
+            target: "apex://WorkService"
+    reasoning:
+        actions:
+            work: @actions.${action}
+${bindings.map((b) => `                with ${b}`).join('\n')}
+`;
+  const work = `public with sharing class ${header} {
+    public class Req {
+        @InvocableVariable public String orderNumber;
+        @InvocableVariable public String contactId;
+    }
+    @InvocableMethod public static void run(List<Req> reqs) {
+        for (Req r : reqs) {
+            ${apex}
+        }
+    }
+    ${members}
+}`;
+  const parsed = [work, ...classes].map((c) => parseApexTextForTaint(c));
+  return analyzeTaint(parseProgramText(agent), Object.fromEntries(parsed.map((c) => [c.className, c])));
+}
+
+const check = (options: Options): string[] => analyze(options).findings.map((f) => `${f.ruleId} ${f.severity}`).sort();
+
+const READ = ['SBC-001b high'];
+const CHANGE = ['SBC-001b high', 'SBC-002 high'];
+const OWN_CHANGE = ['SBC-002 medium'];
+const PROFILE = 'Contact c = [SELECT Id FROM Contact WHERE Id = :r.contactId];\n';
+const CANCEL = `public class OrderCancelService {
+    public static void cancel(String orderId) { update new Order(Id = orderId, Status = 'Cancelled'); }
+    public static void unused() { List<Contact> c = [SELECT Id, Email FROM Contact]; }
+}`;
+const cls = (name: string, body: string): string => `public class ${name} {\n${body}\n}`;
+
+describe('queries and changes in other Apex classes (#83)', () => {
+  it('reports a change that a service class makes to a typed record', () => {
+    const [first, second] = analyze({ apex: `${PROFILE}OrderCancelService.cancel(r.orderNumber);`, classes: [CANCEL] }).findings;
+    assert.deepEqual([first.ruleId, second.ruleId], ['SBC-001b', 'SBC-002']);
+    assert.match(first.evidence, /DML update new Order\(Id = orderId/);
+    assert.deepEqual(check({ apex: 'OrderCancelService.cancel(r.orderNumber);', classes: [CANCEL], bindings: ['orderNumber = ...'] }), ['SBC-001 critical', 'SBC-002 high']);
+    // Only the methods that are called count
+    assert.deepEqual(check({ apex: PROFILE, classes: [CANCEL] }), []);
+  });
+
+  const service = (body: string): string => cls('OrderService', `public static void cancel(String num, String who) {\n${body}\n}`);
+  const call = `${PROFILE}OrderService.cancel(r.orderNumber, r.contactId);`;
+
+  it('clears a service that limits its records to the ID it is given', () => {
+    const own = 'List<Order> o = [SELECT Id FROM Order WHERE OrderNumber = :num AND ContactId = :who];\n';
+    assert.deepEqual(check({ apex: call, classes: [service(own)] }), []);
+    assert.deepEqual(check({ apex: call, classes: [service(`${own}update o;`)] }), OWN_CHANGE);
+    const guard = "Order o = [SELECT Id, ContactId FROM Order WHERE OrderNumber = :num];\nif (o.ContactId != who) { throw new OrderException('No'); }\nupdate o;";
+    assert.deepEqual(check({ apex: call, classes: [service(guard)] }), OWN_CHANGE);
+    const dynamic = "String q = 'SELECT Id FROM Order WHERE ContactId = :who';\nList<Order> o = Database.query(q);";
+    assert.deepEqual(check({ apex: call, classes: [service(dynamic)] }), []);
+  });
+
+  it('uses the arguments of each call, not the names in the service', () => {
+    const own = service('List<Order> o = [SELECT Id FROM Order WHERE ContactId = :who];');
+    assert.deepEqual(check({ apex: `${PROFILE}OrderService.cancel(r.contactId, r.orderNumber);`, classes: [own] }), READ);
+    assert.deepEqual(check({ apex: `${call}\nOrderService.cancel(r.contactId, r.orderNumber);`, classes: [own] }), READ);
+    // A parameter called contactId proves nothing
+    const named = cls('OrderService', 'public static void show(String contactId) { List<Order> o = [SELECT Id FROM Order WHERE ContactId = :contactId]; }');
+    assert.deepEqual(check({ apex: `${PROFILE}OrderService.show(r.orderNumber);`, classes: [named] }), READ);
+    assert.deepEqual(check({ apex: `${PROFILE}OrderService.show(r.contactId);`, classes: [named] }), []);
+  });
+
+  it('reads parameters with collection types', () => {
+    const lists = cls('OrderService', 'public static void show(List<String> nums, Map<Id, List<String>> extra, List<String> who) { List<Order> o = [SELECT Id FROM Order WHERE ContactId IN :who]; }');
+    const show = (nums: string, who: string): string => `${PROFILE}OrderService.show(new List<String>{ r.${nums} }, new Map<Id, List<String>>(), new List<String>{ r.${who} });`;
+    assert.deepEqual(check({ apex: show('orderNumber', 'contactId'), classes: [lists] }), []);
+    assert.deepEqual(check({ apex: show('contactId', 'orderNumber'), classes: [lists] }), READ);
+  });
+
+  it('follows several classes in a row, and stops at recursive calls', () => {
+    const chain = [
+      cls('OrderService', 'public static void cancel(String num, String who) { OrderDomain.cancel(num, who); }'),
+      cls('OrderDomain', 'public static void cancel(String a, String b) { if (a == null) { OrderService.cancel(a, b); } OrderDao.cancel(a); }'),
+      cls('OrderDao', 'public static void cancel(String id) { delete new Order(Id = id); }'),
+    ];
+    assert.deepEqual(check({ apex: call, classes: chain }), CHANGE);
+    chain[1] = chain[1].replace('OrderDao.cancel(a)', 'OrderDao.cancel(b)');
+    assert.deepEqual(check({ apex: call, classes: chain }), OWN_CHANGE);
+  });
+
+  it('follows methods that return the result of calling themselves', () => {
+    const retry = (where: string): string => cls('Finder', `public static Order find(String v, Integer n) { if (n > 0) { return find(v, n - 1); } return [SELECT Id FROM Order WHERE ${where} LIMIT 1]; }`);
+    const run = `${PROFILE}Order o = Finder.find(r.contactId, 2);\nupdate o;`;
+    assert.deepEqual(check({ apex: run, classes: [retry('ContactId = :v')] }), OWN_CHANGE);
+    assert.deepEqual(check({ apex: run, classes: [retry("Status = 'Open'")] }), CHANGE);
+    const members = 'static Order again(String v) { if (v == null) { return again(v); } return [SELECT Id FROM Order WHERE ContactId = :v LIMIT 1]; }';
+    assert.deepEqual(check({ apex: 'Order o = again(r.contactId);\nupdate o;', members }), OWN_CHANGE);
+  });
+
+  it('checks code that branches too much to copy every call', () => {
+    const levels = (last: string): string[] =>
+      Array.from({ length: 12 }, (_, i) =>
+        cls(`Level${i}`, `public static void go(String a) { ${i < 11 ? `Level${i + 1}.go(a); Level${i + 1}.go(a.trim()); Level${i + 1}.go(String.valueOf(a));` : last} }`)
+      );
+    const apex = `${PROFILE}Level0.go(r.contactId);`;
+    assert.deepEqual(check({ apex, classes: levels('List<Order> o = [SELECT Id FROM Order WHERE ContactId = :a];') }), []);
+    assert.deepEqual(check({ apex: `${apex}\nLevel7.go(r.orderNumber);`, classes: levels('List<Order> o = [SELECT Id FROM Order WHERE ContactId = :a];') }), READ);
+    assert.deepEqual(check({ apex, classes: levels('delete new Order(Id = Label.Default_Order);') }), CHANGE);
+  });
+
+  it('follows records that another class returns', () => {
+    const selector = (where: string): string => cls('OrderSelector', `public static List<Order> find(String num, String who) { return [SELECT Id, ContactId FROM Order WHERE ${where}]; }`);
+    const find = `${PROFILE}List<Order> o = OrderSelector.find(r.orderNumber, r.contactId);\n`;
+    const own = selector('OrderNumber = :num AND ContactId = :who');
+    const any = selector('OrderNumber = :num');
+    assert.deepEqual(check({ apex: `${find}update o;`, classes: [own] }), OWN_CHANGE);
+    assert.deepEqual(check({ apex: `${find}update o;`, classes: [any] }), CHANGE);
+    const guard = 'if (o.isEmpty() || o[0].ContactId != r.contactId) { return; }\n';
+    assert.deepEqual(check({ apex: `${find}${guard}update o;`, classes: [any] }), OWN_CHANGE);
+    assert.deepEqual(check({ apex: `${find}update o;\n${guard}`, classes: [any] }), CHANGE);
+    // A second, unchecked call is not covered by the first check
+    assert.deepEqual(check({ apex: `${find}${guard}List<Order> x = OrderSelector.find(r.orderNumber, null);\nupdate x;`, classes: [any] }), CHANGE);
+  });
+
+  it('follows IDs that another class returns', () => {
+    const ids = cls('Ids', 'public static String clean(String v) { return v.trim(); }\npublic static String other(String v) { return Label.Default_Contact; }');
+    const query = (name: string, field: string): string => `List<Order> o = [SELECT Id FROM Order WHERE ContactId = :Ids.${name}(r.${field})];`;
+    assert.deepEqual(check({ apex: query('clean', 'contactId'), classes: [ids] }), []);
+    assert.deepEqual(check({ apex: `${PROFILE}${query('clean', 'orderNumber')}`, classes: [ids] }), READ);
+    assert.deepEqual(check({ apex: `${PROFILE}${query('other', 'contactId')}`, classes: [ids] }), READ);
+  });
+
+  it('follows objects, constructors, fields and interfaces', () => {
+    const worker = cls('Canceller', 'private String target;\npublic Canceller(String target) { this.target = target; }\npublic void run() { update new Contact(Id = target); }');
+    for (const run of ['new Canceller(X).run();', 'Canceller w = new Canceller(X);\nw.run();', 'List<Canceller> all1 = new List<Canceller>{ new Canceller(X) };\nfor (Canceller w : all1) { w.run(); }']) {
+      assert.deepEqual(check({ apex: PROFILE + run.replace('X', 'r.orderNumber'), classes: [worker] }), CHANGE, run);
+      assert.deepEqual(check({ apex: PROFILE + run.replace('X', 'r.contactId'), classes: [worker] }), OWN_CHANGE, run);
+    }
+    const setter = cls('Canceller', 'public String target;\npublic void run() { update new Contact(Id = target); }');
+    assert.deepEqual(check({ apex: `${PROFILE}Canceller w = new Canceller();\nw.target = r.orderNumber;\nw.run();`, classes: [setter] }), CHANGE);
+    assert.deepEqual(check({ apex: `${PROFILE}Canceller w = new Canceller();\nw.target = r.contactId;\nw.run();`, classes: [setter] }), OWN_CHANGE);
+    const plugin = [cls('Factory', 'public static Step make() { return new CancelStep(); }'), 'public interface Step { void run(String id); }', 'public class CancelStep implements Step { public void run(String id) { delete new Order(Id = id); } }'];
+    assert.deepEqual(check({ apex: `${PROFILE}Factory.make().run(r.orderNumber);`, classes: plugin }), CHANGE);
+    assert.deepEqual(check({ apex: `${PROFILE}Step s = Factory.make();\ns.run(r.orderNumber);`, classes: plugin }), CHANGE);
+    const base = 'public virtual class BaseAction { protected void drop(String id) { delete new Order(Id = id); } }';
+    for (const run of ['drop(r.orderNumber);', 'this.drop(r.orderNumber);', 'super.drop(r.orderNumber);']) {
+      assert.deepEqual(check({ apex: PROFILE + run, header: 'WorkService extends BaseAction', classes: [base] }), CHANGE, run);
+    }
+  });
+
+  it('follows work that runs later', () => {
+    const job = 'public class CancelJob implements Queueable { private String id; public CancelJob(String id) { this.id = id; } public void execute(QueueableContext ctx) { delete new Order(Id = this.id); } }';
+    assert.deepEqual(check({ apex: `${PROFILE}System.enqueueJob(new CancelJob(r.orderNumber));`, classes: [job] }), CHANGE);
+    const batch = (where: string): string =>
+      `public class CancelBatch implements Database.Batchable<SObject> { String num; String who; public CancelBatch(String num, String who) { this.num = num; this.who = who; }
+      public Database.QueryLocator start(Database.BatchableContext ctx) { return Database.getQueryLocator([SELECT Id FROM Order WHERE ${where}]); }
+      public void execute(Database.BatchableContext ctx, List<Order> scope) { delete scope; }
+      public void finish(Database.BatchableContext ctx) {} }`;
+    const start = `${PROFILE}Database.executeBatch(new CancelBatch(r.orderNumber, r.contactId));`;
+    assert.deepEqual(check({ apex: start, classes: [batch('OrderNumber = :num')] }), CHANGE);
+    assert.deepEqual(check({ apex: start, classes: [batch('OrderNumber = :num AND ContactId = :who')] }), OWN_CHANGE);
+  });
+
+  it('follows request objects and parameter classes field by field', () => {
+    const takes = (type: string, where: string): string => cls('OrderService', `public class Params { public String num; public String who; public String contactId; }\npublic static void show(${type} p) { List<Order> o = [SELECT Id FROM Order WHERE ${where}]; }`);
+    const show = `${PROFILE}OrderService.show(r);`;
+    assert.deepEqual(check({ apex: show, classes: [takes('WorkService.Req', 'ContactId = :p.contactId')] }), []);
+    assert.deepEqual(check({ apex: show, classes: [takes('WorkService.Req', 'OrderNumber = :p.orderNumber')] }), READ);
+    const params = (who: string): string => `${PROFILE}OrderService.Params p = new OrderService.Params();\np.num = r.orderNumber;\np.${who};\nOrderService.show(p);`;
+    assert.deepEqual(check({ apex: params('who = r.contactId'), classes: [takes('Params', 'OrderNumber = :p.num AND ContactId = :p.who')] }), []);
+    assert.deepEqual(check({ apex: params('who = r.contactId'), classes: [takes('Params', 'ContactId = :p.num')] }), READ);
+    // The same field name as the trusted input, filled with something else
+    assert.deepEqual(check({ apex: params('contactId = r.orderNumber'), classes: [takes('Params', 'ContactId = :p.contactId')] }), READ);
+    const loop = cls('OrderService', 'public static void showAll(List<WorkService.Req> items) { for (WorkService.Req i : items) { List<Order> o = [SELECT Id FROM Order WHERE ContactId = :i.contactId]; } }');
+    assert.deepEqual(check({ apex: 'OrderService.showAll(reqs);', classes: [loop] }), []);
+  });
+
+  it('notices when another class changes what it is given', () => {
+    const query = 'List<Order> o = [SELECT Id FROM Order WHERE ContactId IN :ids];';
+    const collect = cls('Ids', 'public static void collect(Set<String> target, String v) { target.add(v); }');
+    const collected = (field: string): string => `${PROFILE}Set<String> ids = new Set<String>{ r.contactId };\nIds.collect(ids, r.${field});\n${query}`;
+    assert.deepEqual(check({ apex: collected('orderNumber'), classes: [collect] }), READ);
+    assert.deepEqual(check({ apex: collected('contactId'), classes: [collect] }), []);
+    const move = cls('Ids', 'public static void move(Order target, String v) { target.Id = v; }');
+    const moved = 'Order o = [SELECT Id FROM Order WHERE ContactId = :r.contactId LIMIT 1];\nIds.move(o, r.orderNumber);\nupdate o;';
+    assert.deepEqual(check({ apex: moved, classes: [move] }), CHANGE);
+    const swap = cls('Ids', 'public static void swap(WorkService.Req q) { q.contactId = q.orderNumber; }');
+    assert.deepEqual(check({ apex: `${PROFILE}Ids.swap(r);\nList<Order> o = [SELECT Id FROM Order WHERE ContactId = :r.contactId];`, classes: [swap] }), READ);
+  });
+
+  it('follows shared fields and properties', () => {
+    const context = cls('Ctx', 'public static String who;\npublic static List<Order> orders { get { return [SELECT Id FROM Order WHERE ContactId = :who]; } }');
+    const read = (field: string): string => `${PROFILE}Ctx.who = r.${field};\nList<Order> o = Ctx.orders;\nupdate o;`;
+    assert.deepEqual(check({ apex: read('contactId'), classes: [context] }), OWN_CHANGE);
+    assert.deepEqual(check({ apex: read('orderNumber'), classes: [context] }), CHANGE);
+  });
+
+  it('is not confused by a variable with the same name as a type, field or method', () => {
+    const service2 = cls('OrderService', "public static void run(String contactId, String status) { Order order = [SELECT Id, Status FROM Order WHERE ContactId = :contactId LIMIT 1];\norder.Status = status;\nupdate order; }");
+    assert.deepEqual(check({ apex: 'OrderService.run(r.contactId, r.orderNumber);', classes: [service2] }), OWN_CHANGE);
+    const found = 'private static List<Order> find(String who) { return [SELECT Id FROM Order WHERE ContactId = :who]; }';
+    const other = cls('OrderSelector', 'public static List<Order> find(String num) { return [SELECT Id FROM Order WHERE OrderNumber = :num]; }');
+    assert.deepEqual(check({ apex: `${PROFILE}List<Order> a = find(r.contactId);\nList<Order> o = OrderSelector.find(r.orderNumber);\nupdate o;`, members: found, classes: [other] }), CHANGE);
+  });
+});
+
+describe('calls that cannot be followed (#83)', () => {
+  it('reports chat input passed to a missing class instead of clearing the action', () => {
+    for (const apex of [
+      'OrderCancelService.cancel(r.orderNumber);',
+      'String id = r.orderNumber;\nOrderCancelService.cancel(id);',
+      'OrderCancelService.cancel(new List<String>{ r.orderNumber });',
+      'OrderCancelService.run(r);',
+      'new OrderCancelService(r.orderNumber).run();',
+      'OrderCancelService s = new OrderCancelService();\ns.orderId = r.orderNumber;\ns.run();',
+      'ext.OrderCancelService.cancel(r.orderNumber);',
+      "((Callable) Type.forName('OrderCancelService').newInstance()).call('cancel', new Map<String, Object>{ 'id' => r.orderNumber });",
+      "Flow.Interview f = Flow.Interview.createInterview('Cancel_Order', new Map<String, Object>{ 'id' => r.orderNumber });\nf.start();",
+      'cancelInBase(r.orderNumber);',
+    ]) {
+      assert.deepEqual(check({ apex: PROFILE + apex }), READ, apex);
+    }
+  });
+
+  it('recognises chat input that comes back from another class', () => {
+    const store = cls('Store', 'private static String num;\npublic static void keep(String v) { num = v; }\npublic static String read() { return num; }');
+    const apex = (field: string): string => `${PROFILE}Store.keep(r.${field});\nOrderCancelService.cancel(Store.read());`;
+    assert.deepEqual(check({ apex: apex('orderNumber'), classes: [store] }), READ);
+    assert.deepEqual(check({ apex: apex('contactId'), classes: [store] }), []);
+  });
+
+  it('names the call in the finding and in a coverage gap', () => {
+    const { findings, gaps } = analyze({ apex: `${PROFILE}OrderCancelService.cancel(r.orderNumber);` });
+    assert.match(findings[0].evidence, /could not be followed: OrderCancelService\.cancel/);
+    assert.equal(gaps.length, 1);
+    assert.match(gaps[0].reason, /'WorkService' calls 'OrderCancelService\.cancel'/);
+  });
+
+  it('keeps a gap but no finding when only the trusted ID is passed', () => {
+    const result = analyze({ apex: `${PROFILE}OrderCancelService.notify(r.contactId, c.Id, 'text');` });
+    assert.deepEqual(result.findings, []);
+    assert.equal(result.gaps.length, 1);
+  });
+
+  it('rates it by the action when nothing else touches records', () => {
+    const apex = 'OrderCancelService.run(r.orderNumber);';
+    assert.deepEqual(check({ apex, bindings: ['orderNumber = ...'] }), ['SBC-001 medium']);
+    assert.deepEqual(check({ apex, bindings: ['orderNumber = ...'], action: 'cancel_order' }), ['SBC-001 high']);
+    assert.deepEqual(check({ apex, action: 'cancel_order' }), ['SBC-001b high']);
+  });
+
+  it('does not report platform classes and methods', () => {
+    const apex = `${PROFILE}String n = String.valueOf(r.orderNumber).trim().toUpperCase().replace('A', 'B');
+List<String> parts = n.split(',');
+parts.sort();
+Map<String, Object> body = new Map<String, Object>{ 'n' => parts[0] };
+System.debug(JSON.serialize(body));
+Integer i = Integer.valueOf(n.substring(0, 2)).intValue();
+c.put('Description', n);
+c.addError(n);
+Policy__mdt p = Policy__mdt.getInstance(n);
+Pattern.compile('[0-9]+').matcher(n).matches();
+Contact[] list1 = new Contact[]{ c };
+list1.add(c);
+List<Task> tasks = new List<Task>();
+insert as user tasks;
+tasks.add(new Task(Subject = n));
+String type = WorkService.class.getName() + Contact.SObjectType.getDescribe().getName();
+if (n == 'X') { throw new WorkException(n); }
+try { parts.clear(); } catch (WorkException e) { c.addError(e.getMessage() + n); }
+Order copy = new Order(OrderNumber = n);
+if (String.isBlank(n)) { throw new AuraHandledException(n); }`;
+    const { findings, gaps } = analyze({ apex, members: 'public class WorkException extends Exception {}' });
+    assert.deepEqual([findings.map((f) => f.severity), gaps], [['medium'], []]);
+  });
+});
+
+describe('approvals (#83)', () => {
+  const approve = (id: string): string => `Approval.ProcessWorkitemRequest q = new Approval.ProcessWorkitemRequest();\nq.setAction('Approve');\nq.setWorkitemId(${id});\nApproval.process(q);`;
+
+  it('treats an approval as a change to the chosen record', () => {
+    assert.deepEqual(check({ apex: PROFILE + approve('r.orderNumber') }), CHANGE);
+    const own = 'Order o = [SELECT Id FROM Order WHERE ContactId = :r.contactId LIMIT 1];\n';
+    assert.deepEqual(check({ apex: `${own}Approval.ProcessSubmitRequest q = new Approval.ProcessSubmitRequest();\nq.setObjectId(o.Id);\nApproval.process(q);` }), OWN_CHANGE);
+    assert.deepEqual(check({ apex: `${own}Approval.lock(o.Id);` }), OWN_CHANGE);
+    assert.deepEqual(check({ apex: `${own}Approval.unlock(r.orderNumber);` }), CHANGE);
+    assert.deepEqual(check({ apex: approve('r.orderNumber'), bindings: ['orderNumber = ...'] }), ['SBC-001 critical', 'SBC-002 high']);
+  });
+
+  it('follows it into another class', () => {
+    const approver = cls('Approver', `public static void approve(String id) { ${approve('id')} }`);
+    assert.deepEqual(check({ apex: `${PROFILE}Approver.approve(r.orderNumber);`, classes: [approver] }), CHANGE);
+  });
+});
