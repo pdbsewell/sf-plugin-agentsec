@@ -6,7 +6,7 @@
  * the methods it calls in other classes (see apexCalls.ts). Code it can't follow counts as not limited.
  */
 
-import type { LinkedApex } from './apexCalls.js';
+import { OWN_END, OWN_START, type LinkedApex } from './apexCalls.js';
 
 const SIGNED_IN_USER_RE = /^UserInfo\s*\.\s*getUser(?:Id|Email|Name)\s*\(\s*\)$/i;
 const IGNORED_STATEMENT_RE = /@InvocableVariable|\bSystem\s*\.\s*debug\s*\(/i;
@@ -242,9 +242,13 @@ const ASSIGNMENT_RE =
   /^(?:(?:public|private|global|protected|static|final|transient)\s+)*(?:[A-Za-z_][\w.]*(?:\s*<[^=;()]*>)?(?:\s*\[\s*\])?\s+)?(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]*)$/i;
 const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s*:\s*([\s\S]*)\)$/i;
 
+/** Marks a value that the action's class read back from an object of another class. It is never trusted. */
+const READ_BACK = 'readBack_zz0_';
+const withoutMark = (value: string): string => (value.startsWith(`${READ_BACK}(`) ? value.slice(READ_BACK.length + 1, -1) : value);
+
 /** A variable, or an element of a collection, as the name of the variable. */
 const variableIn = (expression: string): string | undefined =>
-  /^([A-Za-z_]\w*)(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone)\s*\(\s*\)|\s*\.\s*get\s*\([^()]*\))*$/.exec(expression)?.[1].toLowerCase();
+  /^([A-Za-z_]\w*)(?:\s*\[\s*\w+\s*\]|\s*\.\s*(?:values|clone)\s*\(\s*\)|\s*\.\s*get\s*\([^()]*\))*$/.exec(withoutMark(expression))?.[1].toLowerCase();
 
 export function recordScope({ code, requests, inputs, variables, contents, handOffs }: LinkedApex, trusted: string[], signedInUser: boolean): RecordScope {
   const { statements, queries } = extractQueries(code);
@@ -272,26 +276,52 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   let inserts = false;
   /** Statements with the filters of their queries, which can call methods too. */
   const texts = statements.map((s, at) => [s.text, ...queries.filter((q) => q.at === at).map((q) => q.where)].join(' '));
+  /**
+   * Fields of other classes that hold more than a constant. The action can change what such an object holds in
+   * too many ways to follow, so a value it reads back from one is not trusted. The object's own methods can use it.
+   */
+  const filled = new Set<string>();
+  for (const { text } of statements) {
+    const set = /(?:^|\s)(\w+_zz\d+c_)\s*(\.|\[|\+?=(?!=))\s*([\s\S]*)$/i.exec(text);
+    const constant = set?.[2] === '=' && !/[A-Za-z_]/.test(set[3].replace(/'(?:\\.|[^'\\])*'|\bnew\s+[\w.]+(?:\s*<[\w\s.,<>]*>)?|\b(?:null|true|false)\b/gi, ''));
+    if (set && !constant) filled.add(set[1].toLowerCase());
+    // Another name for the field, or a method it is passed to, can fill it as well
+    for (const [, field] of text.matchAll(/[(,=]\s*(\w+_zz\d+c_)\s*(?=[,)]|$)/gi)) filled.add(field.toLowerCase());
+  }
+  const ownStart = methods.find((m) => m.name === OWN_START)?.at ?? 0;
+  const ownEnd = methods.find((m) => m.name === OWN_END)?.at ?? statements.length;
+  /** Methods of other classes that use such a field, directly or through another method. */
+  const users = new Set<string>();
+  const readsField = (text: string): boolean =>
+    (text.match(/\w+_zz\d+(?:c_(?!\w)|_(?=\s*\())/g) ?? []).some((n) => filled.has(n.toLowerCase()) || users.has(n.toLowerCase()));
+  const bodies = methods.map((m, i) => ({ name: m.name, text: texts.slice(m.at + 1, methods[i + 1]?.at).join('\n') }));
+  for (let size = -1; size !== users.size; ) {
+    size = users.size;
+    for (const { name, text } of bodies) if (!users.has(name) && readsField(text)) users.add(name);
+  }
+  const readBack = (value: string, at: number): boolean => at > ownStart && at < ownEnd && readsField(value);
+  const mark = (value: string, at: number): string => (readBack(value, at) ? `${READ_BACK}(${value.trim()})` : value);
+
   statements.forEach((s, at) => {
     const body = s.text;
     const assigned = ASSIGNMENT_RE.exec(body);
     if (assigned) {
       // `String a = 'x', b = r.orderNumber`
       const [first, ...others] = splitTop(assigned[2], /,/);
-      give(assigned[1], first);
+      give(assigned[1], mark(first, at));
       for (const other of others) {
         const m = /^\s*([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(other);
-        if (m) give(m[1], m[2]);
+        if (m) give(m[1], mark(m[2], at));
       }
     }
     // `text += r.orderNumber` or `list[0] = r.orderNumber`
     const part = /^([A-Za-z_]\w*)\s*(?:\+=|\[[^\]]*\]\s*=(?!=))\s*([\s\S]+)$/.exec(body);
-    if (part) give(part[1], /\+=/.test(body.slice(0, body.length - part[2].length)) ? `${part[1]} + ${part[2]}` : part[2]);
+    if (part) give(part[1], mark(/\+=/.test(body.slice(0, body.length - part[2].length)) ? `${part[1]} + ${part[2]}` : part[2], at));
     const loop = LOOP_RE.exec(s.text);
-    if (loop) give(loop[1], loop[2]);
+    if (loop) give(loop[1], mark(loop[2], at));
     const added = /^([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put|set)\s*(?=\()/i.exec(body);
     if (added) {
-      const item = argumentsAt(body, added[0].length).at(-1) ?? '';
+      const item = mark(argumentsAt(body, added[0].length).at(-1) ?? '', at);
       give(added[1], item);
       items.set(added[1].toLowerCase(), [...(items.get(added[1].toLowerCase()) ?? []), item]);
     }
@@ -300,18 +330,18 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
       for (const call of texts[at].matchAll(new RegExp(`\\b${method.name}\\s*(?=\\()`, 'gi'))) {
         argumentsAt(texts[at], call.index + call[0].length).forEach((a, i) => {
           if (!method.parameters[i]) return;
-          give(method.parameters[i], a);
+          give(method.parameters[i], mark(a, at));
           if (/^[A-Za-z_]\w*$/.test(a)) sameObject.push([method.parameters[i], a.toLowerCase()]);
         });
       }
     }
     const result = /^return\s+([\s\S]+)$/i.exec(body);
     const owner = methods.filter((m) => m.at < at).at(-1);
-    if (result && owner) returned.set(owner.name, [...(returned.get(owner.name) ?? []), result[1].trim()]);
+    if (result && owner) returned.set(owner.name, [...(returned.get(owner.name) ?? []), mark(result[1].trim(), at)]);
 
     // Approving, rejecting, submitting and locking a record change it
     for (const approval of body.matchAll(/\bApproval\s*\.\s*(?:process|lock|unlock)\s*(?=\()/gi)) {
-      changed.push({ operand: argumentsAt(body, approval.index + approval[0].length)[0] ?? '', byId: true });
+      changed.push({ operand: mark(argumentsAt(body, approval.index + approval[0].length)[0] ?? '', at), byId: true });
     }
 
     const plain = /^(insert|update|upsert|delete|undelete|merge)\s+(?![=.])([\s\S]+)$/i.exec(body);
@@ -327,7 +357,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     } else {
       // Without an Id or key field, an upsert of a new record only creates it.
       if (plain && verb === 'upsert') inserted.add(operand.toLowerCase());
-      changed.push({ operand });
+      changed.push({ operand: mark(operand, at) });
     }
   });
   // `record.Id = value` picks which record a later change hits.
@@ -336,14 +366,14 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   const record = (map: Map<string, string[]>, key: string, value: string): void => {
     map.set(key.toLowerCase(), [...(map.get(key.toLowerCase()) ?? []), value]);
   };
-  for (const { text } of statements) {
+  for (const [at, { text }] of statements.entries()) {
     const m = /^([A-Za-z_]\w*)(?:\s*\[[^\]]*\])?\s*\.\s*([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]+)$/.exec(text);
-    if (m) record(setFields, `${m[1]}.${m[2]}`, m[3].trim());
-    if (m && /^Id$/i.test(m[2])) record(setIds, m[1], m[3]);
+    if (m) record(setFields, `${m[1]}.${m[2]}`, mark(m[3].trim(), at));
+    if (m && /^Id$/i.test(m[2])) record(setIds, m[1], mark(m[3], at));
     const nested = /^([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\.\s*(?:add|addAll|put|set)\s*(?=\()/i.exec(text);
-    if (nested) record(setFields, `${nested[1]}.${nested[2]}`, argumentsAt(text, nested[0].length).at(-1) ?? '');
+    if (nested) record(setFields, `${nested[1]}.${nested[2]}`, mark(argumentsAt(text, nested[0].length).at(-1) ?? '', at));
     const chosen = /^([A-Za-z_]\w*)\s*\.\s*(?:setWorkitemId|setObjectId)\s*(?=\()/i.exec(text);
-    if (chosen) record(setIds, chosen[1], argumentsAt(text, chosen[0].length)[0] ?? '');
+    if (chosen) record(setIds, chosen[1], mark(argumentsAt(text, chosen[0].length)[0] ?? '', at));
   }
   // `other.who = x` also sets the field that the methods of the class read as `who`. There are too many ways
   // to write a field from outside to follow them all, so such a value is never trusted.
@@ -374,7 +404,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
       for (const outer of new Set(given.map((v) => variableIn(v)))) {
         if (!outer || outer === name) continue;
         pass(setIds, name, outer);
-        if (given.some((v) => v.trim().toLowerCase() === outer)) pass(addedTo, name, outer, (value) => give(outer, value));
+        if (given.some((v) => withoutMark(v.trim()).toLowerCase() === outer)) pass(addedTo, name, outer, (value) => give(outer, value));
         for (const key of [...setFields.keys()]) {
           if (key.startsWith(`${name}.`)) pass(setFields, key, `${outer}.${key.slice(name.length + 1)}`);
         }
@@ -472,17 +502,17 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   }
 
   /** A condition limits the rows when no row of someone else's can match it. */
-  const limits = (condition: string): boolean => {
+  const limits = (condition: string, at: number): boolean => {
     const c = condition.trim();
-    if (c.startsWith('(') && endOf(c, 0) === c.length) return limits(c.slice(1, -1));
+    if (c.startsWith('(') && endOf(c, 0) === c.length) return limits(c.slice(1, -1), at);
     const either = splitTop(c, /\bor\b/);
-    if (either.length > 1) return either.every(limits);
+    if (either.length > 1) return either.every((e) => limits(e, at));
     const all = splitTop(c, /\band\b/);
-    if (all.length > 1) return all.some(limits);
+    if (all.length > 1) return all.some((e) => limits(e, at));
     const nested = /^[\w.]+\s+in\s*\(\s*(select\b[\s\S]*)\)$/i.exec(c);
-    if (nested) return limits(readSoql(nested[1]).where);
+    if (nested) return limits(readSoql(nested[1]).where, at);
     const bound = /^([\w.]+)\s*(?:=|\bin\b)\s*:\s*([\s\S]+)$/i.exec(c);
-    return Boolean(bound && (isIdentity(bound[2]) || (/^\w+\s*(?:=|in)/i.test(c) && isOwned(bound[2]))));
+    return Boolean(bound && !readBack(bound[2], at) && (isIdentity(bound[2]) || (/^\w+\s*(?:=|in)/i.test(c) && isOwned(bound[2]))));
   };
 
   const following = new Set<string>();
@@ -530,7 +560,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
       const differs = splitTop(condition, /\|\|/).some((part) => {
         const [left, right, more] = splitTop(part, /!==?/).map((p) => p.trim());
         if (!right || more) return false;
-        return (field.test(left) && isIdentity(right)) || (field.test(right) && isIdentity(left));
+        return (field.test(left) && isIdentity(mark(right, i))) || (field.test(right) && isIdentity(mark(left, i)));
       });
       if (always && leaves && differs) return true;
     }
@@ -551,17 +581,18 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   };
   for (let size = -1; size !== identities.size + owned.size + limited.size; ) {
     size = identities.size + owned.size + limited.size;
-    for (const q of queries) if (limits(q.where) || checkedAfterwards(q)) limited.add(q.token);
+    for (const q of queries) if (limits(q.where, q.at) || checkedAfterwards(q)) limited.add(q.token);
     for (const [name, given] of values) {
       // `c = [SELECT ... WHERE Id = :c.Id]` only reads the same record again.
       const reload = new RegExp(`^\\s*Id\\s*=\\s*:\\s*${name}\\s*\\.\\s*Id\\s*$`, 'i');
       const real = given.filter((v) => !isNothing(unwrap(v)) && !queries.some((q) => q.token === v && reload.test(q.where)));
+      const plain = real.map(withoutMark);
       if (real.length === 0) continue;
       const sources = sourcesOf(name);
       if (sources.length > 0 && sources.every(isIdentity)) identities.add(name);
       const ids = setIds.get(name) ?? [];
-      const created = inserted.has(name) && real.every((v) => /^new\s+[A-Za-z_]\w*\s*\((?!\s*Id\s*=)(?![\s\S]*,\s*Id\s*=)/i.test(v));
-      const made = ids.length > 0 && real.every((v) => /^new\s+[A-Za-z_][\w.]*\s*\(\s*\)$/i.test(v));
+      const created = inserted.has(name) && plain.every((v) => /^new\s+[A-Za-z_]\w*\s*\((?!\s*Id\s*=)(?![\s\S]*,\s*Id\s*=)/i.test(v));
+      const made = ids.length > 0 && plain.every((v) => /^new\s+[A-Za-z_][\w.]*\s*\(\s*\)$/i.test(v));
       if ((created || made || real.every(isOwned)) && ids.every(isIdentity)) owned.add(name);
     }
   }
@@ -603,7 +634,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     // `Dto copy = dto; copy.id = x` changes `dto` too, and so does changing a part taken from it
     for (const name of written) {
       for (const value of values.get(name) ?? []) {
-        const whole = /^[A-Za-z_]\w*/.exec(unwrap(value))?.[0].toLowerCase();
+        const whole = /^[A-Za-z_]\w*/.exec(unwrap(withoutMark(value)))?.[0].toLowerCase();
         if (!whole || !variables.has(whole)) continue;
         written.add(whole);
         tainted.add(whole);

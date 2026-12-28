@@ -242,10 +242,51 @@ describe('queries and changes in other Apex classes (#83)', () => {
   });
 
   it('follows shared fields and properties', () => {
-    const context = cls('Ctx', 'public static String who;\npublic static List<Order> orders { get { return [SELECT Id FROM Order WHERE ContactId = :who]; } }');
-    const read = (field: string): string => `${PROFILE}Ctx.who = r.${field};\nList<Order> o = Ctx.orders;\nupdate o;`;
+    const context = cls('Ctx', 'public static String who;\npublic static List<Order> orders { get { return [SELECT Id FROM Order WHERE ContactId = :who]; } }\npublic static void close() { update orders; }');
+    const read = (field: string): string => `${PROFILE}Ctx.who = r.${field};\nCtx.close();`;
     assert.deepEqual(check({ apex: read('contactId'), classes: [context] }), OWN_CHANGE);
     assert.deepEqual(check({ apex: read('orderNumber'), classes: [context] }), CHANGE);
+  });
+
+  it('does not trust what the action reads back from an object of another class', () => {
+    const finder = cls(
+      'Finder',
+      `public String who;
+public List<String> ids = new List<String>();
+public Order o;
+public Finder(String who) { this.who = who; ids.add(who); o = [SELECT Id FROM Order WHERE ContactId = :who LIMIT 1]; }
+public List<String> getIds() { return ids; }
+public Order getO() { return o; }
+public List<String> ping(Integer n) { if (n > 0) { return pong(n); } return ids; }
+public List<String> pong(Integer n) { return ping(n - 1); }
+public void close() { update [SELECT Id FROM Order WHERE ContactId = :who]; }
+public static List<Order> byContact(String id) { return [SELECT Id FROM Order WHERE ContactId = :id]; }
+public List<Order> find(String id) { return [SELECT Id FROM Order WHERE ContactId = :id]; }`
+    );
+    const util = cls('Util', 'public static void add(List<String> l, String v) { l.add(v); }');
+    const job = cls('Job', 'private List<String> ids;\npublic Job(List<String> ids) { this.ids = ids; }\npublic void go() { update [SELECT Id FROM Order WHERE ContactId IN :ids]; }');
+    const run = (apex: string): string[] => check({ apex: `${PROFILE}Finder b = new Finder(r.contactId);\n${apex}`, classes: [finder, util, job] });
+    const byIds = 'update [SELECT Id FROM Order WHERE ContactId IN :b.getIds()];';
+    for (const apex of [
+      `b.getIds().add(r.orderNumber);\n${byIds}`,
+      `b.getIds()[0] = r.orderNumber;\n${byIds}`,
+      `Util.add(b.getIds(), r.orderNumber);\n${byIds}`,
+      `List<String> z = b.getIds();\nz.add(r.orderNumber);\n${byIds}`,
+      'b.getIds().add(r.orderNumber);\nupdate [SELECT Id FROM Order WHERE ContactId IN :b.ping(1) AND ContactId IN :b.pong(1)];',
+      'b.getO().Id = r.orderNumber;\nupdate b.getO();',
+      'b.getO().Id = r.orderNumber;\nOrder z = b.o;\nupdate z;',
+      'b.getIds().add(r.orderNumber);\nnew Job(b.getIds()).go();',
+      'b = ((List<Finder>) JSON.deserialize(r.orderNumber, List<Finder>.class))[0];\nupdate [SELECT Id FROM Order WHERE ContactId = :b.who];',
+      "b = (Finder) JSON.deserialize(r.orderNumber, Type.forName('Finder'));\nupdate [SELECT Id FROM Order WHERE ContactId = :b.who];",
+      'b = (Finder) JSON.createParser(r.orderNumber).readValueAs(Finder.class);\nupdate [SELECT Id FROM Order WHERE ContactId = :b.who];',
+      'b.getIds().add(r.orderNumber);\nOrder x = [SELECT Id, ContactId FROM Order WHERE Id = :r.orderNumber];\nif (x.ContactId != b.getIds()[0]) { return; }\nupdate x;',
+    ]) {
+      assert.deepEqual(run(apex), CHANGE, apex);
+    }
+    // The object's own methods can use its fields, and results that depend only on arguments are still trusted
+    for (const apex of ['b.close();', 'update Finder.byContact(r.contactId);', 'update b.find(r.contactId);']) {
+      assert.deepEqual(run(apex), OWN_CHANGE, apex);
+    }
   });
 
   it('is not confused by a variable with the same name as a type, field or method', () => {

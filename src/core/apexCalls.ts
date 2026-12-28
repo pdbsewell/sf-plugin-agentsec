@@ -125,6 +125,10 @@ const STANDARD_OBJECT_RE =
 /** Classes that Salesforce runs later, after they are queued or scheduled. */
 const ASYNC_PARENT_RE = /(?:^|\.)(?:Queueable|Batchable|Schedulable|Finalizer)$/i;
 
+/** Empty method before the action's class, and the first method after it, in joined code. */
+export const OWN_START = 'own_zz_';
+export const OWN_END = 'others_zz_';
+
 /** Turns names in joined code back into the ones in the source. */
 export function originalNames(text: string): string {
   return text.replace(SUFFIX_RE, '');
@@ -362,6 +366,8 @@ class Joiner {
   private readonly before: string[] = [];
   private readonly copies: string[] = [];
   private readonly calls: string[] = [];
+  /** Constructors the action's own class runs. */
+  private readonly ownCalls: string[] = [];
   private readonly handOffs: HandOff[] = [];
   private readonly requests = new Set<string>();
   private readonly others = new Set<string>();
@@ -410,9 +416,9 @@ class Joiner {
       from = at[1];
     }
     own += file.slice(from);
-    const calls = this.calls.length > 0 ? [`static void calls_zz_() {\n${this.calls.join('\n')}\n}`] : [];
+    const method = (name: string, lines: string[]): string => `static void ${name}() {\n${lines.join('\n')}\n}`;
     return {
-      code: [...this.before, own, ...this.copies, ...calls].join('\n'),
+      code: [...this.before, method(OWN_START, []), own, method('calls_zz_', this.ownCalls), method(OWN_END, this.calls), ...this.copies].join('\n'),
       own: file,
       requests: new Set([...this.requests].filter((r) => !this.others.has(r))),
       inputs,
@@ -545,13 +551,13 @@ class Joiner {
   }
 
   /** `new Service(...)`: runs the constructor, and the rest later when it is an async job. */
-  private construct(cls: ApexClass, args: string[]): void {
+  private construct(cls: ApexClass, args: string[], from: ApexClass): void {
     if (this.isEntry(cls)) {
       this.passToOwn(cls, args);
       return;
     }
     this.load(cls);
-    this.runConstructor(cls, args);
+    this.runConstructor(cls, args, from);
     if (!this.project.lineage(cls).some((c) => c.parents.some((p) => ASYNC_PARENT_RE.test(p)))) return;
     const run = (name: string, values: string[]): string | undefined => {
       const methods = this.project.methods(cls, name, values.length, true);
@@ -572,14 +578,14 @@ class Joiner {
     }
   }
 
-  private runConstructor(cls: ApexClass, args: string[]): void {
+  private runConstructor(cls: ApexClass, args: string[], from: ApexClass): void {
     const methods = cls.methods.filter((m) => m.body && same(m.name, cls.name) && m.parameters.length === args.length);
     if (methods.length === 0) {
       if (args.length > 0 && !this.isException(cls)) this.handOff(`new ${cls.name}`, args);
       return;
     }
     const run = this.follow(methods, args, `new ${cls.name}`);
-    if (run) this.calls.push(`${run};`);
+    if (run) (this.isEntry(from) ? this.ownCalls : this.calls).push(`${run};`);
   }
 
   /** Renames variables in a piece of code and points its calls at copies of the methods. */
@@ -754,7 +760,7 @@ class Joiner {
       if (text[next] !== '(') return { out: text.slice(at, next), end: next };
       const args = this.argumentsOf(text, next, scope, true);
       const cls = this.project.resolve(m[1], owner);
-      if (cls) this.construct(cls, args);
+      if (cls) this.construct(cls, args, owner);
       else if (!isPlatformType(m[1]) && args.some((a) => !/^[A-Za-z_]\w*\s*=(?!=)/.test(a))) this.handOff(`new ${baseType(m[1])}`, args);
       return this.readCalls(text, endOf(text, next), scope, { out: `new ${m[1]}(${args.join(', ')})`, type: made });
     }
@@ -765,7 +771,7 @@ class Joiner {
         const args = this.argumentsOf(text, open, scope);
         if (this.isEntry(owner) && self) this.passToOwn(owner, args);
         if (this.isEntry(owner) && self) return { out: `${word}(${args.join(', ')})`, end: endOf(text, open) };
-        if (parent && !this.isEntry(parent)) this.runConstructor(parent, args);
+        if (parent && !this.isEntry(parent)) this.runConstructor(parent, args, owner);
         else if (args.length > 0 && !this.isException(owner)) this.handOff(word, args);
         return { out: '', end: endOf(text, open) };
       }
