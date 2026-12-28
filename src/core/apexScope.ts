@@ -345,6 +345,17 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     const chosen = /^([A-Za-z_]\w*)\s*\.\s*(?:setWorkitemId|setObjectId)\s*(?=\()/i.exec(text);
     if (chosen) record(setIds, chosen[1], argumentsAt(text, chosen[0].length)[0] ?? '');
   }
+  // `other.who = x` also sets the field that the methods of the class read as `who`.
+  const shared = new Set([...contents.values()].flat());
+  for (const { text } of statements) {
+    const set = /^([A-Za-z_]\w*)([\s\S]*?)\.\s*([A-Za-z_]\w*)\s*(?:\+?=(?!=)\s*([\s\S]+)|\.\s*(?:add|addAll|put|set)\s*(\([\s\S]*))$/i.exec(text);
+    if (!set || !shared.has(set[3].toLowerCase())) continue;
+    const [, root, between, field, value, call] = set;
+    // A plain `order.who = x` on a record or another class is a different field
+    const direct = /^\s*(?:\[[^\]]*\]\s*)?$/.test(between);
+    if (direct && variables.has(root.toLowerCase()) && !contents.get(root.toLowerCase())?.includes(field.toLowerCase())) continue;
+    give(field, value ?? argumentsAt(call, 0).at(-1) ?? '');
+  }
   // What a method does to a collection or record it is given also happens to the caller's variable.
   const addedTo = new Map(items);
   for (let passes = 0, changes = true; changes && passes < 50; passes++) {
@@ -446,7 +457,8 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     const [, choices] = splitTop(e, /\?/);
     if (choices) {
       const options = splitTop(choices, /:/).map((o) => o.trim());
-      return options.some(isOwned) && options.every((o) => isNothing(o) || isOwned(o));
+      const real = options.filter((o) => !isNothing(o));
+      return real.length > 0 && real.every(isOwned);
     }
     const made = /^new\s+[A-Za-z_]\w*\s*(?=\()/i.exec(e);
     if (made) {
@@ -554,8 +566,9 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
 
   /** Values that end up somewhere in a variable: `q.order.id = x`, `generator.writeString(x)` or `map.put(x, y)`. */
   const touched: Array<[string, string]> = [];
+  const written = new Set<string>();
   for (const text of texts) {
-    const set = /^([A-Za-z_]\w*)\s*(?:\.\s*\w+|\[[^\]]*\]|\s)*\+?=(?!=)\s*([\s\S]+)$/.exec(text);
+    const set = /^([A-Za-z_]\w*)\s*(?:\.\s*\w+|\[[^\]]*\]|\s)*(?:\.\s*\w+|\])\s*\+?=(?!=)\s*([\s\S]+)$/.exec(text);
     if (set && variables.has(set[1].toLowerCase())) touched.push([set[1].toLowerCase(), set[2]]);
     for (const call of text.matchAll(/(?<![\w.])([A-Za-z_]\w*)(?:\s*\??\.\s*\w+|\s*\[[^\]]*\])*?\s*\??\.\s*([A-Za-z_]\w*)\s*(?=\()/g)) {
       const name = call[1].toLowerCase();
@@ -580,7 +593,20 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
   for (let size = -1; size !== tainted.size; ) {
     size = tainted.size;
     for (const [name, given] of [...values, ...returned]) if (given.some(fromChat)) tainted.add(name);
-    for (const [name, value] of touched) if (!tainted.has(name) && fromChat(value)) tainted.add(name);
+    for (const [name, value] of touched) {
+      if (written.has(name) || !fromChat(value)) continue;
+      written.add(name);
+      tainted.add(name);
+    }
+    // `Dto copy = dto; copy.id = x` changes `dto` too, and so does changing a part taken from it
+    for (const name of written) {
+      for (const value of values.get(name) ?? []) {
+        const whole = /^[A-Za-z_]\w*/.exec(unwrap(value))?.[0].toLowerCase();
+        if (!whole || !variables.has(whole)) continue;
+        written.add(whole);
+        tainted.add(whole);
+      }
+    }
     for (const [name, fields] of contents) if (fields.some((f) => tainted.has(f))) tainted.add(name);
     for (const [inner, outer] of sameObject) if (tainted.has(inner)) tainted.add(outer);
   }

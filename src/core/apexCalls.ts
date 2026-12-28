@@ -178,6 +178,14 @@ function endOfChain(text: string): number {
   }
 }
 
+/** End of the first value in the text, with the casts in front of it. */
+function endOfOperand(text: string): number {
+  const cast = new RegExp(String.raw`^\(\s*${TYPE}\s*\)\s*(?=[A-Za-z_('\[])`, 'i').exec(text)?.[0].length ?? 0;
+  if (cast > 0) return cast + endOfOperand(text.slice(cast));
+  if (text.startsWith("'")) return endOfString(text, 0);
+  return text.startsWith('[') ? endOf(text, 0) : endOfChain(text);
+}
+
 /** Text with strings and queries emptied, at the same length. */
 function blank(text: string): string {
   let out = '';
@@ -623,7 +631,8 @@ class Joiner {
   private evaluate(expression: string, scope: Scope): Omit<Read, 'end'> {
     const text = expression.trim();
     const cast = new RegExp(String.raw`^\(\s*(${TYPE})\s*\)\s*(?=[A-Za-z_('\[])`, 'i').exec(text);
-    if (cast) return { out: cast[0] + this.rewrite(text.slice(cast[0].length), scope), type: { name: cast[1], from: scope.owner } };
+    // `(String) a == b ? c : d`: the cast is only for the first value
+    if (cast && endOfOperand(text.slice(cast[0].length)) === text.length - cast[0].length) return { out: cast[0] + this.rewrite(text.slice(cast[0].length), scope), type: { name: cast[1], from: scope.owner } };
 
     const word = /^\w*/.exec(text)![0];
     if (/^[A-Za-z_(]/.test(text) && !KEYWORD_RE.test(word) && endOfChain(text) === text.length) {

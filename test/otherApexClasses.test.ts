@@ -182,7 +182,7 @@ describe('queries and changes in other Apex classes (#83)', () => {
     const service2 = cls('OrderSvc', 'public static Object make() { return new OrderSvc(); }\npublic void remove(String who) { delete new Contact(Id = who); }');
     const maker = cls('Maker', 'public OrderSvc make() { return new OrderSvc(); }');
     for (const apex of ['Object x = OrderSvc.make();\n((OrderSvc) x).remove(X);', '(new OrderSvc()).remove(X);', "((OrderSvc) JSON.deserialize('{}', OrderSvc.class)).remove(X);", 'new List<OrderSvc>{ new OrderSvc() }.get(0).remove(X);',
-      '((new Maker()).make()).remove(X);', 'Object m = new Maker();\n(((Maker) m).make()).remove(X);', 'OrderSvc s;\n(s = new OrderSvc()).remove(X);', '(c == null ? new OrderSvc() : new Maker().make()).remove(X);']) {
+      '((new Maker()).make()).remove(X);', 'Object m = new Maker();\n(((Maker) m).make()).remove(X);', 'OrderSvc s;\n(s = new OrderSvc()).remove(X);', '(c == null ? new OrderSvc() : new Maker().make()).remove(X);', "((String) c.get('t') == 'x' ? new OrderSvc() : new Maker().make()).remove(X);"]) {
       assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes: [service2, maker] }), CHANGE, apex);
       assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes: [service2, maker] }), OWN_CHANGE, apex);
     }
@@ -309,6 +309,8 @@ describe('calls that cannot be followed (#83)', () => {
       'Missing.Req q = new Missing.Req();\nq.order.id = X;\nMissing.cancel(q);',
       "JSONGenerator g = JSON.createGenerator(true);\ng.writeStringField('id', X);\nMissing.cancel(g.getAsString());",
       "Map<String, Object> m = new Map<String, Object>();\n((Map<String, Object>) m.get('a')).put('id', X);\nMissing.cancel(m);",
+      'Missing.Dto d = new Missing.Dto();\nMissing.Dto e = d;\ne.id = X;\nMissing.cancel(d);',
+      'Missing.Dto d = new Missing.Dto();\nfor (Missing.Part p : d.parts) { p.id = X; }\nMissing.cancel(d);',
       'Builder b = new Builder();\nb.fill(X);\nMissing.cancel(b.text);',
     ]) {
       const classes = [cls('Builder', "public String text = '';\npublic void fill(String v) { text += v; }")];
@@ -329,6 +331,18 @@ describe('calls that cannot be followed (#83)', () => {
         assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), ...where }), READ, apex + send);
         assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), ...where }), [], apex + send);
       }
+    }
+  });
+
+  it('counts a field that is set from outside its class', () => {
+    const inner = (name: string): string => `class ${name} { String who; List<String> ids = new List<String>(); ${name}(String w) { this.who = w; this.ids.add(w); } void go() { List<Order> o = [SELECT Id FROM Order WHERE ContactId = :this.who]; List<Case> k = [SELECT Id FROM Case WHERE ContactId IN :ids]; } }`;
+    for (const apex of ['Inner b = new Inner(r.contactId);\nb.who = X;\nb.go();', 'Inner b = new Inner(r.contactId);\nOther o2 = new Other(X);\nb.go();', 'Inner b = new Inner(r.contactId);\nb.ids.add(X);\nb.go();']) {
+      const members = inner('Inner') + inner('Other');
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), members }), READ, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), members }), [], apex);
+      const classes = [`public ${inner('Inner')}`, `public ${inner('Other')}`];
+      const expected = apex.includes('Other') ? [] : READ;
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes }), expected, apex);
     }
   });
 
