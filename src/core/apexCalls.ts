@@ -308,6 +308,11 @@ export class ApexProject {
     return result;
   }
 
+  /** The class and everything that extends it. */
+  public family(cls: ApexClass): ApexClass[] {
+    return this.all.filter((c) => c === cls || this.lineage(c).includes(cls));
+  }
+
   public isRecord(type: string): boolean {
     return STANDARD_OBJECT_RE.test(type) || this.objects.has(type.toLowerCase());
   }
@@ -429,8 +434,13 @@ class Joiner {
     if (cls) this.noteContents(name, cls);
   }
 
+  /** Whether a method can read the field without naming the object. */
+  private isRead(field: Field): boolean {
+    return this.project.family(field.owner).some((c) => c.methods.some((m) => m.body));
+  }
+
   private noteContents(name: string, cls: ApexClass): void {
-    const fields = this.project.lineage(cls).flatMap((c) => (c.methods.some((m) => m.body) ? c.fields : []));
+    const fields = this.project.lineage(cls).flatMap((c) => c.fields.filter((f) => this.isRead(f)));
     if (fields.length === 0) return;
     const known = this.contents.get(name.toLowerCase()) ?? [];
     this.contents.set(name.toLowerCase(), [...new Set([...known, ...fields.map((f) => this.fieldName(f).toLowerCase())])]);
@@ -552,10 +562,13 @@ class Joiner {
     for (const call of later) if (call) this.calls.push(`${call};`);
   }
 
-  /** Constructors in the action's own file are already in the text, so only their parameters are filled. */
+  /**
+   * Constructors in the action's own file are already in the text. Their parameters get a value that carries
+   * chat input but is never trusted: the fields they fill can be overwritten in too many ways to follow.
+   */
   private passToOwn(cls: ApexClass, args: string[]): void {
     for (const m of cls.methods.filter((c) => same(c.name, cls.name) && c.parameters.length === args.length)) {
-      m.parameters.forEach((p, i) => this.calls.push(`${p.name} = ${args[i]};`));
+      m.parameters.forEach((p, i) => this.calls.push(`${p.name} = argument_zz0_(${args[i]});`));
     }
   }
 
@@ -824,10 +837,13 @@ class Joiner {
       if (!m[2]) {
         const field = holder && this.project.field(holder, name);
         const inner = path && holder && this.project.resolve([...path, name].join('.'), scope.owner);
-        if (field && !this.isEntry(field.owner) && (path ?? field.owner.methods.some((x) => x.body))) {
+        if (field && !this.isEntry(field.owner) && (path ?? this.isRead(field))) {
           this.load(field.owner);
           if (out.includes('(')) this.calls.push(`${out};`);
           out = this.fieldName(field);
+          path = undefined;
+        } else if (field && path && this.isEntry(field.owner) && !/^class$/i.test(name)) {
+          out = field.name;
           path = undefined;
         } else {
           out += `.${name}`;
@@ -873,6 +889,10 @@ class Joiner {
             (path.length > 1 && /^(?:name|ordinal|equals|hashCode|toString)$/i.test(name) && this.project.resolve(path.slice(0, -1).join('.'), scope.owner) !== undefined)));
       const receiver = out;
       out += `.${name}(${args.join(', ')})`;
+      // `JSON.deserialize(text, Order.class)` can fill any field
+      if (known && /^deserialize/i.test(name)) {
+        for (const m of args.join().matchAll(/([A-Za-z_][\w.]*)\.class\b/gi)) this.fill(m[1], args[0], scope.owner);
+      }
       if (!known) {
         this.handOff(label, path ? args : [...args, receiver]);
       }
@@ -884,6 +904,15 @@ class Joiner {
         platform = known;
       }
       path = undefined;
+    }
+  }
+
+  private fill(type: string, value: string, from: ApexClass): void {
+    const cls = this.project.resolve(type, from);
+    if (!cls) return;
+    this.load(cls);
+    for (const f of this.project.lineage(cls).flatMap((c) => c.fields)) {
+      if (this.isRead(f)) this.calls.push(`${this.fieldName(f)} = argument_zz0_(${value});`);
     }
   }
 

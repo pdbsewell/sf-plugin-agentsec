@@ -345,7 +345,8 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     const chosen = /^([A-Za-z_]\w*)\s*\.\s*(?:setWorkitemId|setObjectId)\s*(?=\()/i.exec(text);
     if (chosen) record(setIds, chosen[1], argumentsAt(text, chosen[0].length)[0] ?? '');
   }
-  // `other.who = x` also sets the field that the methods of the class read as `who`.
+  // `other.who = x` also sets the field that the methods of the class read as `who`. There are too many ways
+  // to write a field from outside to follow them all, so such a value is never trusted.
   const shared = new Set([...contents.values()].flat());
   for (const { text } of statements) {
     const set = /^([A-Za-z_]\w*)([\s\S]*?)\.\s*([A-Za-z_]\w*)\s*(?:\+?=(?!=)\s*([\s\S]+)|\.\s*(?:add|addAll|put|set)\s*(\([\s\S]*))$/i.exec(text);
@@ -354,7 +355,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     // A plain `order.who = x` on a record or another class is a different field
     const direct = /^\s*(?:\[[^\]]*\]\s*)?$/.test(between);
     if (direct && variables.has(root.toLowerCase()) && !contents.get(root.toLowerCase())?.includes(field.toLowerCase())) continue;
-    give(field, value ?? argumentsAt(call, 0).at(-1) ?? '');
+    give(field, `argument_zz0_(${value ?? argumentsAt(call, 0).at(-1) ?? ''})`);
   }
   // What a method does to a collection or record it is given also happens to the caller's variable.
   const addedTo = new Map(items);
@@ -373,6 +374,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
       for (const outer of new Set(given.map((v) => variableIn(v)))) {
         if (!outer || outer === name) continue;
         pass(setIds, name, outer);
+        if (given.some((v) => v.trim().toLowerCase() === outer)) pass(addedTo, name, outer, (value) => give(outer, value));
         for (const key of [...setFields.keys()]) {
           if (key.startsWith(`${name}.`)) pass(setFields, key, `${outer}.${key.slice(name.length + 1)}`);
         }

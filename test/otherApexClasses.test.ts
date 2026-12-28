@@ -339,11 +339,35 @@ describe('calls that cannot be followed (#83)', () => {
     for (const apex of ['Inner b = new Inner(r.contactId);\nb.who = X;\nb.go();', 'Inner b = new Inner(r.contactId);\nOther o2 = new Other(X);\nb.go();', 'Inner b = new Inner(r.contactId);\nb.ids.add(X);\nb.go();']) {
       const members = inner('Inner') + inner('Other');
       assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), members }), READ, apex);
-      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), members }), [], apex);
+      // In the action's own file, what is passed to a constructor is never trusted
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), members }), READ, apex);
       const classes = [`public ${inner('Inner')}`, `public ${inner('Other')}`];
       const expected = apex.includes('Other') ? [] : READ;
       assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.orderNumber'), classes }), expected, apex);
+      assert.deepEqual(check({ apex: PROFILE + apex.replace('X', 'r.contactId'), classes }), [], apex);
     }
+  });
+
+  it('notices other ways to change a field', () => {
+    const finder = "Finder { public String who; public List<String> ids = new List<String>(); public Finder(String w) { this.who = w; this.ids.add(w); } public void go() { List<Order> o = [SELECT Id FROM Order WHERE ContactId = :who]; List<Case> k = [SELECT Id FROM Case WHERE ContactId IN :ids]; } }";
+    for (const write of [
+      'Object x = b;\n((Finder) x).who = X;',
+      'b = (Finder) JSON.deserialize(X, Finder.class);',
+      'b.ids[0] = X;',
+      'List<String> z = b.ids;\nz.add(X);',
+      'List<String> z = b.ids;\nz.addAll(new List<String>{ X });',
+    ]) {
+      const apex = `${PROFILE}Finder b = new Finder(r.contactId);\n${write.replace('X', 'r.orderNumber')}\nb.go();`;
+      assert.deepEqual(check({ apex, classes: [`public class ${finder}`] }), READ, write);
+      assert.deepEqual(check({ apex, members: `public class ${finder}` }), READ, write);
+    }
+    const parts = ['public virtual class Base { public String who; }', 'public class Sub extends Base { public Sub(String w) { who = w; } public void go() { List<Order> o = [SELECT Id FROM Order WHERE ContactId = :who]; } }'];
+    const run = `${PROFILE}Sub b = new Sub(r.contactId);\nY\nb.go();`;
+    assert.deepEqual(check({ apex: run.replace('Y', 'b.who = r.orderNumber;'), classes: parts }), READ);
+    assert.deepEqual(check({ apex: run.replace('Y', ''), classes: parts }), []);
+    const own = { members: 'static String who;\nstatic void go() { List<Order> o = [SELECT Id FROM Order WHERE ContactId = :who]; }' };
+    assert.deepEqual(check({ apex: `${PROFILE}who = r.contactId;\nWorkService.who = r.orderNumber;\ngo();`, ...own }), READ);
+    assert.deepEqual(check({ apex: `${PROFILE}who = r.contactId;\ngo();`, ...own }), []);
   });
 
   it('reports calls nested too deeply to follow, instead of failing', () => {
