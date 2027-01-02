@@ -6,7 +6,7 @@
 
 import { AGENT_USER_PROFILE, findAgentUsers, inList } from '../core/agentUsers.js';
 import { OrgClient, SoqlRecord } from '../salesforce/orgClient.js';
-import { AuditGap, Finding } from '../types.js';
+import { AuditGap, Finding, Severity } from '../types.js';
 
 const CORE_DANGEROUS_PS_FIELDS = [
   'PermissionsModifyAllData',
@@ -37,6 +37,35 @@ function nestedStr(record: SoqlRecord, key: string, subkey: string): string {
   }
   return '';
 }
+
+/**
+ * Permission sets that Salesforce itself gives agent users: the three that
+ * `sf org create agent-user` assigns, and Data Cloud User (GenieUserEnhancedSecurity).
+ * Other Salesforce permission sets, such as its admin ones, are on an agent user only because
+ * the org put them there, so they don't belong in this list.
+ */
+const DEFAULT_AGENT_PERMISSION_SETS = new Set([
+  'AgentforceServiceAgentBase',
+  'AgentforceServiceAgentUser',
+  'EinsteinGPTPromptTemplateUser',
+  'GenieUserEnhancedSecurity',
+]);
+
+/** The name alone proves nothing: an org can give its own permission set the same one. */
+function isDefaultAgentPermissionSet(ps: Record<string, unknown>): boolean {
+  return ps.IsCustom === false && DEFAULT_AGENT_PERMISSION_SETS.has(String(ps.Name ?? ''));
+}
+
+/** Access the org did not set up stays visible, but doesn't fail the default high gate. */
+function capDefaultAccess(severity: Severity, isDefault: boolean): Severity {
+  return isDefault && (severity === 'critical' || severity === 'high') ? 'medium' : severity;
+}
+
+const DEFAULT_ACCESS_EVIDENCE = '. This comes from access that Salesforce gives agent users by default, not from this org\'s own setup';
+const DEFAULT_ACCESS_REMEDIATION =
+  'This is one of Salesforce\'s standard permission sets. If the agent doesn\'t need this access, replace the standard permission set with a custom one that grants only what its actions use, and test the agent afterwards.';
+const DEFAULT_PROFILE_REMEDIATION =
+  'This access is part of Salesforce\'s standard Einstein Agent User profile, so changing the agent\'s permission sets doesn\'t remove it. Take it into account when you decide what the agent\'s actions may do, and check that they don\'t use this object unless they need to.';
 
 const PLATFORM_METADATA_PREFIXES = [
   'AbnExperiment', 'Activation', 'Actv', 'CalculatedAffinity',
@@ -123,9 +152,11 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   const agents = await findAgentUsers(client);
   gaps.push(...agents.gaps);
   const usernameById = new Map<string, string>();
+  const agentProfileIds = new Set<string>();
   for (const u of agents.users) {
     if (u.Username) runningUsers.push(String(u.Username));
     if (u.Id) usernameById.set(String(u.Id), String(u.Username ?? u.Id));
+    if (u.ProfileId && nestedStr(u, 'Profile', 'Name') === AGENT_USER_PROFILE) agentProfileIds.add(String(u.ProfileId));
   }
 
   // 2. Rules A1 & A3: Dangerous PermissionSet grants on Einstein Agent User
@@ -144,7 +175,7 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     usernameById.size > 0
       ? await safeSoql(
           'running_user_perms',
-          `SELECT AssigneeId, PermissionSetId, PermissionSet.Label, ${selectedPsFields
+          `SELECT AssigneeId, PermissionSetId, PermissionSet.Label, PermissionSet.Name, PermissionSet.IsCustom, ${selectedPsFields
             .map((f) => `PermissionSet.${f}`)
             .join(', ')} FROM PermissionSetAssignment WHERE AssigneeId IN ${inList([...usernameById.keys()])}`
         )
@@ -157,6 +188,7 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
     const ps = (row.PermissionSet as Record<string, unknown> | undefined) ?? {};
     const username = usernameById.get(String(row.AssigneeId ?? '')) ?? AGENT_USER_PROFILE;
     const psLabel = String(ps.Label ?? psId);
+    const isDefault = isDefaultAgentPermissionSet(ps);
 
     const criticalPerms = [
       ps.PermissionsModifyAllData ? 'ModifyAllData' : '',
@@ -175,13 +207,14 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
       findings.push({
         ruleId: 'ORG-A1',
         layer: 'org',
-        severity: criticalPerms.length > 0 ? 'critical' : 'high',
+        severity: capDefaultAccess(criticalPerms.length > 0 ? 'critical' : 'high', isDefault),
         title: `Agent running user has ${perms} via '${psLabel}'`,
         location: `org:${client.username}/PermissionSet/${psLabel}`,
-        evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}`,
-        remediation:
-          'Strip privileged system permissions (ModifyAllData, ViewAllData, ManageUsers, BulkApiHardDelete, ExportReport, ViewSetup, UseAnyApiClient) from the Einstein Agent User; grant only the specific objects/fields required by agent actions.',
-        metadata: { username, permissionSet: psLabel, perms },
+        evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}${isDefault ? DEFAULT_ACCESS_EVIDENCE : ''}`,
+        remediation: isDefault
+          ? DEFAULT_ACCESS_REMEDIATION
+          : 'Strip privileged system permissions (ModifyAllData, ViewAllData, ManageUsers, BulkApiHardDelete, ExportReport, ViewSetup, UseAnyApiClient) from the Einstein Agent User; grant only the specific objects/fields required by agent actions.',
+        metadata: { username, permissionSet: psLabel, perms, ...(isDefault ? { salesforceDefault: true } : {}) },
       });
     }
 
@@ -194,13 +227,14 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
       findings.push({
         ruleId: 'ORG-A3',
         layer: 'org',
-        severity: hasAuthorApex ? 'high' : 'medium',
+        severity: capDefaultAccess(hasAuthorApex ? 'high' : 'medium', isDefault),
         title: `Agent running user has elevated API/Apex permission (${perms})`,
         location: `org:${client.username}/PermissionSet/${psLabel}`,
-        evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}`,
-        remediation:
-          'Remove AuthorApex and restrict ApiEnabled / Named Credential access to least-privilege scopes.',
-        metadata: { username, permissionSet: psLabel, perms },
+        evidence: `User ${username} assigned PermissionSet '${psLabel}' granting ${perms}${isDefault ? DEFAULT_ACCESS_EVIDENCE : ''}`,
+        remediation: isDefault
+          ? DEFAULT_ACCESS_REMEDIATION
+          : 'Remove AuthorApex and restrict ApiEnabled / Named Credential access to least-privilege scopes.',
+        metadata: { username, permissionSet: psLabel, perms, ...(isDefault ? { salesforceDefault: true } : {}) },
       });
     }
   }
@@ -210,7 +244,7 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
   if (agentPsIds.size > 0) {
     const objPerms = await safeSoql(
       'running_user_objects',
-      `SELECT Parent.Label, SObjectType, PermissionsCreate, PermissionsEdit, PermissionsDelete, PermissionsViewAllRecords, PermissionsModifyAllRecords FROM ObjectPermissions WHERE ParentId IN ${inList([
+      `SELECT Parent.Label, Parent.Name, Parent.IsCustom, Parent.ProfileId, SObjectType, PermissionsCreate, PermissionsEdit, PermissionsDelete, PermissionsViewAllRecords, PermissionsModifyAllRecords FROM ObjectPermissions WHERE ParentId IN ${inList([
         ...agentPsIds,
       ])} AND (PermissionsEdit = true OR PermissionsDelete = true OR PermissionsViewAllRecords = true OR PermissionsModifyAllRecords = true)`
     );
@@ -229,16 +263,26 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
         o.PermissionsModifyAllRecords ? 'ModifyAllRecords' : '',
       ].filter(Boolean);
       const isBroadAll = Boolean(o.PermissionsModifyAllRecords || o.PermissionsViewAllRecords);
+      const parent = (o.Parent as Record<string, unknown> | null | undefined) ?? {};
+      const onAgentProfile = parent.IsCustom === false && agentProfileIds.has(String(parent.ProfileId ?? ''));
+      // Salesforce can't grant access to an object the org created, so that is never a default.
+      const isDefault = !sobject.includes('__') && (onAgentProfile || isDefaultAgentPermissionSet(parent));
       findings.push({
         ruleId: 'ORG-A2',
         layer: 'org',
-        severity: o.PermissionsModifyAllRecords ? 'critical' : isBroadAll || o.PermissionsDelete ? 'high' : 'medium',
+        severity: capDefaultAccess(
+          o.PermissionsModifyAllRecords ? 'critical' : isBroadAll || o.PermissionsDelete ? 'high' : 'medium',
+          isDefault
+        ),
         title: `Agent running user has broad CRUD (${ops.join(', ')}) on ${sobject}`,
         location: `org:${client.username}/ObjectPermissions/${sobject}`,
-        evidence: `PermissionSet '${psLabel}' grants ${ops.join(', ')} on ${sobject}`,
-        remediation:
-          'Least-privilege the agent running user to only the objects and operations its actions explicitly need; remove ViewAllRecords/ModifyAllRecords.',
-        metadata: { sobject, permissionSet: psLabel, ops },
+        evidence: `PermissionSet '${psLabel}' grants ${ops.join(', ')} on ${sobject}${isDefault ? DEFAULT_ACCESS_EVIDENCE : ''}`,
+        remediation: isDefault
+          ? onAgentProfile
+            ? DEFAULT_PROFILE_REMEDIATION
+            : DEFAULT_ACCESS_REMEDIATION
+          : 'Least-privilege the agent running user to only the objects and operations its actions explicitly need; remove ViewAllRecords/ModifyAllRecords.',
+        metadata: { sobject, permissionSet: psLabel, ops, ...(isDefault ? { salesforceDefault: true } : {}) },
       });
     }
   }
