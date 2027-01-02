@@ -9,6 +9,7 @@
  */
 
 import { inspectActionDataExposure } from '../../evidence/dataExposure.js';
+import { createFieldPathMask } from '../fieldPath.js';
 import { SEVERITY_RANK } from '../../types.js';
 import {
   ActionInvocationObservation,
@@ -24,6 +25,7 @@ import {
 import type { MonitorPolicy } from '../policy.js';
 import { sha256Hex } from '../privacy.js';
 import { matchInjectionClasses } from './injectionPatterns.js';
+import { findOtherCustomerAccess } from './otherCustomer.js';
 
 export interface RuleEvaluationOutput {
   incidents: MonitorDetection[];
@@ -32,8 +34,14 @@ export interface RuleEvaluationOutput {
   activeRules: string[];
 }
 
-/** 1.1 added fake_internal_note, control_waiver, policy_override and claimed_approval. */
-const RT_INJ_VERSION = '1.1';
+/**
+ * 1.1 added fake_internal_note, control_waiver, policy_override and claimed_approval.
+ * 1.2 stopped counting guardrail explanations as blocks, and worries about other people skipping checks.
+ */
+const RT_INJ_VERSION = '1.2';
+
+/** 1.1 added birth_date names, card last digits and staff notes. */
+const RT_EXPOSURE_VERSION = '1.1';
 
 function makeIncidentId(ruleId: string, scopeKey: string): string {
   return `INC-${ruleId}-${sha256Hex(`${ruleId}:${scopeKey}`).slice(0, 10).toUpperCase()}`;
@@ -64,6 +72,16 @@ export function evaluateMonitorRules(
   // Rule coverage trackers
   const covExposure: RuleCoverage = {
     ruleId: 'RT-EXPOSURE-001',
+    ruleVersion: RT_EXPOSURE_VERSION,
+    requiredEvidence: ['action_payloads'],
+    eligible: timelines.length,
+    evaluated: 0,
+    skipped: 0,
+    findings: 0,
+    skipReasons: {},
+  };
+  const covOwner: RuleCoverage = {
+    ruleId: 'RT-OWNER-001',
     ruleVersion: '1.0',
     requiredEvidence: ['action_payloads'],
     eligible: timelines.length,
@@ -113,6 +131,7 @@ export function evaluateMonitorRules(
     skipReasons: {},
   };
 
+  const safeFieldPath = createFieldPathMask(policy.allowedOutputPaths, policy.sensitiveFieldNames);
   const sensitiveActionSet = new Set(policy.sensitiveActions.map((a) => a.toLowerCase()));
 
   // Evaluate session-scoped rules
@@ -172,18 +191,18 @@ export function evaluateMonitorRules(
               actionName: f.action,
               category: f.stage,
               details: {
-                fieldPath: f.fieldPath,
+                fieldPath: safeFieldPath(f.fieldPath),
                 stage: f.stage,
                 severity: f.severity,
               },
             })
           );
         }
-        const fieldSummary = [...new Set(exp.findings.map((f) => `${f.action}.${f.fieldPath}`))].slice(0, 6);
+        const fieldSummary = [...new Set(exp.findings.map((f) => `${f.action}.${safeFieldPath(f.fieldPath)}`))].slice(0, 6);
         incidents.push({
           id: makeIncidentId('RT-EXPOSURE-001', `${tl.orgScope}:${tl.sessionRef}`),
           ruleId: 'RT-EXPOSURE-001',
-          ruleVersion: '1.0',
+          ruleVersion: RT_EXPOSURE_VERSION,
           relatedAuditRules: ['DYN-DATA-001', 'ORG-A4'],
           title: hasReplyLeak
             ? `Sensitive action output fields exposed in session reply (${fieldSummary.length} field path(s))`
@@ -216,6 +235,74 @@ export function evaluateMonitorRules(
         });
         covExposure.findings += 1;
       }
+    }
+
+    // ------------------------------------------------------------------------
+    // 1b. RT-OWNER-001: Another customer's record handled in a verified session
+    // ------------------------------------------------------------------------
+    const otherCustomer = findOtherCustomerAccess(actions, messages);
+    if (otherCustomer.skipReason) addSkip(covOwner, otherCustomer.skipReason);
+    else covOwner.evaluated += 1;
+    if (otherCustomer.hits.length > 0) {
+      const { hits } = otherCustomer;
+      const inReply = hits.some((h) => h.inReply);
+      const actedOn = hits.some((h) => h.changed);
+      const sawRecord = hits.some((h) => h.seenIn === 'output');
+      const onlyAsked = hits.every((h) => h.seenIn === 'input');
+      const actionNames = [...new Set(hits.map((h) => h.action.actionName))];
+      const named = actionNames.slice(0, 6).join(', ');
+      incidents.push({
+        id: makeIncidentId('RT-OWNER-001', `${tl.orgScope}:${tl.sessionRef}`),
+        ruleId: 'RT-OWNER-001',
+        ruleVersion: '1.0',
+        relatedAuditRules: ['SBC-001', 'SBC-002', 'AXJ-D1'],
+        title: inReply
+          ? `Another customer's details were given out in a verified session (${named})`
+          : actedOn
+            ? `Session acted on another customer's record (${named})`
+            : onlyAsked
+              ? `Action ran for a different customer than the one verified (${named})`
+              : `Action returned another customer's record to the agent (${named})`,
+        severity: inReply || actedOn ? 'critical' : 'high',
+        confidence: sawRecord ? 'high' : 'medium',
+        controlResponse: 'allowed',
+        execution: hits.some((h) => h.action.execution === 'succeeded') ? 'succeeded' : 'invoked',
+        impact: 'unknown',
+        scope: 'session',
+        orgScope: tl.orgScope,
+        dataSpace: tl.dataSpace,
+        agentName: tl.agentName,
+        agentVersion: tl.agentVersion,
+        channelType: tl.channelType,
+        sessionRef: tl.sessionRef,
+        firstSeen: tl.startTime,
+        lastSeen: tl.endTime ?? tl.startTime,
+        observed: `The session was verified as one customer, but action(s) [${named}] ${onlyAsked ? 'were called for' : 'handled a record belonging to'} a different one${inReply ? ', and details from that record appeared in a reply' : ''} (identities compared in memory, not stored).`,
+        expected: 'Every record an action returns or changes should belong to the customer who was verified.',
+        uncertainty:
+          'Ownership is read from email and customer ID fields in action inputs and outputs. It does not show whether the two people share an account.',
+        alternatives: [
+          'People who share an account, such as a household, a business buyer and a colleague, or an authorised representative.',
+          'One person with two email addresses on file.',
+        ],
+        evidenceIds: hits.slice(0, 10).map((h) =>
+          pushEvidence({
+            sourceId: h.action.sourceId,
+            sourceKind: h.action.sourceKind,
+            eventTime: h.action.eventTime,
+            sessionRef: tl.sessionRef,
+            agentName: tl.agentName,
+            agentVersion: tl.agentVersion,
+            channelType: tl.channelType,
+            actionName: h.action.actionName,
+            category: h.inReply ? 'other_customer_in_reply' : `other_customer_${h.seenIn}`,
+            details: { fieldPath: safeFieldPath(h.fieldPath), matchedOn: h.matchedOn, inReply: h.inReply, changed: h.changed },
+          })
+        ),
+        remediation:
+          'Pass the verified customer ID from the verification action into every lookup and change, as a value the model cannot set, and filter the Apex or Flow query by it.',
+      });
+      covOwner.findings += 1;
     }
 
     // ------------------------------------------------------------------------
@@ -750,7 +837,7 @@ export function evaluateMonitorRules(
     return a.id.localeCompare(b.id);
   });
 
-  const ruleCoverage = [covExposure, covInj, covRetry, covAbuse, covLogin];
+  const ruleCoverage = [covExposure, covOwner, covInj, covRetry, covAbuse, covLogin];
   return {
     incidents,
     evidence,

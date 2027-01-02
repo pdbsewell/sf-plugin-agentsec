@@ -51,6 +51,7 @@ import {
   classifyLoginStatus,
   validateEventLogHeaders,
 } from './eventRegistry.js';
+import { readGuardrailStep } from './guardrailStep.js';
 
 export interface ExportReadResult {
   orgScope: string;
@@ -811,8 +812,7 @@ export function readMonitorExports(
       traceEvidenceSet.add('guardrails');
       const rawOut = pickStr(r, ['ssot__OutputValueText__c', 'OutputValueText', 'output']) ?? '';
       const rawErr = pickStr(r, ['ssot__ErrorMessageText__c', 'ErrorMessageText', 'error']) ?? '';
-      const combined = `${rawOut} ${rawErr}`;
-      const blocked = /\b(block|blocked|denied|rejected|safety_violation|prompt_defense|toxicity)\b/i.test(combined);
+      const verdict = readGuardrailStep(pickStr(r, ['ssot__Name__c', 'category']), rawOut, rawErr);
       const obs: GuardrailObservation = {
         kind: 'guardrail',
         sourceId: stepSourceRef,
@@ -828,9 +828,7 @@ export function readMonitorExports(
         agentVersion: meta.agentVersion,
         channelType: meta.channelType,
         interactionRef,
-        category: pickStr(r, ['ssot__Name__c', 'category']) ?? 'trust_guardrail',
-        triggered: blocked,
-        controlResponse: blocked ? 'blocked' : 'unknown',
+        ...verdict,
       };
       pushObs(obs, traceCov);
     } else if (stepType === 'VARIABLE_UPDATE_STEP') {

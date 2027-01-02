@@ -50,6 +50,7 @@ import {
   validateEventLogHeaders,
 } from './eventRegistry.js';
 import { parseRfc4180Csv } from './exportReader.js';
+import { readGuardrailStep } from './guardrailStep.js';
 
 export const DEFAULT_MAX_SESSIONS = 200;
 export const DEFAULT_MAX_SOQL_PAGES = 25;
@@ -628,6 +629,11 @@ export async function discoverOrgMonitorCapabilities(
   const canHydrateTraces = interactionsAccessible && traceSchemaAvailable.has('session');
   checkRule(
     'RT-EXPOSURE-001',
+    canHydrateTraces && traceObservedEvidence.has('action_payloads'),
+    'Requires accessible session, interaction, and populated step payload tables'
+  );
+  checkRule(
+    'RT-OWNER-001',
     canHydrateTraces && traceObservedEvidence.has('action_payloads'),
     'Requires accessible session, interaction, and populated step payload tables'
   );
@@ -1636,9 +1642,7 @@ async function hydrateStdmChildren(
           traceEvidence.add('guardrails');
           const rawOut = normalizeSentinel(r.ssot__OutputValueText__c) ?? '';
           const rawErr = normalizeSentinel(r.ssot__ErrorMessageText__c) ?? '';
-          const blocked = /\b(block|blocked|denied|rejected|safety_violation|prompt_defense|toxicity)\b/i.test(
-            `${rawOut} ${rawErr}`
-          );
+          const verdict = readGuardrailStep(normalizeSentinel(r.ssot__Name__c), rawOut, rawErr);
           const obs: GuardrailObservation = {
             kind: 'guardrail',
             sourceId: stepSourceRef,
@@ -1654,9 +1658,7 @@ async function hydrateStdmChildren(
             agentVersion: meta.agentVersion,
             channelType: meta.channelType,
             interactionRef,
-            category: normalizeSentinel(r.ssot__Name__c) ?? 'trust_guardrail',
-            triggered: blocked,
-            controlResponse: blocked ? 'blocked' : 'unknown',
+            ...verdict,
           };
           pushObs(obs);
         } else if (stepType === 'VARIABLE_UPDATE_STEP') {
