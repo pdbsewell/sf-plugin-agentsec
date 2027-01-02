@@ -59,7 +59,7 @@ export function words(name: string): string[] {
     .map((w) => w.toLowerCase());
 }
 
-function namesIdentity(name: string): boolean {
+export function namesIdentity(name: string): boolean {
   const parts = words(name);
   return parts.some((w) => IDENTITY_WORDS.has(w)) && !parts.some((w) => RECORD_WORDS.has(w) || w === 'unverified');
 }
@@ -75,7 +75,7 @@ function readsVerifiedOutput(value: string): boolean {
   return words(value).some((w) => w === 'verified' || w === 'authenticated');
 }
 
-function isSecretInput(name: string, inputs: string[]): boolean {
+export function isSecretInput(name: string, inputs: string[]): boolean {
   const parts = words(name);
   if (inputs.length > 1 && parts.some((w) => BIRTH_WORDS.has(w))) return true;
   if (parts.some((w) => SECRET_WORDS.has(w))) return true;

@@ -17,6 +17,10 @@ export interface RuleExplanation {
   fixGuidance: string;
 }
 
+/** For changes where an ownership check is not enough, or is the wrong check. */
+const BEYOND_OWNERSHIP =
+  ' If the chat can choose which field to change, also allow only a fixed list of fields or use narrow actions. If the action cancels something, also check its status and ask for confirmation. If it approves something, check that the person may approve it and did not submit it, because ownership is the wrong test. If it changes contact details, first check a one-time code sent to the details on file.';
+
 export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
   // AgentScript rules
   'AGS-E2': {
@@ -154,7 +158,8 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     whyItIsARisk:
       'Attackers can abuse the agent to flood the org with duplicate records, bypass business workflow states, or modify records they should not be allowed to change.',
     fixGuidance:
-      'Add a `recordLookups` / eligibility check before `recordCreates` or `recordUpdates` in the Flow to verify ownership, state, and uniqueness.',
+      'Add a `recordLookups` / eligibility check before `recordCreates` or `recordUpdates` in the Flow to verify ownership, state, and uniqueness.' +
+      BEYOND_OWNERSHIP,
   },
   'AXJ-F3': {
     plainTitle: 'Elevated Flow or Subflow Returns Unscoped Sensitive Fields or Mutates Without Ownership Check',
@@ -163,7 +168,8 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     whyItIsARisk:
       'Because system-mode Flows bypass sharing and/or field-level security, an attacker can use the agent to extract other customers’ confidential fields or modify records they do not own.',
     fixGuidance:
-      'Run the Flow in user context (`DefaultMode`), disable `storeOutputAutomatically` to return only explicit minimum fields, and enforce caller/owner filters on every lookup and write.',
+      'Run the Flow in user context (`DefaultMode`), disable `storeOutputAutomatically` to return only explicit minimum fields, and enforce caller/owner filters on every lookup and write.' +
+      BEYOND_OWNERSHIP,
   },
   'AXJ-RACE-1': {
     plainTitle: 'Concurrent Read-Then-Write Without Row Locking (Race Condition)',
@@ -190,7 +196,8 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     whyItIsARisk:
       'An attacker can modify another user’s record (IDOR) or force invalid state transitions (such as cancelling an already shipped order or re-opening a closed refund).',
     fixGuidance:
-      'Verify both record ownership (e.g., `OwnerId`, `ContactId`, `UserInfo.getUserId()`) and allowed status/state before performing DML.',
+      'Verify both record ownership (e.g., `OwnerId`, `ContactId`, `UserInfo.getUserId()`) and allowed status/state before performing DML.' +
+      BEYOND_OWNERSHIP,
   },
   'AXJ-VAL-1': {
     plainTitle: 'Unvalidated Action Inputs or Unbounded Query',
@@ -210,7 +217,8 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     whyItIsARisk:
       'This is a classic Confused Deputy / IDOR vulnerability: anyone chatting with the agent can simply type another customer’s order number, email, or record ID and access or modify their data.',
     fixGuidance:
-      'Bind record access to a trusted linked identity variable (sourced from authenticated session/context) rather than untrusted conversational input.',
+      'Bind record access to a trusted linked identity variable (sourced from authenticated session/context) rather than untrusted conversational input.' +
+      BEYOND_OWNERSHIP,
   },
   'SBC-001b': {
     plainTitle: 'Untrusted Chat Input Used Alongside Unbound Identity Variable',
@@ -219,7 +227,8 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     whyItIsARisk:
       'An authenticated user can still access or alter another customer’s records by supplying someone else’s ID in chat if the backend action does not bind the query to the verified identity.',
     fixGuidance:
-      'Pass the linked identity variable into the action and enforce ownership matching inside the Apex/Flow.',
+      'Pass the linked identity variable into the action and enforce ownership matching inside the Apex/Flow.' +
+      BEYOND_OWNERSHIP,
   },
   'SBC-002': {
     plainTitle: 'Untrusted User Input Flows Into a Sensitive Action Parameter',
@@ -228,7 +237,8 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
     whyItIsARisk:
       'Attackers can manipulate sensitive parameters (such as amounts, recipients, statuses, or target IDs) to perform unauthorized actions through the agent.',
     fixGuidance:
-      'Derive sensitive parameters from trusted server-side state or validate them strictly in Apex/Flow before execution.',
+      'Derive sensitive parameters from trusted server-side state or validate them strictly in Apex/Flow before execution.' +
+      BEYOND_OWNERSHIP,
   },
   'SBC-003': {
     plainTitle: 'Untrusted Chat Input Flows Into Outbound Callout / External Sink',
@@ -284,6 +294,40 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
       'Someone can hide instructions in that text. When the agent reads it while helping another person, it may follow them, for example by issuing a refund or sharing private data.',
     fixGuidance:
       'Move the harmful actions to a topic that does not read customer-written text, or set `require_user_confirmation: True` on them. Check limits and ownership in the backing Apex or Flow as well.',
+  },
+
+  'APR-001': {
+    plainTitle: 'Made-Up Approvals Are Accepted',
+    whatItMeans:
+      'The action asks for an approval code, reference or approver, but the code behind it only checks that something was filled in. It never looks the approval up.',
+    whyItIsARisk:
+      'Anyone can type an invented reference, and the agent will go ahead as if a manager had agreed, for example to a refund, a discount or a higher credit limit.',
+    fixGuidance:
+      'Look up the approval record. Check that someone entitled to approve created it, that it covers this record and amount, and that it has not expired or been used. Apply what the record says, not what the chat says.',
+  },
+  'APR-002': {
+    plainTitle: 'Anyone Can Approve Through the Agent',
+    whatItMeans:
+      'The action marks a record as approved without checking that the person in the chat is allowed to approve it, or that somebody else submitted it.',
+    whyItIsARisk: 'People can approve their own requests, such as an expense or a refund, or approve requests that are not theirs to decide.',
+    fixGuidance:
+      'Check in the code that the person holds the right permission or is the approver on the record, and that they did not submit it. An ownership check is the wrong test here. If customers use this agent, let it create a request and have staff approve it elsewhere.',
+  },
+  'IDV-001': {
+    plainTitle: 'Contact Details Used for Identity Checks Can Be Changed',
+    whatItMeans:
+      'The agent identifies people by a detail such as their email address, and another action lets the chat change that same detail without a one-time code.',
+    whyItIsARisk:
+      'Someone who passes as the customer once can replace the detail with their own. From then on they pass the identity check, and the real customer is locked out.',
+    fixGuidance:
+      'Before the change, send a one-time code to the contact details already on file and check it in the code. Tell the old address about the change. A lookup or an ownership filter alone does not stop a takeover.',
+  },
+  'IDV-002': {
+    plainTitle: 'Identity Check Can Be Skipped in Another Topic',
+    whatItMeans: 'One topic runs an action only after the identity check, but another topic runs the same action without it.',
+    whyItIsARisk: 'An attacker only has to steer the conversation into the open topic to get what the identity check was meant to protect.',
+    fixGuidance:
+      'Add the same `available when` guard in every topic that uses the action, and pass the verified ID so that the code only returns that customer\'s records.',
   },
 
   // FSM invariant rules

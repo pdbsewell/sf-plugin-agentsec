@@ -5,6 +5,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { apexFix, flowFix } from '../core/fixAdvice.js';
 import { DynPayload, Finding } from '../types.js';
 import { FlowFilterPredicate, ParsedFlowGraph, parseFlowXmlGraph } from './flowAccess.js';
 
@@ -1171,8 +1172,12 @@ export function scanApexClass(
               ? `method ${method.name} runs update/delete without first querying the record to verify ownership and current state`
               : `method ${method.name} mutates queried records without visible ownership (OwnerId/ContactId/UserInfo) or status eligibility checks`
           ),
-          remediation:
+          remediation: apexFix(
+            method.body,
             'Re-query target records with `FOR UPDATE` and explicitly verify caller ownership and eligible record status inside the same transaction before modifying or deleting.',
+            `${name} ${method.name}`,
+            code
+          ),
           metadata: { className: name, methodName: method.name },
         });
       }
@@ -1329,8 +1334,11 @@ export function scanFlowXml(text: string, source: string): Finding[] {
       location: source,
       file: source,
       evidence: `Flow performs ${hasRecordCreate ? 'recordCreates' : ''}${hasRecordCreate && hasRecordUpdate ? ' & ' : ''}${hasRecordUpdate ? 'recordUpdates' : ''} ${hasRecordLookup ? 'but never uses the result of its <recordLookups> for deduplication or state verification' : 'without any <recordLookups> deduplication or state verification step'}`,
-      remediation:
+      remediation: flowFix(
+        text,
         'Add a Get Records lookup before creating or updating to verify record ownership, eligible status, and prevent duplicate records on retry.',
+        path.basename(source).replace(/\.flow(?:-meta\.xml)?$/i, '')
+      ),
     });
   }
   if (

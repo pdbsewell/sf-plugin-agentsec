@@ -9,6 +9,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { flowFix } from '../core/fixAdvice.js';
 import { AuditGap, Finding, SEVERITY_RANK } from '../types.js';
 
 export type FlowRunMode =
@@ -45,6 +46,8 @@ export interface FlowWriteNode {
   filters: FlowFilterPredicate[];
   filterFields: string[];
   hasOwnershipFilter: boolean;
+  /** What to do when no ownership filter limits it. */
+  fix?: string;
 }
 
 export interface ParsedFlowGraph {
@@ -58,6 +61,8 @@ export interface ParsedFlowGraph {
   subflows: string[];
 }
 
+const UNFILTERED_WRITE_FIX =
+  'Run the Flow in user context or enforce a mandatory trusted ownership equality filter before updating or deleting records.';
 const OWNERSHIP_FIELD_RE =
   /^(?:OwnerId|ContactId|AccountId|UserId|CreatedById|CustomerId|SubscriberKey|WhoId)$/i;
 const TRUSTED_SYSTEM_SUBJECT_RE = /^\$User\.(?:Id|ContactId|AccountId|Username|Email)$/i;
@@ -263,6 +268,7 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
         filters,
         filterFields,
         hasOwnershipFilter,
+        ...(kind === 'update' ? { fix: flowFix(xml, UNFILTERED_WRITE_FIX, name, wName) } : {}),
       });
     }
   }
@@ -392,8 +398,7 @@ export function auditFlowGraphs(
               location: flow.file,
               file: flow.file,
               evidence: `Flow '${flow.name}' runs in SystemModeWithoutSharing (via ${pathLabel}) and executes ${wr.kind} '${wr.name}' on ${wr.object} with no trusted ownership equality constraint`,
-              remediation:
-                'Run the Flow in user context or enforce a mandatory trusted ownership equality filter before updating or deleting records.',
+              remediation: wr.fix ?? UNFILTERED_WRITE_FIX,
               metadata: { flow: flow.name, chain, effectiveMode, object: wr.object, kind: wr.kind },
             });
           }

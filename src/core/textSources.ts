@@ -59,6 +59,10 @@ export class TextSources {
     }
   }
 
+  public knowsType(name: string): boolean {
+    return this.project.knowsType(name);
+  }
+
   /** The class joined with what it calls, or undefined when it isn't in the project. */
   public linkedApex(name: string): LinkedApex | undefined {
     const code = this.classes.get(name.toLowerCase());

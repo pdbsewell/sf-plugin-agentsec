@@ -143,7 +143,7 @@ export function statementsOf(code: string): Statement[] {
 }
 
 /** Reads object, selected fields and WHERE clause of `SELECT ...`, ignoring subqueries. */
-function readSoql(soql: string): Pick<Query, 'object' | 'selected' | 'where'> {
+export function readSoql(soql: string): Pick<Query, 'object' | 'selected' | 'where'> {
   const [selected, afterFrom = ''] = splitTop(soql, /\bfrom\b/);
   const object = /^\s*([A-Za-z_]\w*)/.exec(afterFrom)?.[1] ?? '';
   const [, afterWhere = ''] = splitTop(afterFrom, /\bwhere\b/);
