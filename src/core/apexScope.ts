@@ -41,6 +41,8 @@ export interface OpenQuery {
   object: string;
   selected: string;
   filtered: boolean;
+  /** WHERE clause, or empty when there is none or it could not be read. */
+  where: string;
 }
 
 export interface RecordScope {
@@ -689,7 +691,7 @@ export function recordScope({ code, requests, inputs, variables, contents, handO
     limited:
       !touchesOthers &&
       (business.length > 0 || changed.length > 0 || setsIdentity),
-    openQueries: open.map((q) => ({ object: q.object, selected: q.selected, filtered: q.where.trim() !== '' })),
+    openQueries: open.map((q) => ({ object: q.object, selected: q.selected, filtered: q.where.trim() !== '', where: q.where })),
     unfollowed,
   };
 }
