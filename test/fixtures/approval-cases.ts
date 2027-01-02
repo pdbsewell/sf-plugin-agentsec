@@ -434,7 +434,7 @@ export const SECOND: ApprovalCase[] = [
     files: flow('Waive_Fee', ['invoiceId', 'waiverCode'], '<formulas><name>hasCode</name><dataType>Boolean</dataType><expression>NOT(ISBLANK({!waiverCode}))</expression></formulas>' + decide('Ok', 'hasCode', 'EqualTo', '<booleanValue>true</booleanValue>', 'Waive') + update('Waive', 'Invoice__c', filter('Id', ref('invoiceId')), [['Fee__c', '<numberValue>0</numberValue>']]), 'Ok'),
   },
   {
-    name: 'Flow passes the code to a subflow that looks it up', expect: [], agent: desk({ name: 'waive_fee', target: 'flow://Waive_Fee', inputs: ['invoiceId: string', 'waiverCode: string'] }),
+    name: 'Flow passes the code to a subflow that looks it up, but ignores the result', expect: ['APR-001'], agent: desk({ name: 'waive_fee', target: 'flow://Waive_Fee', inputs: ['invoiceId: string', 'waiverCode: string'] }),
     files: {
       ...flow('Waive_Fee', ['invoiceId', 'waiverCode'], `<subflows><name>Check</name>${to('Waive')}<flowName>Check_Waiver</flowName><inputAssignments><name>code</name><value>${ref('waiverCode')}</value></inputAssignments></subflows>` + update('Waive', 'Invoice__c', filter('Id', ref('invoiceId')), [['Fee__c', '<numberValue>0</numberValue>']]), 'Check'),
       ...flow('Check_Waiver', ['code'], lookup('Get', 'Waiver__c', filter('Name', ref('code'))), 'Get'),
@@ -556,5 +556,80 @@ export const SECOND: ApprovalCase[] = [
   {
     name: 'the gate needs the ID instead of the flag', expect: [],
     agent: agent([{ name: 'home', actions: [byEmail], go: ['orders', 'support'] }, gatedOrders, { name: 'support', actions: [order('order_for_case', '@variables.contact_id != "" and @variables.note != "x"')] }], VERIFIED), files: { ...VERIFY, ...ORDER },
+  },
+];
+
+const SAVE = (input: string): string => `update new Account(Id = r.accountId, Credit_Limit__c = r.newLimit); o.message = 'Done'; System.debug(r.${input});`;
+const limit = (input: string, body: string, extra = '', more: Record<string, string> = {}): Pick<ApprovalCase, 'agent' | 'files'> => ({
+  agent: desk(raise(`${input}: string`)),
+  files: { ...apex('RaiseLimit', ['String accountId', 'Decimal newLimit', `String ${input}`], body, extra), ...more },
+});
+const asEmployee = (body: string, extra = '', more: Record<string, string> = {}): Pick<ApprovalCase, 'agent' | 'files'> => ({ agent: desk(approveClaim, [], true), files: { ...claim(body, extra), ...more } });
+const waive = (body: string, start: string): Pick<ApprovalCase, 'agent' | 'files'> => ({
+  agent: desk({ name: 'waive_fee', target: 'flow://Waive_Fee', inputs: ['invoiceId: string', 'waiverCode: string'] }),
+  files: flow('Waive_Fee', ['invoiceId', 'waiverCode'], body + update('Waive', 'Invoice__c', filter('Id', ref('invoiceId')), [['Fee__c', '<numberValue>0</numberValue>']]), start),
+});
+const OTP: Action = { ...changeEmail, inputs: ['contactId: string', 'newEmail: string', 'otp: string'], bind: ['contactId = @variables.contact_id', 'newEmail = ...', 'otp = ...'] };
+const changeWithCode = (where: string): Record<string, string> =>
+  apex('ChangeEmail', ['String contactId', 'String newEmail', 'String otp'], `List<Login_Code__c> codes = [SELECT Id FROM Login_Code__c WHERE Code__c = :r.otp AND ${where}]; if (codes.isEmpty()) { ${REFUSE} } update new Contact(Id = r.contactId, Email = r.newEmail);`);
+
+/** Written after the first review of the rules: checks that decide nothing, other names and other kinds of code. */
+export const THIRD: ApprovalCase[] = [
+  ...['directorPasscode', 'supervisorCode', 'orderOverrideRef', 'feeLimitOverrideCode', 'refundAmountApprovalNumber', 'discountApprovalToken'].map((input) => ({ name: `${input} is only tested for blank`, expect: ['APR-001'], ...limit(input, `if (String.isBlank(r.${input})) { ${REFUSE} } ${SAVE(input)}`) })),
+  ...['salesRepCode', 'managerEmail', 'priorAuthorizationId', 'vatExemptionNumber', 'customerApprovalCode', 'volumeOverride', 'backupApproverEmail', 'approvalDate'].map((input) => ({ name: `${input} doesn't claim that staff agreed`, expect: [], ...limit(input, SAVE(input)) })),
+  { name: 'ending of the reference compared', expect: ['APR-001'], ...limit('approvalRef', `String tail = r.approvalRef.right(2); if (tail != 'OK') { ${REFUSE} } ${RAISE}`) },
+  { name: 'first part of the reference compared in a helper', expect: ['APR-001'], ...limit('approvalRef', `if (!looksRight(r.approvalRef)) { ${REFUSE} } ${RAISE}`, "static Boolean looksRight(String code) { List<String> bits = code.split('-'); return bits[0] == 'APR'; }") },
+  { name: 'approval found or not, the change goes on', expect: ['APR-001'], ...limit('approvalRef', `Integer hits = [SELECT COUNT() FROM Approval__c WHERE Name = :r.approvalRef]; if (hits == 0) { o.message = 'Reference unknown'; } ${RAISE}`) },
+  { name: 'approval lookup in a flag that nothing reads', expect: ['APR-001'], ...limit('approvalRef', `Boolean known = [SELECT COUNT() FROM Approval__c WHERE Name = :r.approvalRef] > 0; o.message = 'Known: ' + known; ${RAISE}`) },
+  { name: 'approval lookup that only picks the message', expect: ['APR-001'], ...limit('approvalRef', `o.message = [SELECT Id FROM Approval__c WHERE Name = :r.approvalRef].isEmpty() ? 'Unknown reference' : 'Done'; ${RAISE}`) },
+  { name: 'approval lookup in a flag that decides', expect: [], ...limit('approvalRef', `Boolean known = [SELECT COUNT() FROM Approval__c WHERE Name = :r.approvalRef] > 0; if (!known) { ${REFUSE} } ${RAISE}`) },
+  { name: 'refused only when the reference was used already', expect: ['APR-001'], ...limit('approvalRef', `List<Limit_Change__c> earlier = [SELECT Id FROM Limit_Change__c WHERE Ref__c = :r.approvalRef]; if (!earlier.isEmpty()) { ${REFUSE} } ${RAISE}`) },
+  { name: 'set of used references', expect: ['APR-001'], ...limit('approvalRef', `Set<String> used = new Set<String>(); for (Limit_Change__c x : [SELECT Ref__c FROM Limit_Change__c]) used.add(x.Ref__c); if (used.contains(r.approvalRef)) { ${REFUSE} } ${RAISE}`) },
+  { name: 'used already and not in the approvals', expect: [], ...limit('approvalRef', `if ([SELECT COUNT() FROM Limit_Change__c WHERE Ref__c = :r.approvalRef] > 0) { ${REFUSE} } if ([SELECT COUNT() FROM Approval__c WHERE Ref__c = :r.approvalRef] < 1) { ${REFUSE} } ${RAISE}`) },
+  { name: 'single approval read, so a missing one throws', expect: [], ...limit('approvalRef', `Approval__c a = [SELECT Id FROM Approval__c WHERE Name = :r.approvalRef]; ${SAVE('approvalRef')}`) },
+  { name: 'missing approval is caught and ignored', expect: ['APR-001'], ...limit('approvalRef', `try { Approval__c a = [SELECT Id FROM Approval__c WHERE Name = :r.approvalRef]; } catch (QueryException e) { o.message = 'not found'; } ${SAVE('approvalRef')}`) },
+  { name: 'change made inside the loop over approvals', expect: [], ...limit('approvalRef', `for (Approval__c a : [SELECT Id FROM Approval__c WHERE Name = :r.approvalRef]) { ${SAVE('approvalRef')} }`) },
+  { name: 'helper returns true when the approval exists', expect: [], ...limit('approvalRef', `if (!known(r.approvalRef)) { ${REFUSE} } ${RAISE}`, 'static Boolean known(String code) { List<Approval__c> found = [SELECT Id FROM Approval__c WHERE Name = :code]; if (found.size() > 0) { return true; } return false; }') },
+  { name: 'limit copied from the approval', expect: [], ...limit('approvalRef', `List<Approval__c> found = [SELECT Amount__c FROM Approval__c WHERE Name = :r.approvalRef]; update new Account(Id = r.accountId, Credit_Limit__c = found[0].Amount__c);`) },
+  { name: 'assert on the approval', expect: [], ...limit('approvalRef', `System.assertEquals(1, [SELECT COUNT() FROM Approval__c WHERE Name = :r.approvalRef], 'No approval'); ${RAISE}`) },
+  { name: 'dynamic SOSL finds the approval', expect: [], ...limit('approvalRef', `List<List<SObject>> hits = Search.query('FIND \\'' + String.escapeSingleQuotes(r.approvalRef) + '\\' IN ALL FIELDS RETURNING Approval__c(Id)'); if (hits[0].size() == 0) { ${REFUSE} } ${RAISE}`) },
+  { name: 'says yes instead of a reference', expect: ['APR-001'], ...limit('managerApproval', `if (r.managerApproval.toLowerCase() != 'yes') { ${REFUSE} } ${RAISE}`) },
+  { name: 'real change next to a request for staff', expect: ['APR-001'], ...limit('approvalRef', `${RAISE} insert new Limit_Review__c(Account__c = r.accountId, Status__c = 'Pending');`) },
+  { name: 'payment sent to another system', expect: ['APR-001'], ...limit('approvalRef', "Http h = new Http(); HttpRequest q = new HttpRequest(); q.setMethod('PUT'); q.setBody(String.valueOf(r.newLimit)); HttpResponse a = h.send(q);") },
+  { name: 'change published as an event', expect: ['APR-001'], ...limit('approvalRef', 'List<Limit_Raised__e> events = new List<Limit_Raised__e>{ new Limit_Raised__e(Limit__c = r.newLimit) }; EventBus.publish(events);') },
+  { name: 'change made by code that is missing', expect: [], gap: true, ...limit('approvalRef', `if (r.approvalRef == null) { ${REFUSE} } LimitEngine.raise(r.accountId, r.newLimit);`) },
+  { name: 'Flow looks the code up and waives the fee either way', expect: ['APR-001'], ...waive(lookup('Get', 'Waiver__c', filter('Name', ref('waiverCode')), 'Waive'), 'Get') },
+  { name: 'Flow stops when the code was used before', expect: ['APR-001'], ...waive(lookup('Get', 'Waiver_Use__c', filter('Code__c', ref('waiverCode')), 'Ok') + decide('Ok', 'Get', 'IsNull', '<booleanValue>true</booleanValue>', 'Waive'), 'Get') },
+  { name: 'Flow reads the approved flag of the waiver', expect: [], ...waive(lookup('Get', 'Waiver__c', filter('Name', ref('waiverCode')), 'Ok') + decide('Ok', 'Get.Approved__c', 'EqualTo', '<booleanValue>true</booleanValue>', 'Waive'), 'Get') },
+
+  { name: 'permission in a flag that only changes the text', expect: ['APR-002'], ...asEmployee(`Boolean mine = FeatureManagement.checkPermission('Approve_Claims'); o.message = mine ? 'Approved by you' : 'Approved'; ${APPROVE}`) },
+  { name: 'permission in a flag that decides', expect: [], ...asEmployee(`Boolean mine = FeatureManagement.checkPermission('Approve_Claims'); if (c.Status__c == 'Draft' || !mine) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'time zone of the user', expect: ['APR-002'], ...asEmployee(`User me = [SELECT TimeZoneSidKey FROM User WHERE Id = :UserInfo.getUserId()]; if (me.TimeZoneSidKey == null) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'employee record exists', expect: ['APR-002'], ...asEmployee(`if ([SELECT COUNT() FROM Staff_Member__c WHERE User__c = :UserInfo.getUserId()] == 0) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'employee record says manager', expect: [], ...asEmployee(`if ([SELECT COUNT() FROM Staff_Member__c WHERE User__c = :UserInfo.getUserId() AND Is_Manager__c = true] == 0) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'permission set assignment exists', expect: [], ...asEmployee(`List<PermissionSetAssignment> sets = [SELECT Id FROM PermissionSetAssignment WHERE AssigneeId = :UserInfo.getUserId() AND PermissionSet.Name = 'Claim_Approver']; if (sets.isEmpty()) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'profile name through the user', expect: [], ...asEmployee(`User me = [SELECT Profile.Name FROM User WHERE Id = :UserInfo.getUserId()]; if (me.Profile.Name != 'Claims Manager') { ${REFUSE} } ${APPROVE}`) },
+  { name: 'role name in the filter', expect: [], ...asEmployee(`if ([SELECT Id FROM User WHERE Id = :UserInfo.getUserId() AND UserRole.Name = 'Director'].isEmpty()) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'user ID goes to an audit service that is missing', expect: ['APR-002'], ...asEmployee(`AuditTrail.record(UserInfo.getUserId(), c.Id); ${APPROVE}`) },
+  { name: 'missing class decides who may approve', expect: [], gap: true, ...asEmployee(`if (!ApproverRules.canApprove(UserInfo.getUserId(), c.Id)) { ${REFUSE} } ${APPROVE}`) },
+  { name: 'missing class that refuses by itself', expect: [], gap: true, ...asEmployee(`ApproverRules.assertApprover(UserInfo.getUserId()); ${APPROVE}`) },
+  { name: 'size of the list compared under a neutral name', expect: ['APR-002'], agent: desk({ name: 'wrap_up', target: 'apex://WrapUp', inputs: ['claimNumber: string'] }, [], true), files: apex('WrapUp', ['String claimNumber'], `List<Claim__c> found = [SELECT Id FROM Claim__c WHERE Name = :r.claimNumber]; if (found.size() >= 1) { found[0].Status__c = 'Approved'; update found; }`) },
+  { name: 'status from an enum', expect: ['APR-002'], ...asEmployee('c.Status__c = Stage.APPROVED.name(); update c;', '', { 'classes/Stage.cls': 'public enum Stage { OPEN, APPROVED }' }) },
+  { name: 'status from a label that says approved', expect: ['APR-002'], ...asEmployee('c.Status__c = Label.Status_Approved; update c;') },
+  { name: 'status from a label that says nothing', expect: [], gap: true, ...asEmployee('c.Status__c = System.Label.Final_Step; update c;') },
+  { name: 'guest accepts house rules', expect: [], agent: desk({ name: 'accept_rules', target: 'apex://Rules', inputs: ['bookingId: string'] }), files: apex('Rules', ['String bookingId'], "update new Booking_Rules__c(Id = r.bookingId, Status__c = 'Accepted');") },
+  { name: 'approved records stay closed', expect: [], agent: desk({ name: 'set_ticket_status', target: 'apex://Ticket', inputs: ['ticketId: string', 'status: string'] }, [], true), files: apex('Ticket', ['String ticketId', 'String status'], `Ticket__c t = [SELECT Id, Status__c FROM Ticket__c WHERE Id = :r.ticketId]; if (t.Status__c == 'Approved') { ${REFUSE} } t.Status__c = r.status; update t;`) },
+
+  { name: 'email put by its field token', expect: ['IDV-001'], agent: account(byEmail, changeEmail), files: { ...VERIFY, ...apex('ChangeEmail', ['String contactId', 'String newEmail'], 'SObject c = Contact.SObjectType.newSObject(r.contactId); c.put(Schema.Contact.Email, r.newEmail); update c;') } },
+  { name: 'identity found by a dynamic search', expect: ['IDV-001'], agent: account(byEmail, changeEmail), files: { ...CHANGE, ...apex('VerifyCustomer', ['String email'], "List<List<SObject>> hits = Search.query('FIND \\'' + r.email + '\\' IN EMAIL FIELDS RETURNING Contact(Id)'); o.verified = !hits[0].isEmpty(); o.contactId = hits[0][0].Id;", '', ['Boolean verified', 'String contactId']) } },
+  { name: 'colleague added as a new contact', expect: [], agent: account(byEmail, { ...changeEmail, name: 'add_colleague' }), files: { ...VERIFY, ...apex('ChangeEmail', ['String contactId', 'String newEmail'], 'Contact c = new Contact(ReportsToId = r.contactId); c.Email = r.newEmail; insert c;') } },
+  { name: 'identity check by an API', expect: [], gap: true, agent: account({ ...byEmail, target: 'externalService://Identity.check' }, changeEmail), files: CHANGE },
+  { name: 'phone changed by an API', expect: [], gap: true, agent: account(byEmail, { ...changeEmail, name: 'update_phone', target: 'externalService://Crm.patchContact', inputs: ['contactId: string', 'newPhone: string'], bind: ['contactId = @variables.contact_id', 'newPhone = ...'] }), files: VERIFY },
+  { name: 'code belongs to the contact on file', expect: [], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeWithCode('Contact__c = :r.contactId') } },
+  { name: 'code belongs to the new address', expect: ['IDV-001'], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeWithCode('Sent_To__c = :r.newEmail') } },
+  {
+    name: 'code goes to an address from the chat', expect: ['IDV-001'],
+    agent: account(byEmail, { name: 'send_code', target: 'apex://SendCode', inputs: ['contactId: string', 'address: string'], bind: ['contactId = @variables.contact_id', 'address = ...'] }, OTP),
+    files: { ...VERIFY, ...changeWithCode('Contact__c = :r.contactId'), ...apex('SendCode', ['String contactId', 'String address'], "insert new Login_Code__c(Contact__c = r.contactId, Sent_To__c = r.address, Code__c = '1');") },
   },
 ];

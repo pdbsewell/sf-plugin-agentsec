@@ -455,7 +455,7 @@ export function analyzeTaint(
 
   const fixFor = (e: TaintEdge, usual: string): string => {
     const code = apexOf(e.targetClass)?.linked.code;
-    return code ? apexFix(code, usual) : usual;
+    return code ? apexFix(code, usual, `${e.action} ${e.targetClass}`) : usual;
   };
 
   // One finding per rule and action, naming every chat input involved

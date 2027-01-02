@@ -1175,6 +1175,7 @@ export function scanApexClass(
           remediation: apexFix(
             method.body,
             'Re-query target records with `FOR UPDATE` and explicitly verify caller ownership and eligible record status inside the same transaction before modifying or deleting.',
+            `${name} ${method.name}`,
             code
           ),
           metadata: { className: name, methodName: method.name },
@@ -1335,7 +1336,8 @@ export function scanFlowXml(text: string, source: string): Finding[] {
       evidence: `Flow performs ${hasRecordCreate ? 'recordCreates' : ''}${hasRecordCreate && hasRecordUpdate ? ' & ' : ''}${hasRecordUpdate ? 'recordUpdates' : ''} ${hasRecordLookup ? 'but never uses the result of its <recordLookups> for deduplication or state verification' : 'without any <recordLookups> deduplication or state verification step'}`,
       remediation: flowFix(
         text,
-        'Add a Get Records lookup before creating or updating to verify record ownership, eligible status, and prevent duplicate records on retry.'
+        'Add a Get Records lookup before creating or updating to verify record ownership, eligible status, and prevent duplicate records on retry.',
+        path.basename(source).replace(/\.flow(?:-meta\.xml)?$/i, '')
       ),
     });
   }

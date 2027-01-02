@@ -662,19 +662,20 @@ The rule doesn't cover text read in one topic that steers an action in another, 
 
 These rules read the Apex class or Flow behind each action, including the classes and subflows it calls. Each rule reports an action's class or Flow once.
 
-- **`APR-001` (high)** looks for inputs that are meant to prove that staff agreed, such as `approvalRef`, `managerCode` or `approvedBy`. The input counts as checked when the code uses it to find a record, or compares it with something other than an empty value. Actions that only leave a request for staff are not reported.
-- **`APR-002` (high)** looks for a status, stage or decision that is set to approved. The code must check that the person may approve, with a permission or the approver or manager on the record. Showing that the record belongs to them is not enough, because people could then approve their own requests. It is medium in an employee agent when the change is limited by the user's own edit access. Quotes, appointments and similar things that customers accept themselves are not reported.
-- **`IDV-001` (high)** compares the fields that the identity check looks people up by, or sends codes to, with the fields that other actions change from the chat. A one-time code or another check that a stranger could not pass clears it.
+- **`APR-001` (high)** looks for inputs that are meant to prove that staff agreed, such as `approvalRef`, `managerCode` or `approvedBy`. The input counts as checked when the change depends on it: a record found by it must exist, or it must equal a stored value. A lookup whose result decides nothing, a check of the format or first letters, and a check that the code was not used before don't count. Changes include records, platform events and HTTP requests. Actions that only leave a request for staff are not reported, and neither are papers that people hold, such as a tax exemption number.
+- **`APR-002` (high)** looks for a status, stage or decision that is set to approved. The change must depend on whether the person may approve: a permission, their profile, role, title or approval limit, or the approver or manager on the record. Being an active user, or having an employee record, is not enough. Neither is showing that the record belongs to them, because people could then approve their own requests. It is medium in an employee agent when the change is limited by the user's own edit access. Quotes, appointments and similar things that customers accept themselves are not reported.
+- **`IDV-001` (high)** compares the fields that the identity check looks people up by, or sends codes to, with the fields that other actions change from the chat. A one-time code or another check that a stranger could not pass clears it, unless the code goes to an address typed in the chat.
 - **`IDV-002` (medium)** compares the topics that use the same class or Flow. A topic counts as protected by `available when`, by a guard on every route into it, or by a check that sends unverified people away.
 
-If an approval value is passed to code that can't be read, such as another system, the audit lists a coverage gap instead of a finding.
+The audit lists a coverage gap instead of a finding when code that can't be read may hold the check or make the change. Examples are an approval value or the user's ID passed to a managed package, an identity check or contact change in an external service, and an approval status that comes from a custom label.
 
 These rules don't cover:
 
 - **Business rules.** For example, if a promo code may be used once but the action only compares it with the last code used, a customer can alternate two codes. Nothing in the code says what the rule should be, so test such rules yourself.
 - **What an approval covers.** Once a reference is looked up, the rule doesn't check that the approval is for the same record and amount, or still valid.
-- **Codes written in the source.** An approval value that is compared with a fixed text counts as checked.
+- **Codes written in the source.** An approval value that as a whole must equal a fixed text counts as checked, unless that text is only a yes.
 - **Actions that can change any field.** When the chat also chooses the field, `SBC-001` and `SBC-002` report the action, not `IDV-001`.
+- **Approvals without a status.** An action that only fills in the approver and date is not reported.
 
 ### FSM & Workflow Invariants
 | Rule ID | Summary |

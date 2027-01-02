@@ -7,7 +7,7 @@
  * IDV-002: one topic runs an action behind the identity check, and another runs it without.
  */
 
-import { type ActionFacts, ActionFactReader, type Fact, INPUT, LITERAL, type Origin, PERMISSION, SIGNED_IN } from '../core/actionFacts.js';
+import { type ActionFacts, ActionFactReader, CALL, type Fact, INPUT, LABEL, LITERAL, type Origin, PART, PERMISSION, SIGNED_IN } from '../core/actionFacts.js';
 import type { ProgramAction, ProgramActionUse, ProgramModel } from '../core/agentProgram.js';
 import { analyzeCallerReach } from '../core/callerReach.js';
 import { RequiredVariables } from '../core/requiredVariables.js';
@@ -19,11 +19,19 @@ import { actionRisk } from './staticAgentScript.js';
 const has = (list: string[], pattern: RegExp): boolean => list.some((w) => pattern.test(w));
 const fieldWords = (field: string): string[] => words((field.split('.').at(-1) ?? '').replace(/__\w$/, ''));
 
-const APPROVAL_WORD = /^(?:approval|approver|approved|authori[sz]ation|authori[sz]ed|authori[sz]er|override|waiver|goodwill|exemption|signoff)$/;
+/** Words for an approval by staff. The weak ones also name papers that people hold, such as a tax exemption. */
+const APPROVAL_WORD = /^(?:approval|approver|approved|override|goodwill|signoff)$/;
+const WEAK_WORD = /^(?:authori[sz]ation|authori[sz]ed|authori[sz]er|waiver|exemption)$/;
 const STAFF_WORD = /^(?:manager|managers|supervisor|director|finance|lead|staff|admin|boss|leadership|executive|rep|representative)$/;
-const PROOF_WORD = /^(?:ref|reference|code|id|number|num|no|token|key|by|name|email|ticket|pin)$/;
-/** Words that make it something else: consent, a payment or a return authorization, or a plain fact about an approval. */
-const OTHER_WORD = /^(?:customer|client|guest|member|user|patient|caller|card|payment|return|rma|oauth|auth|request|required|needed|limit|date|status|reason|comment|comments|note|notes|level|type|amount|process)$/;
+const SENIOR_WORD = /^(?:manager|managers|supervisor|director|admin|boss|leadership|executive)$/;
+const PROOF_WORD = /^(?:ref|reference|code|id|number|num|no|token|key|by|name|email|ticket|pin|passcode|password)$/;
+const SECRET_WORD = /^(?:code|pin|passcode|password|token|key)$/;
+/** Words before an approval that make it somebody else's, or something still to come. */
+const OTHERS_WORD = /^(?:customer|client|guest|member|user|patient|caller|delegate|delegated|backup|next|new|proposed|default)$/;
+/** Words that turn an authorization, waiver or exemption into a paper or a payment. */
+const PAPER_WORD = /^(?:customer|client|guest|member|user|patient|caller|card|payment|return|rma|oauth|auth|bank|debit|prior|pre|medical|insurance|tax|vat|sales|request|required|needed|type|amount|date|status|reason|process)$/;
+/** A plain fact about an approval, when it comes last. */
+const FACT_WORD = /^(?:limit|date|status|reason|comment|comments|note|notes|level|type|amount|process|required|needed|requested|address|color|colour)$/;
 const PROOF_TEXT = /\b(?:approval|authori[sz]ation|override|waiver)\s+(?:ref(?:erence)?|code|number|id|token)\b|\b(?:approved|authori[sz]ed)\s+by\b|\bmanager(?:['’]?s)?\s+approval\b|\bapprover(?:['’]?s)?\s+(?:name|email|id)\b/i;
 const REQUEST_VERB = /^(?:request|submit|send|ask|escalate|propose|queue|create|log|start|route)$/;
 const APPROVE_VERB = /^(?:approves?|approving|decides?|rejects?|authori[sz]es?|adjudicates?|signoff)$/;
@@ -34,16 +42,21 @@ const SUBMITTER_WORD = /^(?:owner|submitter|submitted|requester|requestor|reques
 const OFFER_WORD = /^(?:quote|quotes|estimate|proposal|proof|design|contract|agreement|appointment|booking|workorder|sow|artwork)$/;
 const LOG_WORD = /^(?:log|logs|history|audit|audits|attempt|attempts|metric|metrics)$/;
 const MINOR_OBJECT = /^(?:Case|Task|Event|Lead|CaseComment|FeedItem)$/i;
+/** What the person may do, in the name of a field or object, or of a method that answers it. */
+const ROLE_WORD = /^(?:role|profile|department|division|title|level|grade|rank|permission|permissions|approver|approve|approval|manager|supervisor|director|admin|limit|authority|authorized|authorised|can|may|allowed|access|entitled|group|team|type)$/;
+const ROLE_OBJECT = /^(?:profile|permission|group|approver|approvers|role|access|workitem|delegate|delegation|manager|authority|entitlement)$/;
+const MAY_WORD = /^(?:can|may|allowed|approver|approve|permission|permitted|authorized|authorised|entitled)$/;
+const isNamedRecord = (o: Origin): boolean => !o.object.startsWith('$') && o.field !== '*';
 /** Filling text in, showing it or keeping it says nothing about whether it is right. */
 const KEEPS_RE =
   /(?:^|\.)(?:debug|add\w*|put\w*|append|set\w*|write\w*|log\w*|info|warn|error|valueOf|format|join|escape\w*|is(?:Blank|NotBlank|Empty|NotEmpty|Numeric|Alpha\w*)|serialize\w*|trim|to(?:LowerCase|UpperCase|String)|replace\w*|remove\w*|substring\w*|left\w*|right\w*|split\w*|abbreviate|capitalize|normalizeSpace|deleteWhitespace|matches|matcher|compile|length|send\w*|publish|insert\w*|update\w*|upsert\w*|charAt|size|clone|newSObject)$/i;
 const SENT_RE = /(?:^|\.)(?:setBody\w*|setEndpoint|setHeader)$/i;
 const PUBLIC_RE = /knowledge|faq|article|policy|policies|product|catalog|hours|location|store ?finder|weather/i;
 
-const isNothing = (o: Origin): boolean => o.object === LITERAL && /^(?:true|false|null|none|n\/?a|tbd|unknown|test|-|0)?$/i.test(o.field.trim());
+const isNothing = (o: Origin): boolean => o.object === LITERAL && /^(?:true|false|null|none|yes|y|no|ok|okay|approved?|n\/?a|tbd|unknown|test|-|0)?$/i.test(o.field.trim());
 const isApproved = (o: Origin): boolean => {
-  const name = o.object === LITERAL ? words(o.field) : [];
-  return has(name, /^(?:approved?|authori[sz]ed?|accepted)$/) && !has(name, /^(?:pending|not|un|awaiting|needs|for|to|be|auto|automatically|unapproved)$/);
+  const name = o.object === LITERAL || o.object === LABEL ? words(/^[A-Z\d ]+$/.test(o.field) ? o.field.toLowerCase() : o.field) : [];
+  return has(name, /^(?:approved?|authori[sz]ed?)$/) && !has(name, /^(?:pending|not|un|awaiting|needs|for|to|be|auto|automatically|unapproved)$/);
 };
 const isWaiting = (o: Origin): boolean => o.object === LITERAL && has(words(o.field), /^(?:pending|requested|submitted|awaiting|draft|new|review|queued|waiting)$/);
 const isRecord = (o: Origin): boolean => !o.object.startsWith('$');
@@ -62,16 +75,25 @@ interface Call {
 /** An input that is meant to prove that a member of staff agreed. */
 function isApprovalProof(name: string, description = '', type = ''): boolean {
   const parts = words(name.replace(/sign_?off/i, 'signoff'));
-  if (has(parts, OTHER_WORD)) return false;
-  const approval = has(parts, APPROVAL_WORD);
+  const last = parts.at(-1) ?? '';
   const staff = has(parts, STAFF_WORD);
-  if (/^boolean$/i.test(type)) return approval && staff;
-  if (approval && (staff || parts.length === 1 ? !has(parts, /^(?:approver|authorized|authorised)$/) || staff : has(parts.slice(1), PROOF_WORD))) return true;
-  return PROOF_WORD.test(parts.at(-1) ?? '') && PROOF_TEXT.test(description);
+  const strong = parts.findIndex((w) => APPROVAL_WORD.test(w));
+  const weak = has(parts, WEAK_WORD) && !has(parts, PAPER_WORD);
+  if (FACT_WORD.test(last) || (strong > 0 && OTHERS_WORD.test(parts[strong - 1]))) return false;
+  if (/^boolean$/i.test(type)) return (strong >= 0 || weak) && (staff || /\b(?:manager|supervisor|director|finance|staff)\b/i.test(description));
+  if (strong >= 0) return staff || PROOF_WORD.test(last) || (parts.length === 1 && /^approval$/.test(last));
+  if (weak) return staff || /^(?:code|by|ref|reference)$/.test(last) || (/^authori[sz]/.test(parts.at(-2) ?? '') && PROOF_WORD.test(last)) || (parts.length === 1 && /^authori[sz]ation$/.test(last));
+  // `managerCode`, `discountAuthCode`, but not `accountManagerCode`
+  if (SECRET_WORD.test(last) && (SENIOR_WORD.test(parts[0]) || (/^auth$/.test(parts.at(-2) ?? '') && has(parts, /^(?:discount|refund|credit|limit|price|fee)$/)))) return true;
+  return !has(parts, OTHERS_WORD) && !has(parts, PAPER_WORD) && PROOF_WORD.test(last) && PROOF_TEXT.test(description);
 }
 
-/** How the code treats an input: `checked` against something, `unread` when other code may check it, or neither. */
-function checkOf(facts: Fact[], input: string): 'checked' | 'unread' | undefined {
+const isInputPart = (names: string[]) => (o: Origin): boolean => o.object === PART && names.some((n) => n.toLowerCase() === o.field.toLowerCase());
+const gating = (facts: Fact[]): Array<Extract<Fact, { kind: 'compare' | 'test' }>> => facts.flatMap((f) => ((f.kind === 'compare' || f.kind === 'test') && f.gates ? [f] : []));
+const isUnreadCheck = (name: string): boolean => has(words(name.split('.').at(-1) ?? ''), /^(?:assert|check|ensure|require|enforce|verify|validate|guard|authorize|authorise)$/);
+
+/** Whether the code looks at an input at all: `unread` when only code that can't be read may do so. */
+function looksAt(facts: Fact[], input: string): 'checked' | 'unread' | undefined {
   const isInput = fromInput([input]);
   const known = (o: Origin): boolean => o.object !== INPUT && !isNothing(o);
   let unread = false;
@@ -88,19 +110,68 @@ function checkOf(facts: Fact[], input: string): 'checked' | 'unread' | undefined
   return unread ? 'unread' : undefined;
 }
 
+/**
+ * Whether the change depends on the input being right: it equals something, or a record found by it exists.
+ * A lookup that decides nothing, a check of its format, or one that only refuses used values doesn't count.
+ */
+function checkOf(facts: Fact[], input: string): 'checked' | 'unread' | undefined {
+  const whole = fromInput([input]);
+  const part = isInputPart([input]);
+  const unreadable = new Set(facts.flatMap((f) => (f.kind === 'call' && f.unread ? [(f.name.split('.').at(-1) ?? '').toLowerCase()] : [])));
+  const known = (o: Origin): boolean => ![INPUT, PART].includes(o.object) && !isNothing(o) && !(o.object === CALL && unreadable.has(o.field.toLowerCase()));
+  const found = new Set(facts.flatMap((f) => (f.kind === 'filter' && f.equal && f.value.some((o) => whole(o) || part(o)) ? [f.object.toLowerCase()] : [])));
+  const isFound = (o: Origin): boolean => found.has(o.object.toLowerCase()) || (found.size > 0 && o.object === CALL);
+  /** Found records, when the change needs them or reads a field of them. */
+  const needsFound = (side: Origin[], present: boolean): boolean => side.some((o) => isFound(o)) && (present || !side.some((o) => o.field === '*' || o.object === CALL));
+  for (const f of gating(facts)) {
+    // True when the change needs the sides to be equal, or the test to be true
+    const needs = f.allows === undefined ? undefined : f.equal === f.allows;
+    if (f.kind === 'test') {
+      if (needsFound(f.value, needs !== false) || (needs !== false && f.value.some(whole) && f.value.some(known))) return 'checked';
+      continue;
+    }
+    const isEmpty = (side: Origin[]): boolean => side.length > 0 && side.every((o) => o.object === LITERAL && /^(?:null|0|)$/i.test(o.field));
+    if (isEmpty(f.left) || isEmpty(f.right)) {
+      const side = isEmpty(f.left) ? f.right : f.left;
+      if (needsFound(side, needs !== true) || (needs !== true && side.some(whole) && side.some(known))) return 'checked';
+      continue;
+    }
+    if (needsFound([...f.left, ...f.right], !f.ordered && needs !== false)) return 'checked';
+    if (f.ordered || needs === false) continue;
+    const [mine, other] = f.left.some((o) => whole(o) || part(o)) ? [f.left, f.right] : [f.right, f.left];
+    if (other.some((o) => whole(o) || part(o))) continue;
+    if ((mine.some(whole) && other.some(known)) || (mine.some(part) && other.some(isRecord))) return 'checked';
+  }
+  // The change uses what the lookup found, or only reaches the records that it found
+  if (writesOf(facts).some((w) => w.value.some((o) => found.has(o.object.toLowerCase()) && !/^(?:id|name|\*)$/i.test(o.field)))) return 'checked';
+  if (changesOf(facts).some((c) => c.verb !== 'insert' && c.objects.some((o) => found.has(o.toLowerCase())))) return 'checked';
+  return facts.some((f) => f.kind === 'call' && f.args.some((o) => whole(o) || part(o)) && (f.unread || SENT_RE.test(f.name))) ? 'unread' : undefined;
+}
+
+const isContact = (field: string): boolean => has(fieldWords(field), /^(?:email|phone|mobile|mobilephone|homephone|personemail)$/);
 const isLog = (object: string): boolean => LOG_WORD.test(words(object.replace(/__\w$/, '')).at(-1) ?? '');
 const changesOf = (facts: Fact[]): Array<Extract<Fact, { kind: 'change' }>> =>
   facts.flatMap((f) => (f.kind === 'change' && !(f.verb === 'insert' && f.objects.length > 0 && f.objects.every(isLog)) ? [f] : []));
 const writesOf = (facts: Fact[]): Array<Extract<Fact, { kind: 'write' }>> => facts.flatMap((f) => (f.kind === 'write' ? [f] : []));
 const isState = (field: string): boolean => has(fieldWords(field).slice(-1), STATE_FIELD) || /^StageName$/i.test(field);
 
-/** The code only asks for something: it leaves a request for staff to decide. */
+/** The code only asks for something: every record that it changes is a request for staff to decide. */
 function onlyAsks(facts: Fact[]): boolean {
-  const states = writesOf(facts).filter((w) => isState(w.field) && (w.object || /__c$/i.test(w.field)) && !isLog(w.object)).flatMap((w) => w.value);
-  const changes = changesOf(facts);
-  const minor = changes.every((c) => c.verb === 'insert' && c.objects.length > 0 && c.objects.every((o) => MINOR_OBJECT.test(o)));
-  return minor || (states.some(isWaiting) && !states.some((o) => isApproved(o) || (o.object === LITERAL && /^(?:paid|issued|active|complete|completed|applied|closed)$/i.test(o.field))));
+  const states = writesOf(facts).filter((w) => isState(w.field) && (w.object || /__c$/i.test(w.field)) && !isLog(w.object));
+  const isDone = (o: Origin): boolean => isApproved(o) || (o.object === LITERAL && /^(?:paid|issued|active|complete|completed|applied|closed)$/i.test(o.field));
+  const waits = (object: string): boolean => {
+    const own = states.filter((w) => !w.object || w.object.toLowerCase() === object.toLowerCase()).flatMap((w) => w.value);
+    return own.some(isWaiting) && !own.some(isDone);
+  };
+  return changesOf(facts).every((c) => {
+    if (c.objects.length === 0) return states.some((w) => w.value.some(isWaiting)) && !states.some((w) => w.value.some(isDone));
+    return c.objects.every((o) => (c.verb === 'insert' && (MINOR_OBJECT.test(o) || (has(words(o.replace(/__\w$/, '')), /^(?:request|requests)$/) && !states.some((w) => w.object.toLowerCase() === o.toLowerCase() && w.value.some(isDone))))) || waits(o));
+  });
 }
+
+/** The code sends something to another system, other than to read from it. */
+const sends = (facts: Fact[]): boolean =>
+  facts.some((f) => f.kind === 'call' && /(?:^|\.)send$/i.test(f.name)) && !facts.some((f) => f.kind === 'call' && /(?:^|\.)setMethod$/i.test(f.name) && f.args.some((o) => o.object === LITERAL && /^get$/i.test(o.field)));
 
 export function auditApprovalChecks(program: ProgramModel, sources: TextSources): { findings: Finding[]; gaps: AuditGap[] } {
   const employeeAgent = program.agentType?.toLowerCase() === 'agentforceemployeeagent';
@@ -109,7 +180,7 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
     reader.of(action.type, action.target, [...new Set([...Object.keys(action.inputsDef ?? {}), ...Object.keys(use?.args ?? {})])].map((n) => n.replace(/^"|"$/g, '')));
   const identity = findVerifiedIdentity(program, (action, input) => {
     const facts = factsOf(action);
-    return !facts || checkOf(facts.facts, input) !== undefined;
+    return !facts || looksAt(facts.facts, input) !== undefined;
   });
 
   const setByModel = new Set([
@@ -147,6 +218,9 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
   const gaps: AuditGap[] = [];
   const reported = new Set<string>();
   const targetOf = ({ action }: Call): string => `${action.type}://${action.target.split('?')[0]}`;
+  const gap = (reason: string): void => {
+    if (!gaps.some((g) => g.reason === reason)) gaps.push({ layer: 'taint', reason });
+  };
   const report = (call: Call, ruleId: string, finding: Pick<Finding, 'severity' | 'title' | 'evidence' | 'remediation'> & { metadata?: Finding['metadata'] }): void => {
     const key = `${ruleId}:${targetOf(call).toLowerCase()}`;
     if (reported.has(key)) return;
@@ -196,12 +270,9 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
     if (proofs.length === 0 || scriptChecksRole(call)) return undefined;
     const { facts } = call;
     const reads = /^(?:get|list|find|check|search|look|show|view|read)$/.test(words(call.action.name)[0] ?? '');
-    const gap = (code: string): void => {
-      const reason = `Action '${call.use.action}' passes ${proofs.join(', ')} to ${code}, which could not be read, so it is not known whether the approval is checked`;
-      if (!gaps.some((g) => g.reason === reason)) gaps.push({ layer: 'taint', reason });
-    };
+    const passedTo = (code: string): void => gap(`Action '${call.use.action}' passes ${proofs.join(', ')} to ${code}, which could not be read, so it is not known whether the approval is checked`);
     if (!facts) {
-      if (!reads && !/^(?:apex|flow)$/i.test(call.action.type)) gap(targetOf(call));
+      if (!reads && !/^(?:apex|flow)$/i.test(call.action.type)) passedTo(targetOf(call));
       return undefined;
     }
     const checks = proofs.map((input) => ({ input, check: checkOf(facts.facts, input) }));
@@ -209,47 +280,73 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
     if (checks.some((c) => c.check === 'checked')) return undefined;
     const unread = facts.facts.find((f) => f.kind === 'call' && f.unread && f.args.some(fromInput(proofs))) ?? facts.facts.find((f) => f.kind === 'call' && SENT_RE.test(f.name) && f.args.some(fromInput(proofs)));
     if (checks.some((c) => c.check === 'unread')) {
-      gap(unread?.kind === 'call' && unread.unread ? `'${unread.name}'` : 'another system');
+      passedTo(unread?.kind === 'call' && unread.unread ? `'${unread.name}'` : 'another system');
       return undefined;
     }
-    if (changesOf(facts.facts).length === 0 || onlyAsks(facts.facts) || approverCheck(call, facts.facts) === 'yes') return undefined;
+    if (changesOf(facts.facts).length === 0 && !sends(facts.facts)) {
+      const other = facts.facts.find((f) => f.kind === 'call' && f.unread);
+      if (other?.kind === 'call' && !reads) gap(`Action '${call.use.action}' takes ${proofs.join(', ')} as proof of approval and then runs '${other.name}', which could not be read, so it is not known what it changes`);
+      return undefined;
+    }
+    if ((onlyAsks(facts.facts) && !sends(facts.facts)) || /^(?:yes|unread)$/.test(approverCheck(call, facts.facts) ?? '')) return undefined;
     return checks[0].input;
   }
 
-  /** Whether the code checks that the person may approve: `own` when it only lets people touch their own records. */
-  function approverCheck(call: Call, facts: Fact[]): 'yes' | 'own' | undefined {
+  /**
+   * Whether the change depends on the person being allowed to approve: `own` when it only lets people
+   * touch their own records, `unread` when code that can't be read may decide.
+   */
+  function approverCheck(call: Call, facts: Fact[]): 'yes' | 'own' | 'unread' | undefined {
     // Every customer runs as the same agent user, so there only an ID passed in says who is asking
     const isCaller = (o: Origin): boolean => (o.object === SIGNED_IN ? employeeAgent : fromInput(call.trusted)(o));
     const decided = new Set(writesOf(facts).filter((w) => isState(w.field)).map((w) => w.object.toLowerCase()));
     /** Records found by who is asking, such as their employee record or permission sets. */
     const aboutCaller = new Set(facts.flatMap((f) => (f.kind === 'filter' && f.value.some(isCaller) && f.object && !decided.has(f.object.toLowerCase()) ? [f.object.toLowerCase()] : [])));
+    if (['user', 'profile'].some((o) => aboutCaller.has(o))) ['profile', 'userrole'].forEach((o) => aboutCaller.add(o));
+    const isRoleField = (field: string): boolean => has(words(field.replace(/__[cr]\b/gi, '')), ROLE_WORD);
+    const isRoleObject = (object: string): boolean => has(words(object.replace(/__\w+$/, '')), ROLE_OBJECT) || /^UserRole$|^ProcessInstanceWorkitem$/i.test(object);
+    /** Finding one of these already says what the person may do. */
+    const roles = new Set([...aboutCaller].filter((o) => facts.some((f) => f.kind === 'filter' && f.object.toLowerCase() === o && (isRoleObject(f.object) || isRoleField(f.field)))));
     const isRole = (o: Origin): boolean =>
       (o.object === PERMISSION && employeeAgent) ||
       (o.object === SIGNED_IN && employeeAgent && /profile|role/i.test(o.field)) ||
-      (aboutCaller.has(o.object.toLowerCase()) && !/^(?:id|name|email|username)$/i.test(o.field));
+      roles.has(o.object.toLowerCase()) ||
+      (aboutCaller.has(o.object.toLowerCase()) && o.field !== '*' && (isRoleField(o.field) || isRoleObject(o.object)));
     let own = false;
+    let unread = false;
     /** Compares a field of the record with the person. */
     const person = (field: string, equal: boolean, allows: boolean | undefined): 'yes' | undefined => {
+      if (/^(?:lastmodified|lastviewed|lastreferenced|systemmod)/i.test(field)) return undefined;
       if (!has(fieldWords(field.replace(/__r\b/gi, '')), SUBMITTER_WORD) || /manager/i.test(field)) return 'yes';
       if (allows === undefined || equal !== allows) return 'yes';
       own = true;
       return undefined;
     };
     for (const f of facts) {
-      if (f.kind === 'call' && employeeAgent && /FeatureManagement\.check\w+$|\bhasPermission$/i.test(f.name)) return 'yes';
-      if (f.kind === 'test' && f.value.some(isRole)) return 'yes';
-      if (f.kind === 'call' && f.receiver.some(isRole) && /\.(?:isEmpty|size|contains\w*)$/i.test(f.name)) return 'yes';
-      if (f.kind === 'call' && f.args.some(isCaller) && /\.contains\w*$/i.test(f.name)) return 'yes';
-      if (f.kind === 'call' && f.unread && employeeAgent && f.args.some(isCaller)) return 'yes';
+      if (f.kind === 'call' && f.unread && employeeAgent && f.args.some(isCaller) && isUnreadCheck(f.name)) unread = true;
       if (f.kind === 'filter' && f.value.some(isCaller) && !aboutCaller.has(f.object.toLowerCase()) && person(f.field, f.equal, true)) return 'yes';
-      if (f.kind !== 'compare') continue;
-      if ([...f.left, ...f.right].some(isRole)) return 'yes';
+    }
+    for (const f of gating(facts)) {
+      const sides = f.kind === 'test' ? [f.value] : [f.left, f.right];
+      const all = sides.flat();
+      // A whole record of the person holds every field, so only what it is about counts
+      const whole = (side: Origin[]): boolean => side.some((o) => o.field === '*');
+      if (sides.some((side) => (whole(side) ? side.some((o) => o.object === PERMISSION || roles.has(o.object.toLowerCase())) : side.some(isRole)))) return 'yes';
+      const answers = all.filter((o) => o.object === CALL);
+      if (answers.length > 0 && (all.some(isCaller) || (!all.some(isNamedRecord) && employeeAgent && answers.some((o) => has(words(o.field), MAY_WORD))))) {
+        unread = true;
+        continue;
+      }
+      // `approvers.contains(me)`
+      if (sides.some((side) => side.some(isCaller) && side.some(isRecord))) return 'yes';
+      if (f.kind === 'test') continue;
       const [mine, other] = f.left.some(isCaller) ? [f.left, f.right] : [f.right, f.left];
       if (!mine.some(isCaller)) continue;
       const fields = other.filter((o) => isRecord(o) && o.field !== '*');
       if (fields.length > 0 && fields.some((o) => person(o.field, f.equal, f.allows))) return 'yes';
     }
-    return own ? 'own' : undefined;
+    if (unread) gap(`Action '${call.use.action}' (${targetOf(call)}) leaves it to code that could not be read whether the person may approve`);
+    return unread ? 'unread' : own ? 'own' : undefined;
   }
 
   function openApproval(call: Call): { object: string; field: string; chosen: boolean; ownOnly: boolean; asUser: boolean } | undefined {
@@ -260,21 +357,25 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
     const asks = REQUEST_VERB.test(words(action.name)[0] ?? '');
     const approves = !asks && (has(names, APPROVE_VERB) || APPROVE_VERB.test(verb));
     const mentions = (o: Origin): boolean => isApproved(o) || (o.object === LITERAL && /^(?:approve|reject|rejected|denied|deny)$/i.test(o.field));
-    const speaksOfApproval = approves || facts.facts.some((f) => f.kind === 'compare' && [...f.left, ...f.right].some(mentions)) || call.chat.some((i) => /approv/i.test(`${i} ${action.inputsDef?.[i]?.description ?? ''}`));
+    const speaksOfApproval = approves || facts.facts.some((f) => f.kind === 'compare' && [...f.left, ...f.right].some(mentions) && [...f.left, ...f.right].some(fromInput(call.chat))) || call.chat.some((i) => /approv/i.test(`${i} ${action.inputsDef?.[i]?.description ?? ''}`));
     const writes = writesOf(facts.facts).filter((w) => isState(w.field) && (w.object || /__c$/i.test(w.field)) && !isLog(w.object));
     const chosenBy = (w: (typeof writes)[number]): boolean => speaksOfApproval && w.value.some(fromInput(call.chat));
     const isYes = (w: (typeof writes)[number]): boolean => has(fieldWords(w.field), /^(?:approved|authori[sz]ed)$/) && w.value.some((o) => o.object === LITERAL && o.field === 'true');
     const write = writes.find((w) => w.value.some(isApproved) || isYes(w) || chosenBy(w));
-    if (!write) return undefined;
+    if (!write) {
+      const hidden = approves && writes.find((w) => w.value.some((o) => o.object === LABEL));
+      if (hidden && !approverCheck(call, facts.facts)) gap(`Action '${use.action}' (${targetOf(call)}) sets ${hidden.field} from a custom label, so it is not known whether it approves without a check`);
+      return undefined;
+    }
     const chosen = chosenBy(write);
     // The code decides by itself: an amount within a limit is approved and the rest waits
-    const byRule = facts.facts.some((f) => f.kind === 'compare' && f.ordered);
-    if (!chosen && byRule && (!approves || writes.some((w) => w.value.some(isWaiting)))) return undefined;
+    const byRule = gating(facts.facts).some((f) => f.kind === 'compare' && f.ordered && [...f.left, ...f.right].some((o) => o.object === INPUT || isNamedRecord(o)));
+    if (!chosen && byRule && !approves) return undefined;
     // A new record that starts out approved is part of another step, unless approving is what the action is for
     const updates = changesOf(facts.facts).some((c) => c.verb !== 'insert');
     if (!approves && (!updates || asks)) return undefined;
     const check = approverCheck(call, facts.facts);
-    if (check === 'yes') return undefined;
+    if (check === 'yes' || check === 'unread') return undefined;
     const object = write.object || 'the record';
     if (!employeeAgent && check === 'own' && has(words(object), OFFER_WORD)) return undefined;
     return { object, field: write.field, chosen, ownOnly: check === 'own', asUser: employeeAgent && facts.asUser };
@@ -291,7 +392,11 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
     for (const { definition, use, chatInputs } of identity.actions) {
       const isChat = fromInput(chatInputs);
       for (const f of factsOf(definition, use)?.facts ?? []) {
-        if (f.kind === 'filter' && f.value.some(isChat)) note(f.object, f.field, use.action);
+        if (f.kind === 'filter' && f.value.some(isChat)) {
+          // A search in all fields, for what the input is called
+          const searched = chatInputs.flatMap((i) => words(i)).find((w) => /^(?:email|phone|mobile)$/.test(w));
+          for (const field of f.field === '*' && searched ? [searched, `${searched}phone`] : [f.field]) note(f.object, field, use.action);
+        }
         if (f.kind === 'compare' && [f.left, f.right].some((s) => s.some(isChat))) for (const o of [...f.left, ...f.right]) if (isRecord(o)) note(o.object, o.field, use.action);
       }
     }
@@ -306,22 +411,35 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
     // A code checked by an action that isn't named after verification
     for (const call of calls) {
       const secrets = call.chat.filter((i) => isSecretInput(i, call.chat));
-      if (secrets.length === 0 || (call.facts && !secrets.some((i) => checkOf(call.facts!.facts, i)))) continue;
+      if (secrets.length === 0 || (call.facts && !secrets.some((i) => looksAt(call.facts!.facts, i)))) continue;
       for (const v of Object.keys(program.variables)) {
         const from = program.effects.filter((e) => e.var === v && e.where === `${call.topic}:action:${call.use.action}`);
         if (from.length > 0 && isTrusted(v)) strong.add(v);
       }
     }
+    const hidden = identity.actions.find((a) => !factsOf(a.definition, a.use));
+    /** A code that goes to whatever address the chat gives proves nothing about the customer. */
+    const sentAnywhere = calls.some(({ action, chat, facts }) => {
+      const name = words(`${action.name} ${action.target}`);
+      if (!facts || !has(name, /^(?:send|text|issue|start)$/) || !has(name, /^(?:code|otp|passcode|verif\w*|pin)$/)) return false;
+      const targets = chat.filter((i) => has(words(i), /^(?:to|email|phone|mobile|address|recipient|destination)$/));
+      return targets.some((i) => !facts.facts.some((f) => (f.kind === 'filter' && isPerson(f.object) && f.value.some(fromInput([i]))) || (f.kind === 'compare' && [...f.left, ...f.right].some(fromInput([i])) && [...f.left, ...f.right].some((o) => isPerson(o.object)))));
+    });
+    const isCode = (input: string): boolean => has(words(input), /^(?:otp|code|passcode|token)$/);
+    const isProof = (i: string, call: Call): boolean => isSecretInput(i, call.chat) && !(sentAnywhere && isCode(i));
+    if (sentAnywhere) {
+      for (const a of identity.actions) if (!a.chatInputs.some((i) => isSecretInput(i, a.chatInputs) && !isCode(i)) && a.chatInputs.some(isCode)) [...a.variables, ...a.identityVariables].forEach((v) => (strong.delete(v), strongIds.delete(v)));
+    }
     for (const call of calls) {
       const { facts, use } = call;
+      if (!identity.actions.some((a) => a.use === use)) reportHiddenChange(call);
       if (!facts || identity.actions.some((a) => a.use === use) || changesOf(facts.facts).length === 0) continue;
-      const write = writesOf(facts.facts).find((w) => details.has(`${w.object}.${w.field}`.toLowerCase()) && w.value.some(fromInput(call.chat)));
+      const write = writesOf(facts.facts).find((w) => details.has(`${w.object}.${w.field}`.toLowerCase()) && w.value.some(fromInput(call.chat)) && changesRecord(facts.facts, w.object));
       if (!write) continue;
-      const proven =
-        [...strong].some((v) => required.needs(use, v)) ||
-        Object.values(use.args).some((a) => strongIds.has(/^@variables\.(\w+)$/.exec(a.trim())?.[1] ?? '')) ||
-        call.chat.some((i) => isSecretInput(i, call.chat) && !write.value.some(fromInput([i])) && checkOf(facts.facts, i));
-      if (proven) continue;
+      /** The code was looked up together with the new address, so it only proves that this one works. */
+      const provesNew = facts.facts.some((f) => f.kind === 'filter' && !isPerson(f.object) && f.value.some((o) => o.object === INPUT && write.value.some((w) => w.object === INPUT && w.field === o.field)));
+      const inCode = !provesNew && call.chat.some((i) => isProof(i, call) && !write.value.some(fromInput([i])) && checkOf(facts.facts, i));
+      if (inCode || isProven(use)) continue;
       const detail = `${write.object}.${write.field}`;
       const by = details.get(detail.toLowerCase())!;
       report(call, 'IDV-001', {
@@ -332,6 +450,32 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
         metadata: { field: detail, verification: by },
       });
     }
+
+    function isProven(use: ProgramActionUse): boolean {
+      return [...strong].some((v) => required.needs(use, v)) || Object.values(use.args).some((a) => strongIds.has(/^@variables\.(\w+)$/.exec(a.trim())?.[1] ?? ''));
+    }
+
+    /** Lists a gap when the identity check, or what seems to be a change of contact details, can't be read. */
+    function reportHiddenChange(call: Call): void {
+      const { action, facts, use, chat } = call;
+      const changed = facts
+        ? hidden && writesOf(facts.facts).some((w) => isPerson(w.object) && isContact(w.field) && w.value.some(fromInput(chat)) && changesRecord(facts.facts, w.object))
+        : has(words(action.name), /^(?:change|update|set|edit|modify|replace|save)$/) && chat.some(isContact);
+      if (!changed || isProven(use)) return;
+      const unknown = facts ? `identity check '${hidden!.name}'` : `'${targetOf(call)}'`;
+      gap(`Action '${use.action}' changes contact details from the chat, but ${unknown} could not be read, so it is not known whether the identity check relies on them`);
+    }
+  }
+
+  /** A linked variable that says who is chatting. */
+  function isSignedInPerson(name: string): boolean {
+    const v = program.variables[name];
+    return v?.kind === 'linked' && isTrusted(name) && (namesIdentity(name) || /(?:Contact|Account|User)Id\b/i.test(v.source));
+  }
+
+  /** Whether the code changes records of this object that exist already. */
+  function changesRecord(facts: Fact[], object: string): boolean {
+    return changesOf(facts).some((c) => c.verb !== 'insert' && (c.objects.length === 0 || c.objects.some((o) => o.toLowerCase() === object.toLowerCase())));
   }
 
   function reportMissingGates(): void {
@@ -353,6 +497,7 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
         (call) =>
           !gated.some((g) => g.call === call) &&
           reach.opens(call.topic, call.use.gate || call.use.condition || '') &&
+          !Object.values(call.use.args).some((a) => isSignedInPerson(/^@variables\.(\w+)$/.exec(a.trim())?.[1] ?? '')) &&
           // Without the check, the ID is empty and finds nothing
           !Object.values(call.use.args).some((a) => identity.variables.has(/^@variables\.(\w+)$/.exec(a.trim())?.[1] ?? ''))
       );

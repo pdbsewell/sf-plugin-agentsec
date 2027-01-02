@@ -34,12 +34,22 @@ const apex: Array<[string, string, RegExp | undefined]> = [
 
 for (const [name, code, expected] of apex) {
   test(`Apex fix: ${name}`, () => {
-    const fix = apexFix(code, USUAL);
+    const fix = apexFix(code, USUAL, 'approve or change');
     assert.deepEqual(ALL.filter((a) => a.test(fix)), expected ? [expected] : []);
     // Ownership is the wrong check for an approval only
     assert.equal(fix.startsWith(USUAL), expected !== APPROVE);
   });
 }
+
+test('a status set by a rule keeps the ownership advice', () => {
+  for (const [name, code] of [['start_return ReturnService', `Return__c x = find(r.id); x.Status__c = 'Approved'; update x;`], ['order_info OrderInfo', `for (Claim__c c : found) { c.Status__c = 'Approved'; } update found;`]]) {
+    const fix = apexFix(code, USUAL, name);
+    assert.ok(fix.startsWith(USUAL));
+    assert.doesNotMatch(fix, /wrong test/);
+  }
+  const typed = `Order o = find(r.id); if (o.Status == 'Approved') { return; } o.Status = r.status; update o;`;
+  assert.equal(apexFix(typed, USUAL, 'cancel_order OrderService'), USUAL);
+});
 
 const value = (v: string): string => `<value>${v.startsWith('{') ? `<elementReference>${v.slice(1, -1)}</elementReference>` : `<stringValue>${v}</stringValue>`}</value>`;
 const direct = (object: string, field: string, v: string): string =>
@@ -58,7 +68,7 @@ const flows: Array<[string, string, RegExp | undefined]> = [
 
 for (const [name, xml, expected] of flows) {
   test(`Flow fix: ${name}`, () => {
-    assert.deepEqual(ALL.filter((a) => a.test(flowFix(xml, USUAL))), expected ? [expected] : []);
+    assert.deepEqual(ALL.filter((a) => a.test(flowFix(xml, USUAL, 'Approve_Or_Change'))), expected ? [expected] : []);
   });
 }
 

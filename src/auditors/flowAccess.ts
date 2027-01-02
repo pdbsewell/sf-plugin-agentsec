@@ -268,7 +268,7 @@ export function parseFlowXmlGraph(xml: string, filePath: string): ParsedFlowGrap
         filters,
         filterFields,
         hasOwnershipFilter,
-        ...(kind === 'update' ? { fix: flowFix(xml, UNFILTERED_WRITE_FIX, wName) } : {}),
+        ...(kind === 'update' ? { fix: flowFix(xml, UNFILTERED_WRITE_FIX, name, wName) } : {}),
       });
     }
   }

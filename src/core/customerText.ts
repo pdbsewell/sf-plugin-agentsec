@@ -15,6 +15,8 @@ export interface TextSource {
   object: string;
   field: string;
   author: Authorship;
+  /** One of many: left out of a value that holds too many texts already. */
+  minor?: boolean;
 }
 
 const STANDARD_TEXT: Record<string, string[]> = {
