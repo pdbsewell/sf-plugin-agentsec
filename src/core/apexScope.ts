@@ -19,7 +19,7 @@ const REFERENCE_OBJECT_RE =
 /** Fields of someone's own record that still identify only them. */
 const OWN_FIELD_RE = /\.\s*(?:Id|Email|Username|EmployeeNumber|FederationIdentifier)$/i;
 
-interface Statement {
+export interface Statement {
   text: string;
   /** What ended it: `;`, `{` or `}`. */
   end: string;
@@ -115,7 +115,7 @@ function splitHeader(s: Statement): Statement[] {
   return [{ text: s.text.slice(0, close), end: '{', depth: s.depth }, ...splitHeader({ ...s, text: body, depth: s.depth + 1 })];
 }
 
-function statementsOf(code: string): Statement[] {
+export function statementsOf(code: string): Statement[] {
   const out: Statement[] = [];
   let start = 0;
   let depth = 0;
@@ -236,11 +236,11 @@ interface Method {
   at: number;
 }
 
-const DECLARATION_RE =
+export const DECLARATION_RE =
   /^(?:@\w+(?:\s*\([^)]*\))?\s*)*(?:(?:public|private|global|protected|static|virtual|override)\s+)*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?(?:\[\])?\s+([A-Za-z_]\w*)\s*(?=\()/i;
 const ASSIGNMENT_RE =
   /^(?:(?:public|private|global|protected|static|final|transient)\s+)*(?:[A-Za-z_][\w.]*(?:\s*<[^=;()]*>)?(?:\s*\[\s*\])?\s+)?(?:this\s*\.\s*)?([A-Za-z_]\w*)\s*=(?!=)\s*([\s\S]*)$/i;
-const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s*:\s*([\s\S]*)\)$/i;
+export const LOOP_RE = /\bfor\s*\(\s*[A-Za-z_][\w.]*(?:\s*<[^()]*>)?\s+([A-Za-z_]\w*)\s*:\s*([\s\S]*)\)$/i;
 
 /** Marks a value that the action's class read back from an object of another class. It is never trusted. */
 const READ_BACK = 'readBack_zz0_';

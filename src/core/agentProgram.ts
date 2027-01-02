@@ -47,6 +47,8 @@ export interface TypedFieldDef {
   userInput: boolean | null;
   displayable: boolean | null;
   label?: string;
+  /** `filter_from_agent: True` or `is_used_by_planner: False`: the model never sees the value. */
+  hidden?: boolean;
 }
 
 export interface ProgramAction {
@@ -110,6 +112,8 @@ export interface ProgramModel {
   effects: ProgramEffect[];
   actionUses: ProgramActionUse[];
   instructions: Record<string, string[]>;
+  /** Variables whose value each topic's instructions show to the model, as in `{!@variables.name}`. */
+  shownVariables: Record<string, string[]>;
   system: string;
   unknownSyntax: ParseGap[];
   parseGaps: ParseGap[];
@@ -179,8 +183,8 @@ const SOURCE_RE = /^source:\s*(.+)$/;
 const VISIBILITY_RE = /^visibility:\s*"?(\w+)"?/;
 
 const RUN_WITH_RE = /^run\s+@actions\.([A-Za-z_][A-Za-z0-9_]*)/;
-const WITH_RE = /with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)/;
-const WITH_RE_GLOBAL = /with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^,\n]+)/g;
+const WITH_RE = /with\s+"?([A-Za-z_][\w:.]*)"?\s*=\s*(.+)/;
+const WITH_RE_GLOBAL = /with\s+"?([A-Za-z_][\w:.]*)"?\s*=\s*([^,\n]+)/g;
 const SET_RE = /^set\s+@variables\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)/;
 const TRANS_RE = /transition to @(?:subagent|topic)\.([A-Za-z_][A-Za-z0-9_]*)/;
 
@@ -190,10 +194,13 @@ const ACTION_USE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@actions\.([A-Za-z_][A-Za
 const ACTION_ESCALATE_RE = /^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*@utils\.escalate/;
 const ACTION_BARE_RE = /^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*:\s*(\|.*)?$/;
 const AVAILABLE_RE = /^available when (.+)$/;
-const WITH_ARG_RE = /^with\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/;
+/** Inputs of prompt templates have quoted names, as in `with "Input:Draft" = ...`. */
+const WITH_ARG_RE = /^with\s+"?([A-Za-z_][\w:.]*)"?\s*=\s*(.*)$/;
 const SETVAR_RE = /^set @variables\.([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)/;
-const TARGET_RE = /^target:\s*"?([a-z]+):\/\/([^"\s]+)"?/;
+const TARGET_RE = /^target:\s*"?([A-Za-z]+):\/\/([^"\s]+)"?/;
 const TYPED_FIELD_RE = /^"?([A-Za-z_][A-Za-z0-9_]*)"?\s*:\s*([a-zA-Z]+)\s*$/;
+/** Outputs can also be lists, and those of prompt templates can have quoted names. */
+const OUTPUT_FIELD_RE = /^"?([A-Za-z_][\w:.]*)"?\s*:\s*([a-zA-Z]+(?:\[[a-zA-Z]+\])?)\s*$/;
 const AGENT_RE = /^(start_agent|subagent|topic)\s+([A-Za-z_][A-Za-z0-9_]*):\s*$/;
 
 const WRITE_VERBS = new Set([
@@ -533,7 +540,7 @@ function consumeTypedIo(
   while (i < lines.length && lines[i].indent > baseIndent) {
     const ln = lines[i];
     if (fieldIndent === null) fieldIndent = ln.indent;
-    const m = TYPED_FIELD_RE.exec(ln.text);
+    const m = (key === 'outputs' ? OUTPUT_FIELD_RE : TYPED_FIELD_RE).exec(ln.text);
     if (m && ln.indent === fieldIndent) {
       field = { type: m[2], required: false, userInput: null, displayable: null };
       store[m[1]] = field;
@@ -541,6 +548,7 @@ function consumeTypedIo(
       if (ln.text.startsWith('is_required:')) field.required = ln.text.toLowerCase().includes('true');
       else if (ln.text.startsWith('is_user_input:')) field.userInput = ln.text.toLowerCase().includes('true');
       else if (ln.text.startsWith('is_displayable:')) field.displayable = ln.text.toLowerCase().includes('true');
+      else if (/^(?:filter_from_agent:\s*true|is_used_by_planner:\s*false)\b/i.test(ln.text)) field.hidden = true;
       else if (ln.text.startsWith('label:')) field.label = ln.text.split(':').slice(1).join(':').trim().replace(/^"+|"+$/g, '');
     }
     i += 1;
@@ -720,6 +728,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
     effects: [],
     actionUses: [],
     instructions: {},
+    shownVariables: {},
     system: '',
     unknownSyntax: [],
     parseGaps: [],
@@ -814,6 +823,7 @@ export function parseProgramText(text: string, fileLabel = '<memory>'): ProgramM
         let condIndent: number | null = null;
         while (i < lines.length && (lines[i].indent > instrIndent || lines[i].text.startsWith('|'))) {
           const t = lines[i].text;
+          for (const m of t.matchAll(/\{!\s*@variables\.(\w+)/g)) (model.shownVariables[currentAgent] ??= []).push(m[1]);
           if (t === '->') {
             // marker
           } else if (t.startsWith('|')) {

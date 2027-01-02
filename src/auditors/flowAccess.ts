@@ -65,7 +65,7 @@ const TRUSTED_INTERNAL_SUBJECT_RE = /(?:^|_)(?:verified|linked|authenticated)_(?
 const SENSITIVE_FIELD_RE =
   /(?:email|phone|mobile|ssn|social|tax|tin|tfn|credit|card|cvv|iban|bank|accountnumber|routing|salary|compensation|dob|birthdate|passport|license|secret|token|password|address|street|postal)/i;
 
-function extractBlocks(xml: string, tag: string): string[] {
+export function extractBlocks(xml: string, tag: string): string[] {
   const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'gi');
   const out: string[] = [];
   let m: RegExpExecArray | null;
@@ -75,12 +75,12 @@ function extractBlocks(xml: string, tag: string): string[] {
   return out;
 }
 
-function extractFirstTag(xml: string, tag: string): string | undefined {
+export function extractFirstTag(xml: string, tag: string): string | undefined {
   const m = new RegExp(`<${tag}\\b[^>]*>([^<]*)<\\/${tag}>`, 'i').exec(xml);
   return m ? m[1].trim() : undefined;
 }
 
-function extractAllTags(xml: string, tag: string): string[] {
+export function extractAllTags(xml: string, tag: string): string[] {
   const re = new RegExp(`<${tag}\\b[^>]*>([^<]*)<\\/${tag}>`, 'gi');
   const out: string[] = [];
   let m: RegExpExecArray | null;

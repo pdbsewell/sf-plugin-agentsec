@@ -21,6 +21,8 @@ export interface HandOff {
 export interface LinkedApex {
   /** The action's class, followed by a copy of every method it reaches in other classes. */
   code: string;
+  /** The same code, with every call left in the method that makes it, where its local variables have their values. */
+  inPlace: string;
   /** The action's class alone. */
   own: string;
   /** Variables whose type is a class of the action's own file, such as its request class. */
@@ -112,7 +114,7 @@ const DECLARATION_MODIFIER_RE =
   /^(?:(?:public|private|global|protected|static|final|virtual|override|abstract|transient|testmethod|webservice)\b|(?:with|without|inherited)\s+sharing\b)\s*/i;
 /** Platform classes. What they do with a value is known, or doesn't concern records. */
 const PLATFORM_RE =
-  /^(?:AccessLevel|AccessType|Address|ApexPages|Approval|Assert|AsyncOptions|Auth|Blob|Boolean|BusinessHours|Cache|Collator|Comparator|ConnectApi|Cookie|Crypto|Database|DataWeave|Date|Datetime|Decimal|Describe\w*Result|DisplayType|Dom|Double|EncodingUtil|EventBus|FeatureManagement|Formula|Http|HttpRequest|HttpResponse|Id|Integer|Iterable|Iterator|JSON|JSONGenerator|JSONParser|JSONToken|Label|Limits|List|Location|Long|Map|Matcher|Math|Messaging|Metadata|Network|Object|OrgLimits|PageReference|Pattern|QueueableContext|Quiddity|RecordTypeInfo|Request|ResetPasswordResult|RestContext|RestRequest|RestResponse|SObject|SObjectAccessDecision|SObjectField|SObjectType|Savepoint|Schema|Search|Security|SelectOption|Set|Site|String|System|Test|Time|TimeZone|Trigger|Type|URL|UserInfo|UUID|Version|XmlStreamReader|XmlStreamWriter|\w*Exception)$/i;
+  /^(?:AccessLevel|AccessType|Address|ApexPages|Approval|Assert|AsyncOptions|Auth|Blob|Boolean|BusinessHours|Cache|Collator|Comparator|ConnectApi|Cookie|Crypto|Database|DataWeave|Date|Datetime|Decimal|Describe\w*Result|DisplayType|Dom|Double|EncodingUtil|EventBus|FeatureManagement|Formula|Http|HttpRequest|HttpResponse|Id|Integer|Iterable|Iterator|JSON|JSONGenerator|JSONParser|JSONToken|Label|Limits|List|Location|LoggingLevel|Long|Map|Matcher|Math|Messaging|Metadata|Network|Object|OrgLimits|Page|PageReference|Pattern|QueueableContext|Quiddity|RecordTypeInfo|Request|ResetPasswordResult|RestContext|RestRequest|RestResponse|RoundingMode|SObject|SObjectAccessDecision|SObjectField|SObjectType|Savepoint|Schema|Search|Security|SelectOption|Set|Site|SoapType|StatusCode|String|System|Test|Time|TimeZone|Trigger|TriggerOperation|Type|URL|UserInfo|UUID|Version|XmlStreamReader|XmlStreamWriter|\w*Exception)$/i;
 /** Methods that every record has. */
 const RECORD_METHOD_RE =
   /^(?:addError|clear|clone|equals|get|getAll|getErrors|getPopulatedFieldsAsMap|getSObject|getSObjects|getSObjectType|hasErrors|hashCode|isClone|isSet|put|putSObject|recalculateFormulas|setOptions|toString)$/i;
@@ -306,7 +308,7 @@ export class ApexProject {
     if (known) return known;
     const entry = this.all.find((c) => !c.outer && c.file === code);
     // Without a class to read, nothing about this file can be cleared
-    const unread: LinkedApex = { code, own: code, requests: new Set(), inputs: new Set(), variables: new Set(), contents: new Map(), handOffs: [{ label: name, args: [], always: true }] };
+    const unread: LinkedApex = { code, inPlace: code, own: code, requests: new Set(), inputs: new Set(), variables: new Set(), contents: new Map(), handOffs: [{ label: name, args: [], always: true }] };
     const result = entry ? new Joiner(this, entry).join() : unread;
     this.linked.set(key, result);
     return result;
@@ -315,6 +317,11 @@ export class ApexProject {
   /** The class and everything that extends it. */
   public family(cls: ApexClass): ApexClass[] {
     return this.all.filter((c) => c === cls || this.lineage(c).includes(cls));
+  }
+
+  /** Whether a name is a class of the project, a platform class or a record type. */
+  public knowsType(name: string): boolean {
+    return isPlatformType(name) || this.isRecord(name) || this.all.some((c) => same(c.name, name));
   }
 
   public isRecord(type: string): boolean {
@@ -366,6 +373,12 @@ class Joiner {
   private readonly before: string[] = [];
   private readonly copies: string[] = [];
   private readonly calls: string[] = [];
+  /** `before` and `copies` with the calls left in place. */
+  private readonly beforeInPlace: string[] = [];
+  private readonly copiesInPlace: string[] = [];
+  /** Calls that the body being rewritten makes. A field's initial value has no body to keep them in. */
+  private here: string[] | undefined;
+  private readonly loose: string[] = [];
   /** Constructors the action's own class runs. */
   private readonly ownCalls: string[] = [];
   private readonly handOffs: HandOff[] = [];
@@ -390,35 +403,42 @@ class Joiner {
   public join(): LinkedApex {
     const { file } = this.entry;
     const inputs = new Set<string>();
-    const pieces: Array<{ at: [number, number]; text: string }> = [];
+    const pieces: Array<{ at: [number, number]; text: string; inPlace: string }> = [];
     const visit = (cls: ApexClass): void => {
       const scopeFor = (body: [number, number], parameters: Parameter[] = []): Scope => this.scopeOf(cls, body, parameters, '');
       for (const m of cls.methods) {
         if (m.invocable) for (const p of m.parameters) inputs.add(p.name.toLowerCase());
-        if (m.body) pieces.push({ at: m.body, text: this.rewrite(file.slice(...m.body), scopeFor(m.body, m.parameters)) });
+        if (m.body) pieces.push({ at: m.body, ...this.body(() => this.rewrite(file.slice(...m.body!), scopeFor(m.body!, m.parameters))) });
       }
+      const known = (at: [number, number]): boolean => pieces.some((p) => p.at[0] === at[0]);
       for (const f of cls.fields) {
         this.noteRequest(f.name, f.type, cls);
-        for (const at of [f.value, f.accessors]) {
-          if (at && !pieces.some((p) => p.at[0] === at[0])) pieces.push({ at, text: this.rewrite(file.slice(...at), scopeFor(at)) });
+        if (f.value && !known(f.value)) {
+          const text = this.rewrite(file.slice(...f.value), scopeFor(f.value));
+          pieces.push({ at: f.value, text, inPlace: text });
         }
+        if (f.accessors && !known(f.accessors)) pieces.push({ at: f.accessors, ...this.body(() => this.rewrite(file.slice(...f.accessors!), scopeFor(f.accessors!))) });
       }
-      for (const at of cls.blocks) pieces.push({ at, text: this.rewrite(file.slice(...at), scopeFor(at)) });
+      for (const at of cls.blocks) pieces.push({ at, ...this.body(() => this.rewrite(file.slice(...at), scopeFor(at))) });
       cls.inner.forEach(visit);
     };
     visit(this.entry);
     for (const parent of this.project.lineage(this.entry).slice(1)) this.load(parent);
 
-    let own = '';
-    let from = 0;
-    for (const { at, text } of pieces.sort((a, b) => a.at[0] - b.at[0])) {
-      own += file.slice(from, at[0]) + text;
-      from = at[1];
-    }
-    own += file.slice(from);
+    pieces.sort((a, b) => a.at[0] - b.at[0]);
+    const ownCode = (key: 'text' | 'inPlace'): string => {
+      let own = '';
+      let from = 0;
+      for (const piece of pieces) {
+        own += file.slice(from, piece.at[0]) + piece[key];
+        from = piece.at[1];
+      }
+      return own + file.slice(from);
+    };
     const method = (name: string, lines: string[]): string => `static void ${name}() {\n${lines.join('\n')}\n}`;
     return {
-      code: [...this.before, method(OWN_START, []), own, method('calls_zz_', this.ownCalls), method(OWN_END, this.calls), ...this.copies].join('\n'),
+      code: [...this.before, method(OWN_START, []), ownCode('text'), method('calls_zz_', this.ownCalls), method(OWN_END, this.calls), ...this.copies].join('\n'),
+      inPlace: [...this.beforeInPlace, ownCode('inPlace'), method('calls_zz_', this.loose), ...this.copiesInPlace].join('\n'),
       own: file,
       requests: new Set([...this.requests].filter((r) => !this.others.has(r))),
       inputs,
@@ -426,6 +446,22 @@ class Joiner {
       contents: this.contents,
       handOffs: this.handOffs,
     };
+  }
+
+  /** Notes a call that the rewritten expression no longer shows. */
+  private move(call: string, to = this.calls): void {
+    to.push(call);
+    (this.here ?? this.loose).push(call);
+  }
+
+  /** Rewrites a body, and gives it a second time with the calls it makes at the end. */
+  private body(rewrite: () => string): { text: string; inPlace: string } {
+    const outer = this.here;
+    this.here = [];
+    const text = rewrite();
+    const inPlace = [text, ...this.here].join('\n');
+    this.here = outer;
+    return { text, inPlace };
   }
 
   private isEntry(cls: ApexClass): boolean {
@@ -440,9 +476,9 @@ class Joiner {
     if (cls) this.noteContents(name, cls);
   }
 
-  /** Whether a method can read the field without naming the object. */
+  /** Whether a method, getter or setter can read the field without naming the object. */
   private isRead(field: Field): boolean {
-    return this.project.family(field.owner).some((c) => c.methods.some((m) => m.body));
+    return this.project.family(field.owner).some((c) => c.methods.some((m) => m.body) || c.fields.some((f) => f.accessors && c.file.slice(...f.accessors).includes('{')));
   }
 
   private noteContents(name: string, cls: ApexClass): void {
@@ -479,20 +515,29 @@ class Joiner {
     this.loaded.add(cls);
     for (const parent of this.project.lineage(cls).slice(1)) this.load(parent);
     const suffix = `_zz${cls.id}p_`;
+    const outer = this.here;
+    this.here = undefined;
     const code = (at: [number, number]): string => this.rewrite(cls.file.slice(...at), this.scopeOf(cls, at, [], suffix));
     for (const f of cls.fields) {
       const name = this.fieldName(f);
       this.noteRequest(name, f.type, cls);
-      this.before.push(f.value ? `${f.type} ${name} = ${code(f.value)};` : `${f.type} ${name};`);
+      const declared = f.value ? `${f.type} ${name} = ${code(f.value)};` : `${f.type} ${name};`;
+      this.before.push(declared);
+      this.beforeInPlace.push(declared);
       if (!f.accessors || !/\{/.test(cls.file.slice(...f.accessors))) continue;
       // The getter's result is a value of the property, and the setter receives one.
       const given = `value_zz${cls.id}${f.name}_`;
-      const accessors = code(f.accessors)
-        .replace(/\breturn\b(?=\s*[^\s;])/gi, `${name} =`)
-        .replace(/\bvalue\b/gi, given);
-      this.before.push(`Object ${given} = ${name};`, `{${accessors}}`);
+      const renamed = (text: string): string => text.replace(/\breturn\b(?=\s*[^\s;])/gi, `${name} =`).replace(/\bvalue\b/gi, given);
+      const accessors = this.body(() => code(f.accessors!));
+      this.before.push(`Object ${given} = ${name};`, `{${renamed(accessors.text)}}`);
+      this.beforeInPlace.push(`Object ${given} = ${name};`, `{${renamed(accessors.inPlace)}}`);
     }
-    for (const at of cls.blocks) this.before.push(`{${code(at)}}`);
+    for (const at of cls.blocks) {
+      const block = this.body(() => code(at));
+      this.before.push(`{${block.text}}`);
+      this.beforeInPlace.push(`{${block.inPlace}}`);
+    }
+    this.here = outer;
     this.depth -= 1;
   }
 
@@ -519,7 +564,10 @@ class Joiner {
       this.load(m.owner);
       const scope = this.scopeOf(m.owner, m.body!, m.parameters, suffix);
       const parameters = m.parameters.map((p) => `${p.type} ${p.name}${suffix}`).join(', ');
-      this.copies.push(`static ${m.returnType} ${name}(${parameters}) {${this.rewrite(m.owner.file.slice(...m.body!), scope)}}`);
+      const { text, inPlace } = this.body(() => this.rewrite(m.owner.file.slice(...m.body!), scope));
+      const head = `static ${m.returnType} ${name}(${parameters})`;
+      this.copies.push(`${head} {${text}}`);
+      this.copiesInPlace.push(`${head} {${inPlace}}`);
     }
     this.active.delete(key);
     this.depth -= 1;
@@ -565,7 +613,7 @@ class Joiner {
     };
     const start = run('start', ['null']);
     const later = [start, run('execute', ['null']), run('execute', ['null', start ?? 'null']), run('finish', ['null'])];
-    for (const call of later) if (call) this.calls.push(`${call};`);
+    for (const call of later) if (call) this.move(`${call};`);
   }
 
   /**
@@ -585,7 +633,7 @@ class Joiner {
       return;
     }
     const run = this.follow(methods, args, `new ${cls.name}`);
-    if (run) (this.isEntry(from) ? this.ownCalls : this.calls).push(`${run};`);
+    if (run) this.move(`${run};`, this.isEntry(from) ? this.ownCalls : this.calls);
   }
 
   /** Renames variables in a piece of code and points its calls at copies of the methods. */
@@ -845,7 +893,7 @@ class Joiner {
         const inner = path && holder && this.project.resolve([...path, name].join('.'), scope.owner);
         if (field && !this.isEntry(field.owner) && (path ?? this.isRead(field))) {
           this.load(field.owner);
-          if (out.includes('(')) this.calls.push(`${out};`);
+          if (out.includes('(')) this.move(`${out};`);
           out = this.fieldName(field);
           path = undefined;
         } else if (field && path && this.isEntry(field.owner) && !/^class$/i.test(name)) {
@@ -918,7 +966,7 @@ class Joiner {
     if (!cls) return;
     this.load(cls);
     for (const f of this.project.lineage(cls).flatMap((c) => c.fields)) {
-      if (this.isRead(f)) this.calls.push(`${this.fieldName(f)} = argument_zz0_(${value});`);
+      if (this.isRead(f)) this.move(`${this.fieldName(f)} = argument_zz0_(${value});`);
     }
   }
 
@@ -933,10 +981,10 @@ class Joiner {
     // The action's own methods are already part of the text
     const others = methods.filter((m) => !this.isEntry(m.owner));
     if (others.length === 0) return { out: raw, type };
-    if (receiver.includes('(')) this.calls.push(`${receiver};`);
+    if (receiver.includes('(')) this.move(`${receiver};`);
     if (others.length < methods.length) {
       const extra = this.follow(others, args, label);
-      if (extra) this.calls.push(`${extra};`);
+      if (extra) this.move(`${extra};`);
       return { out: raw, type };
     }
     return { out: this.follow(others, args, label) ?? raw, type };

@@ -568,7 +568,7 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 
 ## 5. Security Rule Catalog
 
-`sf-plugin-agentsec` ships with **52 deterministic rules** across 9 security domains:
+`sf-plugin-agentsec` ships with **53 deterministic rules** across 9 security domains:
 
 ### AgentScript (`.agent`)
 | Rule ID | Summary |
@@ -608,8 +608,9 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | `SBC-005` | Identity check relies only on details a stranger could know, such as an email address, and other actions trust its result |
 | `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
 | `NOP-001` | Record-touching action has no linked principal input. High when a service agent reads customer records with no filter, medium otherwise |
+| `INJ-001` | Customer-written text reaches a topic that can also change records, send something or read sensitive data, with no confirmation that Salesforce enforces |
 
-The taint rules report one finding per action and name every chat input involved. They treat an action's caller as known in these cases:
+The `SBC`, `DYN` and `NOP` rules report one finding per action and name every chat input involved. They treat an action's caller as known in these cases:
 
 - **Verified ID:** the variable names a customer, contact, account or similar, and only verification actions set it from their outputs. An action counts as verification if its name or target says so (`verify`, `authenticate`, `validate`, `login`), or if it returns a `verified` or `authenticated` output. `SBC-005` reports checks that are too weak.
 - **Signed-in employee:** in an `AgentforceEmployeeAgent`, the Apex class limits every query and change to `UserInfo`. This doesn't count in a service agent, where every customer runs as the same agent user.
@@ -624,6 +625,34 @@ In other classes, only the methods that the action reaches are checked, with the
 Triggers, and HTTP callouts or dynamic SOQL in other classes, are not part of this check. Any other code that can't be read is not treated as a limit, so a safe class can still be reported.
 
 Constants, and optional inputs that no call binds, are not reported as chat input. The action itself can still be reported by `NOP-001`.
+
+#### `INJ-001`: customer-written text that can steer an agent
+
+The rule reports one finding per topic. It needs both parts in the same topic:
+
+1. **An action returns text that customers wrote.** The rule follows the text through prompt templates (merge fields, related lists, record snapshots, and Apex and Flow data providers), Apex classes and what they call in other classes, and Flows with their subflows. Outputs marked `filter_from_agent: True` don't count, unless the instructions show them through a variable, or a variable passes them to another action that returns them.
+2. **Another action could do harm.** It changes or deletes records, sends an email or message, sends data to another system, resets a password, or reads sensitive data that isn't limited to the caller. Adding a log entry doesn't count, but changing or deleting one does. Identity checks may send a code, read identity details and note the result. Anything else that their code does counts, including a change to the person's email, phone or address. Actions that only the script runs count when customer text or the model decides their inputs or condition.
+
+Which fields count as customer-written:
+
+| Counts as | Fields |
+|---|---|
+| Customer-written | Subject and description of cases, case comments, emails, chat transcripts, survey answers, web lead descriptions and similar standard fields. Text on custom objects when the object or field name says so, such as `Review`, `Feedback`, `Comment`, `Guest` or `Complaint` |
+| Possibly customer-written | Other long text on custom objects, activities, Chatter posts and uploaded files. Names that point both ways, such as `Policy_Claim__c`, `Error_Report__c` or `Agent_Feedback__c` |
+| Not customer-written | Knowledge articles, products, custom metadata, survey questions, and names that point to staff, such as `Internal_Notes__c`, `Return_Policy__c`, `Announcement__c` or `Resolution__c` |
+
+Field types come from the object files in the project. Without them, the name decides.
+
+The finding is high, or medium in any of these cases:
+
+- It isn't certain that customers write the text.
+- The text is limited to the verified customer's own records.
+- The harmful actions only open a case, task, event or lead.
+- They wait for a confirmation variable that the model fills in. `require_user_confirmation: True` removes the action from the finding.
+
+If the source of an output can't be read, and the topic has a harmful action, the audit lists a coverage gap. Examples are a class, Flow or template that isn't in the project, a query built at run time, a managed package, a `ConnectApi` call, or a response from another system. A gap is also listed when a topic has customer text and an action that can't be read, such as an external service or MCP tool whose name doesn't say what it does.
+
+The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, or instructions that a customer types in the chat.
 
 ### FSM & Workflow Invariants
 | Rule ID | Summary |
