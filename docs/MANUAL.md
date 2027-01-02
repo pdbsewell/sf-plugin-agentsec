@@ -746,7 +746,7 @@ Monitor reports keep only known field words in a field path, and names listed in
 #### How `RT-OWNER-001` compares customers
 
 1. The verified customer comes from a verification action that returned `verified: true` (or `isVerified`, `authenticated` and similar) with a contact ID, account ID or email. Everyone verified in the session counts, and so does a new email the customer set for themselves. If the action proved only an ID or only an email, the other is taken from a record already matched to the customer. Verified employees are not treated as the customer.
-2. Owners come from fields such as `customerEmail`, `contactId`, `accountId` `Customer__c`, `PersonEmail` or a nested `customer` object in other actions. Staff, stores and people listed inside the customer's own record, such as passengers, are left out. Lists returned as text are read too: a row counts when it has an email beside an order reference or an amount.
+2. Owners come from fields such as `customerEmail`, `contactId`, `accountId`, `Customer__c` or `PersonEmail` in other actions, including inside a nested `customer` object. Staff, stores and people listed inside the customer's own record, such as passengers, are left out. Lists returned as text are read too: a row counts when it has an email beside an order reference or an amount.
 3. Both are compared in memory. Neither is written to any file.
 
 The session is counted as skipped, not clean, when the comparison isn't possible:
