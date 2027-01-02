@@ -36,6 +36,8 @@ export interface ActionFacts {
   reads: Origin[];
   /** Changes are limited by what the running user may edit. */
   asUser: boolean;
+  /** What a Flow gives back in its output variables. */
+  answers?: Origin[][];
 }
 
 /** Keeps the name of every field, not only of those that hold customer text. */
@@ -50,6 +52,29 @@ class EveryField extends ObjectSchema {
 }
 
 const schema = new EveryField();
+
+/**
+ * Adds the facts of an action or subflow that a Flow runs. When it changes nothing itself, what it checks
+ * only counts if a decision of the Flow reads its answer, or if it stops the Flow with an error.
+ */
+function answered(facts: Fact[], step: string, inner: ActionFacts): Fact[] {
+  if (inner.facts.some((f) => f.kind === 'change')) return [...facts, ...inner.facts];
+  const isAnswer = (o: Origin): boolean => o.object === CALL && o.field === step;
+  const isNull = (side: Origin[]): boolean => side.length > 0 && side.every((o) => o.object === LITERAL && o.field === 'null');
+  const uses = facts.flatMap((f) => ((f.kind === 'compare' && f.gates && [...f.left, ...f.right].some(isAnswer)) || (f.kind === 'test' && f.gates && f.value.some(isAnswer)) ? [f] : []));
+  const decides = uses.length > 0;
+  /** Whether the change needs the answer to be yes. Undefined when that isn't clear. */
+  const needs = uses.map((f) => (f.allows === undefined ? undefined : (f.equal === f.allows) !== (f.kind === 'compare' && (isNull(f.left) || isNull(f.right)))));
+  const allows = needs.every((n) => n === needs[0]) ? needs[0] : undefined;
+  // The code could be read, so its name doesn't have to say what it does
+  const known = (list: Origin[]): Origin[] => list.map((o) => (isAnswer(o) ? { object: CALL, field: 'answer' } : o));
+  const given = [...(inner.answers ?? []), ...inner.facts.flatMap((f) => (f.kind === 'write' && !f.object ? [f.value] : []))].map((v) => v.filter((o) => o.object !== INPUT && o.object !== PART));
+  return [
+    ...facts.map((f) => (f.kind === 'compare' ? { ...f, left: known(f.left), right: known(f.right) } : f.kind === 'test' ? { ...f, value: known(f.value) } : f)),
+    ...inner.facts.map((f) => ((f.kind === 'compare' || f.kind === 'test') && f.allows === undefined ? { ...f, gates: decides, allows: f.gates ? undefined : allows } : f)),
+    ...(decides ? given.filter((v) => v.length > 0).map((value): Fact => ({ kind: 'test', value, equal: true, allows, gates: true })) : []),
+  ];
+}
 const MAX_DEPTH = 10;
 const DML_RE = /\b(?:update|upsert|delete|undelete|merge)\s+(?![=.)])\S|\bDatabase\s*\.\s*(?:update|upsert|delete|undelete|merge)\w*\s*\(|\bApproval\s*\.\s*process\s*\(/i;
 const INSERT_RE = /\binsert\s+(?![=.)])\S|\bDatabase\s*\.\s*insert\w*\s*\(|\bEventBus\s*\.\s*publish\w*\s*\(/i;
@@ -206,13 +231,13 @@ export class ActionFactReader {
   private flow(name: string, given: Map<string, Value>, callers: string[]): ActionFacts | undefined {
     const xml = this.sources.files.flows.get(name.toLowerCase());
     if (xml === undefined) return undefined;
-    const reader = new FlowReader(xml, given);
+    const reader = new FlowReader(xml, given, callers.length > 1);
     const mode = extractFirstTag(xml, 'runInMode') ?? 'DefaultMode';
-    const out: ActionFacts = { facts: reader.facts(), reads: reader.reads, asUser: /^DefaultMode$/i.test(mode) };
-    for (const { type, target, inputs } of reader.calls) {
+    const out: ActionFacts = { facts: reader.facts(), reads: reader.reads, asUser: /^DefaultMode$/i.test(mode), answers: reader.answers() };
+    for (const { step, type, target, inputs } of reader.calls) {
       const inner = this.read(type, target, inputs, callers);
       if (inner) {
-        out.facts.push(...inner.facts);
+        out.facts = answered(out.facts, step, inner);
         out.reads.push(...inner.reads);
         if (inner.facts.some((f) => f.kind === 'change')) out.asUser &&= inner.asUser;
       } else if (!/^(?:email\w*|chatterPost|customNotificationAction|submit)$/i.test(type)) {
@@ -225,17 +250,50 @@ export class ActionFactReader {
 
 const unescape = (text: string): string =>
   text.replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-/** Parts of a formula that only ask whether something is filled in, or how long it is. */
-const FILLED_RE = /\b(?:ISBLANK|ISNULL|LEN|BEGINS|ISNUMBER)\s*\((?:[^()]|\([^()]*\))*\)/gi;
+/** Functions of a formula that only ask whether something is filled in, or how long it is. */
+const FILLED_RE = /\b(?:ISBLANK|ISNULL|LEN|BEGINS|ISNUMBER)\s*\(/gi;
+/** Functions that only look at a part of a text, or at its format. */
+const PIECE_RE = /\b(?:LEFT|RIGHT|MID|FIND|CONTAINS|REGEX|INCLUDES)\s*\(/gi;
+
+/** Takes the calls of these functions out of a formula. */
+function withoutCalls(text: string, functions: RegExp): { rest: string; calls: string[] } {
+  const calls: string[] = [];
+  let rest = '';
+  let from = 0;
+  for (const m of text.matchAll(functions)) {
+    if (m.index < from) continue;
+    let end = m.index + m[0].length;
+    for (let depth = 1, quote = ''; end < text.length && depth > 0; end++) {
+      const c = text[end];
+      if (quote) quote = c === quote ? '' : quote;
+      else if (c === '"' || c === "'") quote = c;
+      else if (c === '(') depth += 1;
+      else if (c === ')') depth -= 1;
+    }
+    calls.push(text.slice(m.index, end));
+    rest += text.slice(from, m.index);
+    from = end;
+  }
+  return { rest: rest + text.slice(from), calls };
+}
+
+/** The same values, with inputs marked as no longer whole. `unlessFound` keeps them when a record's list is searched for them. */
+function pieceOf(value: Value, unlessFound = false): Value {
+  if (unlessFound && [...value.text.values()].some((s) => !s.object.startsWith('$'))) return value;
+  const out = Value.records(...value.records.values());
+  for (const s of value.text.values()) out.add(Value.text(s.object === INPUT ? { ...s, object: PART } : s));
+  return out;
+}
 
 class FlowReader {
-  public readonly calls: Array<{ type: string; target: string; inputs: Map<string, Value> }> = [];
+  public readonly calls: Array<{ step: string; type: string; target: string; inputs: Map<string, Value> }> = [];
   public readonly reads: Origin[] = [];
   private readonly values = new Map<string, Value>();
   private readonly types = new Map<string, string>();
   private size = 0;
 
-  public constructor(private readonly xml: string, given: Map<string, Value>) {
+  /** `isCalled`: another Flow runs this one and may act on its answer. */
+  public constructor(private readonly xml: string, given: Map<string, Value>, private readonly isCalled = false) {
     for (const b of this.blocks('variables')) {
       const object = extractFirstTag(b, 'objectType');
       if (object) this.types.set(this.name(b).toLowerCase(), object);
@@ -271,12 +329,18 @@ class FlowReader {
     if (/^\$(?:Permission|Profile|UserRole)$/i.test(first)) return source(PERMISSION, second);
     if (names.length === 1) return new Value().add(this.values.get(first.toLowerCase()));
     let value = new Value().add(this.values.get(first.toLowerCase()));
-    for (const n of names.slice(1)) value = readField(schema, value.records.values(), n);
+    for (const n of names.slice(1)) {
+      // `Check.ok` is what an action or subflow answers
+      const answers = [...value.text.values()].filter((s) => s.object === CALL).map((s) => Value.text(s));
+      value = readField(schema, value.records.values(), n).add(...answers);
+    }
     return value.add(this.values.get(names.join('.').toLowerCase()));
   }
 
   private merged(text: string): Value {
-    return new Value().add(...[...unescape(text).replace(FILLED_RE, '').matchAll(/\{!\s*([^}]+?)\s*\}/g)].map((m) => this.get(m[1])));
+    const named = (t: string): Value => new Value().add(...[...t.matchAll(/\{!\s*([^}]+?)\s*\}/g)].map((m) => this.get(m[1])));
+    const { rest, calls } = withoutCalls(withoutCalls(unescape(text), FILLED_RE).rest, PIECE_RE);
+    return named(rest).add(...calls.map((c) => pieceOf(named(c), true)));
   }
 
   private valueIn(block: string): Value {
@@ -337,6 +401,10 @@ class FlowReader {
     return false;
   }
 
+  public answers(): Origin[][] {
+    return this.blocks('variables').flatMap((b) => (/^true$/i.test(extractFirstTag(b, 'isOutput') ?? '') ? [origins(this.get(this.name(b)))] : []));
+  }
+
   public facts(): Fact[] {
     const out: Fact[] = [];
     const objectOf = (b: string): string => extractFirstTag(b, 'object') ?? this.types.get((extractFirstTag(b, 'inputReference') ?? '').toLowerCase()) ?? '';
@@ -361,12 +429,13 @@ class FlowReader {
         const yes = this.acts([targets[i]]);
         const otherwise = this.acts([fallback, ...targets.filter((_, n) => n !== i)]);
         // The change happens either way, so the condition protects nothing
-        if (yes === otherwise) return;
+        if (yes === otherwise && !this.isCalled) return;
         for (const c of this.blocks('conditions', rule)) {
-          const left = origins(this.get(extractFirstTag(c, 'leftValueReference') ?? ''));
           const operator = extractFirstTag(c, 'operator') ?? '';
+          const whole = this.get(extractFirstTag(c, 'leftValueReference') ?? '');
+          const left = origins(/^(?:StartsWith|EndsWith|Contains)$/i.test(operator) ? pieceOf(whole) : whole);
           const right = extractBlocks(c, 'rightValue')[0] ?? '';
-          const gate = { allows: yes, gates: true };
+          const gate = yes === otherwise ? { allows: undefined, gates: false } : { allows: yes, gates: true };
           const expected = !/<booleanValue>\s*false/i.test(right);
           if (/^(?:IsNull|IsBlank|IsEmpty)$/i.test(operator)) out.push({ kind: 'compare', left, right: [{ object: LITERAL, field: 'null' }], equal: expected, ordered: false, ...gate });
           else if (/<booleanValue>/.test(right)) out.push({ kind: 'test', value: left, equal: expected !== /^Not/i.test(operator), ...gate });
@@ -398,7 +467,7 @@ class FlowReader {
     for (const b of [...this.blocks('actionCalls'), ...this.blocks('subflows')]) {
       const given = [...this.blocks('inputAssignments', b), ...this.blocks('inputParameters', b)].map((a) => [this.name(a), this.valueIn(a)] as const);
       const subflow = extractFirstTag(b, 'flowName');
-      this.calls.push({ type: subflow ? 'flow' : (extractFirstTag(b, 'actionType') ?? ''), target: subflow ?? extractFirstTag(b, 'actionName') ?? '', inputs: new Map(given) });
+      this.calls.push({ step: this.name(b), type: subflow ? 'flow' : (extractFirstTag(b, 'actionType') ?? ''), target: subflow ?? extractFirstTag(b, 'actionName') ?? '', inputs: new Map(given) });
     }
     return out;
   }

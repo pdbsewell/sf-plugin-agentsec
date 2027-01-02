@@ -160,6 +160,8 @@ export const PERMISSION = '$permission';
 export const INPUT = '$input';
 export const PART = '$part';
 export const CALL = '$call';
+/** Salesforce's own checks of a one-time code. The answer is in `success`. */
+const CODE_CHECK_RE = /^(?:System\.)?UserManagement\.verify(?:VerificationMethod|SelfRegistration|PasswordlessLogin)$/i;
 export const LABEL = '$label';
 const GENERIC_RE = new RegExp(GENERIC, 'g');
 const PICK_RE = /(?<!\?)\?(?![.?])/;
@@ -194,6 +196,8 @@ function kindOf(name: string): MethodKind {
   return kind;
 }
 const FILL_RE = /^(?:add|addAll|put|putAll|putSObject|set|append|write\w*|addError)$/i;
+/** An expression that is true or false. */
+const ANSWER_RE = /^\s*!(?!=)|\.\s*(?:isEmpty|equals|equalsIgnoreCase)\s*\([^()]*\)\s*$|[=!<>]=|^[^?'{]*\s[<>]\s[^?{]*$/i;
 const DYNAMIC_QUERY_RE = /^Database\.(?:query|queryWithBinds|getQueryLocator|getQueryLocatorWithBinds|getCursor)$/i;
 /** Types that can't hold text a customer wrote. */
 const VALUE_TYPE_RE = /^(?:Boolean|Integer|Long|Double|Decimal|Date|Datetime|Time|Id)$/i;
@@ -340,6 +344,8 @@ class ApexTracer {
         const value = this.evaluate(s.value);
         if (LOOP_RE.test(this.statements[s.at]?.text ?? '')) this.emit({ kind: 'test', value, equal: true });
         this.assign(s.target, value);
+        // `result.ok = list.isEmpty()`: a Flow can decide by this answer
+        if (/^\w+\s*\.\s*\w+$/.test(s.target.trim()) && ANSWER_RE.test(s.value)) this.condition(s.value, true);
       } else if (s.kind === 'run' && s.condition) this.condition(s.value, true);
       else this.evaluate(s.value);
     }
@@ -856,6 +862,7 @@ class ApexTracer {
         const selected = this.everything && [...holder.records.values()].some((r) => r.fields?.has(key) || r.related.has(key));
         value = readField(this.schema, holder.records.values(), part.name).add(selected ? undefined : this.members.get(key), this.ownFields.has(key) ? this.variables.get(key) : undefined, this.properties.has(key) ? this.returned.get(key) : undefined);
         holder.unread.forEach((u) => value.unread.add(u));
+        if (key === 'success' && [...holder.text.values()].some((s) => s.object === CALL && CODE_CHECK_RE.test(s.field))) value.add(holder);
         return;
       }
       if (DYNAMIC_QUERY_RE.test(path) || /^Search\.query$/i.test(path)) {
@@ -977,6 +984,7 @@ class ApexTracer {
       else if (/^equals(?:IgnoreCase)?$/i.test(name)) this.emit({ kind: 'compare', left: receiver, right: values[0] ?? new Value(), equal: true, ordered: false });
       else this.emit({ kind: 'call', name: label, receiver, args: values, unread: this.unfollowed.has(label.toLowerCase()) });
     }
+    if (this.everything && CODE_CHECK_RE.test(label)) return new Value().add(...values, Value.text({ object: CALL, field: label, author: 'possible' }));
     if (this.everything) {
       const known = this.followed(name, receiver, values, label);
       if (known) return known;

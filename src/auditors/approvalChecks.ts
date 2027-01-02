@@ -408,13 +408,23 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
 
     const strong = new Set(identity.actions.filter((a) => a.strong).flatMap((a) => a.variables));
     const strongIds = new Set(identity.actions.filter((a) => a.strong).flatMap((a) => a.identityVariables));
+    /** Variables that say a code was right, when the code that checks it can't be read. */
+    const unsure = new Map<string, string>();
+    for (const a of identity.actions) {
+      const secrets = a.chatInputs.filter((i) => isSecretInput(i, a.chatInputs));
+      const facts = factsOf(a.definition, a.use)?.facts;
+      const isLinked = Object.values(a.use.args).some((x) => isSignedInPerson(/^@variables\.(\w+)$/.exec(x.trim())?.[1] ?? ''));
+      if (a.strong && !isLinked && !secrets.some((i) => facts && looksAt(facts, i) === 'checked')) [...a.variables, ...a.identityVariables].forEach((v) => unsure.set(v, a.name));
+    }
     // A code checked by an action that isn't named after verification
     for (const call of calls) {
       const secrets = call.chat.filter((i) => isSecretInput(i, call.chat));
       if (secrets.length === 0 || (call.facts && !secrets.some((i) => looksAt(call.facts!.facts, i)))) continue;
       for (const v of Object.keys(program.variables)) {
         const from = program.effects.filter((e) => e.var === v && e.where === `${call.topic}:action:${call.use.action}`);
-        if (from.length > 0 && isTrusted(v)) strong.add(v);
+        if (from.length === 0 || !isTrusted(v)) continue;
+        if (!strong.has(v) && !secrets.some((i) => call.facts && looksAt(call.facts.facts, i) === 'checked')) unsure.set(v, call.use.action);
+        strong.add(v);
       }
     }
     const hidden = identity.actions.find((a) => !factsOf(a.definition, a.use));
@@ -438,9 +448,14 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
       if (!write) continue;
       /** The code was looked up together with the new address, so it only proves that this one works. */
       const provesNew = facts.facts.some((f) => f.kind === 'filter' && !isPerson(f.object) && f.value.some((o) => o.object === INPUT && write.value.some((w) => w.object === INPUT && w.field === o.field)));
-      const inCode = !provesNew && call.chat.some((i) => isProof(i, call) && !write.value.some(fromInput([i])) && checkOf(facts.facts, i));
-      if (inCode || isProven(use)) continue;
+      const inCode = provesNew ? [] : call.chat.filter((i) => isProof(i, call) && !write.value.some(fromInput([i]))).map((i) => checkOf(facts.facts, i));
+      if (inCode.includes('checked') || isProven(use, (v) => !unsure.has(v))) continue;
       const detail = `${write.object}.${write.field}`;
+      if (inCode.includes('unread') || isProven(use)) {
+        const by = inCode.includes('unread') ? '' : ` in action '${[...unsure].find(([v]) => isProven(use, (x) => x === v))?.[1]}'`;
+        gap(`Action '${use.action}' changes ${detail} after a one-time code or other proof${by}, but the code that checks it could not be read, so it is not known whether a wrong one is refused`);
+        continue;
+      }
       const by = details.get(detail.toLowerCase())!;
       report(call, 'IDV-001', {
         severity: 'high',
@@ -451,8 +466,9 @@ export function auditApprovalChecks(program: ProgramModel, sources: TextSources)
       });
     }
 
-    function isProven(use: ProgramActionUse): boolean {
-      return [...strong].some((v) => required.needs(use, v)) || Object.values(use.args).some((a) => strongIds.has(/^@variables\.(\w+)$/.exec(a.trim())?.[1] ?? ''));
+    function isProven(use: ProgramActionUse, counts: (variable: string) => boolean = () => true): boolean {
+      const passed = Object.values(use.args).map((a) => /^@variables\.(\w+)$/.exec(a.trim())?.[1] ?? '');
+      return [...strong].some((v) => counts(v) && required.needs(use, v)) || passed.some((v) => strongIds.has(v) && counts(v));
     }
 
     /** Lists a gap when the identity check, or what seems to be a change of contact details, can't be read. */

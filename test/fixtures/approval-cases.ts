@@ -633,3 +633,71 @@ export const THIRD: ApprovalCase[] = [
     files: { ...VERIFY, ...changeWithCode('Contact__c = :r.contactId'), ...apex('SendCode', ['String contactId', 'String address'], "insert new Login_Code__c(Contact__c = r.contactId, Sent_To__c = r.address, Code__c = '1');") },
   },
 ];
+
+const formula = (name: string, expression: string): string => `<formulas><name>${name}</name><dataType>String</dataType><expression>${expression}</expression></formulas>`;
+const yes = '<booleanValue>true</booleanValue>';
+/** Runs `Check` with the code, then goes to the decision `Ok`. */
+const check = (type: 'apex' | 'flow', inputs = `<name>code</name><value>${ref('waiverCode')}</value>`): string =>
+  type === 'apex'
+    ? `<actionCalls><name>Check</name>${to('Ok')}<actionName>CheckWaiver</actionName><actionType>apex</actionType><inputParameters>${inputs}</inputParameters></actionCalls>`
+    : `<subflows><name>Check</name>${to('Ok')}<flowName>Check_Waiver</flowName><inputAssignments>${inputs}</inputAssignments></subflows>`;
+const checker = (body: string): Record<string, string> => apex('CheckWaiver', ['String code'], body, '', ['Boolean ok', 'String why']);
+const flowWith = (flow: Pick<ApprovalCase, 'agent' | 'files'>, more: Record<string, string>): Pick<ApprovalCase, 'agent' | 'files'> => ({ ...flow, files: { ...flow.files, ...more } });
+const changeIf = (test: string, before = ''): Record<string, string> => apex('ChangeEmail', ['String contactId', 'String newEmail', 'String otp'], `${before} if (${test}) { ${REFUSE} } update new Contact(Id = r.contactId, Email = r.newEmail);`);
+const TEXT_CODE: Action = { name: 'check_code', target: 'apex://CheckCode', inputs: ['contactId: string', 'otp: string'], outputs: ['ok: boolean'], bind: ['contactId = @variables.contact_id', 'otp = ...'], set: ['@variables.code_ok = @outputs.ok'] };
+const afterCode: Action = { ...changeEmail, gate: '@variables.code_ok == True' };
+const checkCode = (body: string): Record<string, string> => apex('CheckCode', ['String contactId', 'String otp'], body, '', ['Boolean ok']);
+const METHOD = 'Auth.VerificationMethod.SMS';
+
+/** Written after the second review: answers of called code in Flows, format checks in Flows, and checks of one-time codes. */
+export const FOURTH: ApprovalCase[] = [
+  { name: 'Flow reads the answer of Apex directly', expect: [], ...flowWith(waive(check('apex') + decide('Ok', 'Check.ok', 'EqualTo', yes, 'Waive'), 'Check'), checker('o.ok = ![SELECT Id FROM Waiver__c WHERE Code__c = :r.code].isEmpty();')) },
+  { name: 'Flow stops when Apex says no', expect: [], ...flowWith(waive(check('apex') + decide('Ok', 'Check.ok', 'EqualTo', no, undefined, 'Waive'), 'Check'), checker('o.ok = ![SELECT Id FROM Waiver__c WHERE Code__c = :r.code].isEmpty();')) },
+  { name: 'Flow goes on when Apex says no', expect: ['APR-001'], ...flowWith(waive(check('apex') + decide('Ok', 'Check.ok', 'EqualTo', no, 'Waive'), 'Check'), checker('o.ok = ![SELECT Id FROM Waiver__c WHERE Code__c = :r.code].isEmpty();')) },
+  { name: 'Flow goes on unless Apex says the waiver is missing', expect: [], ...flowWith(waive(check('apex') + decide('Ok', 'Check.ok', 'EqualTo', no, 'Waive'), 'Check'), checker('o.ok = [SELECT Id FROM Waiver__c WHERE Code__c = :r.code].isEmpty();')) },
+  { name: 'Apex answers no in an if when the waiver is missing', expect: [], ...flowWith(waive(check('apex') + decide('Ok', 'Check.ok', 'EqualTo', yes, 'Waive'), 'Check'), checker('o.ok = true; if ([SELECT Id FROM Waiver__c WHERE Code__c = :r.code].isEmpty()) { o.ok = false; }')) },
+  { name: 'Flow reads the answer of Apex in a formula', expect: [], ...flowWith(waive(check('apex') + formula('fine', '{!Check.ok}') + decide('Ok', 'fine', 'EqualTo', yes, 'Waive'), 'Check'), checker('o.ok = [SELECT COUNT() FROM Waiver__c WHERE Code__c = :r.code] == 1;')) },
+  { name: 'Flow reads the answer of Apex that only tests the length', expect: ['APR-001'], ...flowWith(waive(check('apex') + decide('Ok', 'Check.ok', 'EqualTo', yes, 'Waive'), 'Check'), checker('o.ok = r.code.length() == 8;')) },
+  { name: 'Flow reads the answer of a subflow directly', expect: [], ...flowWith(waive(check('flow') + decide('Ok', 'Check.waiver.Id', 'IsNull', no, 'Waive'), 'Check'), flow('Check_Waiver', ['code'], lookup('waiver', 'Waiver__c', filter('Code__c', ref('code'))), 'waiver')) },
+  { name: 'Flow ignores what Apex found in a helper', expect: ['APR-001'], ...flowWith(waive(check('apex').replace(to('Ok'), to('Waive')), 'Check'), apex('CheckWaiver', ['String code'], 'o.ok = known(r.code);', 'static Boolean known(String code) { if ([SELECT COUNT() FROM Waiver__c WHERE Code__c = :code] > 0) { return true; } return false; }', ['Boolean ok'])) },
+  { name: 'Flow runs Apex that throws without a waiver', expect: [], ...flowWith(waive(check('apex').replace(to('Ok'), to('Waive')), 'Check'), checker("if ([SELECT COUNT() FROM Waiver__c WHERE Code__c = :r.code] == 0) { throw new IllegalArgumentException('No waiver'); }")) },
+  { name: 'Flow ignores the answer of a subflow', expect: ['APR-001'], ...flowWith(waive(check('flow').replace(to('Ok'), to('Waive')), 'Check'), flow('Check_Waiver', ['code'], lookup('waiver', 'Waiver__c', filter('Code__c', ref('code'))), 'waiver')) },
+  ...['StartsWith', 'EndsWith', 'Contains'].map((operator) => ({ name: `Flow tests the code with ${operator}`, expect: ['APR-001'], ...waive(decide('Ok', 'waiverCode', operator, str('WV-'), 'Waive'), 'Ok') })),
+  ...['RIGHT({!waiverCode}, 2)', 'MID({!waiverCode}, 1, 3)', 'UPPER(LEFT(TRIM({!waiverCode}), 3))', 'LEFT(UPPER(TRIM({!waiverCode})), 3)'].map((expression) => ({ name: `Flow compares ${expression}`, expect: ['APR-001'], ...waive(formula('bit', expression) + decide('Ok', 'bit', 'EqualTo', str('WV-'), 'Waive'), 'Ok') })),
+  ...['LEFT({!waiverCode}, 3) = "WV-"', 'CONTAINS({!waiverCode}, "WV")', 'REGEX({!waiverCode}, "WV-[0-9]{4}")', 'FIND("WV", {!waiverCode}) &gt; 0', 'IF(BEGINS({!waiverCode}, "WV"), true, false)'].map((expression) => ({ name: `Flow decides by ${expression}`, expect: ['APR-001'], ...waive(formula('fine', expression) + decide('Ok', 'fine', 'EqualTo', yes, 'Waive'), 'Ok') })),
+  ...[true, false].map((reads) => ({
+    name: `subflow tests the permission, and the Flow ${reads ? 'acts on' : 'ignores'} the answer`, expect: reads ? [] : ['APR-002'],
+    agent: desk({ name: 'approve_claim', target: 'flow://Approve_Claim', inputs: ['claimId: string'] }, [], true),
+    files: {
+      ...flow('Approve_Claim', ['claimId'], (reads ? check('flow') + decide('Ok', 'Check.may', 'EqualTo', yes, 'Save') : check('flow').replace(to('Ok'), to('Save'))) + update('Save', 'Claim__c', filter('Id', ref('claimId')), [['Status__c', str('Approved')]]), 'Check'),
+      ...flow('Check_Waiver', ['code'], `${decide('Who', '$Permission.Approve_Claims', 'EqualTo', yes, 'Set')}<assignments><name>Set</name><assignmentItems><assignToReference>may</assignToReference><operator>Assign</operator><value>${yes}</value></assignmentItems></assignments><variables><name>may</name><dataType>Boolean</dataType><isOutput>true</isOutput></variables>`, 'Who'),
+    },
+  })),
+  { name: 'Flow compares the trimmed code with the record', expect: [], ...waive(formula('code', 'UPPER(TRIM({!waiverCode}))') + lookup('Get', 'Waiver__c', filter('Code__c', ref('code')), 'Ok') + decide('Ok', 'Get', 'IsNull', no, 'Waive'), 'Get') },
+  { name: 'Flow finds the code in a list on the record by formula', expect: [], ...waive(lookup('Get', 'Fee_Policy__c', filter('Name', str('Default')), 'Ok') + formula('fine', 'CONTAINS({!Get.Valid_Codes__c}, {!waiverCode})') + decide('Ok', 'fine', 'EqualTo', yes, 'Waive'), 'Get') },
+  ...[
+    { name: 'Flow asks Apex whether the user may approve', expect: [] as string[], body: "o.ok = FeatureManagement.checkPermission('Approve_Claims');" },
+    { name: 'Flow asks Apex, which tests the permission in an if', expect: [], body: "if (FeatureManagement.checkPermission('Approve_Claims')) { o.ok = true; }" },
+    { name: 'Flow asks Apex something else', expect: ['APR-002'], body: 'o.ok = r.code != null;' },
+  ].map(({ name, expect, body }) => ({
+    name, expect,
+    agent: desk({ name: 'approve_claim', target: 'flow://Approve_Claim', inputs: ['claimId: string'] }, [], true),
+    files: {
+      ...flow('Approve_Claim', ['claimId'], check('apex', `<name>code</name><value>${ref('claimId')}</value>`) + decide('Ok', 'Check.ok', 'EqualTo', yes, 'Save') + update('Save', 'Claim__c', filter('Id', ref('claimId')), [['Status__c', str('Approved')]]), 'Check'),
+      ...checker(body),
+    },
+  })),
+  { name: 'Flow finds the code in a list on the record', expect: [], ...waive(lookup('Get', 'Fee_Policy__c', filter('Name', str('Default')), 'Ok') + decide('Ok', 'Get.Valid_Codes__c', 'Contains', ref('waiverCode'), 'Waive'), 'Get') },
+
+  { name: 'platform check of a texted code', expect: [], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('!v.success', `Auth.VerificationResult v = UserManagement.verifyVerificationMethod(r.contactId, r.otp, ${METHOD});`) } },
+  { name: 'platform check of a texted code, compared with true', expect: [], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('v.success != true', `Auth.VerificationResult v = System.UserManagement.verifyPasswordlessLogin(UserInfo.getUserId(), ${METHOD}, r.contactId, r.otp, '/home');`) } },
+  { name: 'platform check of a code for a new user', expect: [], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('!fine', `Boolean fine = System.UserManagement.verifySelfRegistration(${METHOD}, r.contactId, r.otp, null).success;`) } },
+  { name: 'platform check with an ignored answer', expect: ['IDV-001'], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('r.contactId == null', `Auth.VerificationResult v = System.UserManagement.verifyVerificationMethod(r.contactId, r.otp, ${METHOD}); System.debug(v.message);`) } },
+  { name: 'platform check that lets wrong codes through', expect: ['IDV-001'], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('v.success', `Auth.VerificationResult v = System.UserManagement.verifyVerificationMethod(r.contactId, r.otp, ${METHOD});`) } },
+  { name: 'code checked by a package', expect: [], gap: true, agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('!otpkit.Codes.isValid(r.contactId, r.otp)') } },
+  { name: 'code checked by a package and looked up', expect: [], agent: account(byEmail, OTP), files: { ...VERIFY, ...changeIf('[SELECT COUNT() FROM Login_Code__c WHERE Contact__c = :r.contactId AND Code__c = :r.otp] == 0', 'otpkit.Codes.note(r.contactId, r.otp);') } },
+  { name: 'own action that checks the code with a package', expect: [], gap: true, agent: account(byEmail, TEXT_CODE, afterCode), files: { ...VERIFY, ...CHANGE, ...checkCode('o.ok = otpkit.Codes.isValid(r.contactId, r.otp);') } },
+  { name: 'own action that checks the code with an API', expect: [], gap: true, agent: account(byEmail, { ...TEXT_CODE, target: 'externalService://Codes.check' }, afterCode), files: { ...VERIFY, ...CHANGE } },
+  { name: 'own action that looks the code up', expect: [], agent: account(byEmail, TEXT_CODE, afterCode), files: { ...VERIFY, ...CHANGE, ...checkCode('o.ok = [SELECT COUNT() FROM Login_Code__c WHERE Contact__c = :r.contactId AND Code__c = :r.otp] > 0;') } },
+  { name: 'own action with the platform check', expect: [], agent: account(byEmail, TEXT_CODE, afterCode), files: { ...VERIFY, ...CHANGE, ...checkCode(`o.ok = System.UserManagement.verifyVerificationMethod(r.contactId, r.otp, ${METHOD}).success;`) } },
+];

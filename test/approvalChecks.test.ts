@@ -8,7 +8,7 @@ import { auditApprovalChecks } from '../lib/auditors/approvalChecks.js';
 import { ActionFactReader } from '../lib/core/actionFacts.js';
 import { parseProgramText } from '../lib/core/agentProgram.js';
 import { loadTextSources, TextSources } from '../lib/core/textSources.js';
-import { type ApprovalCase, SAFE, SECOND, THIRD, UNREADABLE, UNSAFE } from './fixtures/approval-cases.ts';
+import { type ApprovalCase, SAFE, FOURTH, SECOND, THIRD, UNREADABLE, UNSAFE } from './fixtures/approval-cases.ts';
 
 function matches(c: ApprovalCase): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentsec-approval-'));
@@ -30,6 +30,7 @@ describe('Approval and identity checks (#76)', () => {
   for (const c of UNSAFE) it(`reports: ${c.name}`, () => matches(c));
   for (const c of SAFE) it(`stays quiet: ${c.name}`, () => matches(c));
   for (const c of SECOND) it(`second set, ${c.expect.join() || 'quiet'}: ${c.name}`, () => matches(c));
+  for (const c of FOURTH) it(`fourth set, ${c.expect.join() || 'quiet'}: ${c.name}`, () => matches(c));
   for (const c of THIRD) it(`third set, ${c.expect.join() || 'quiet'}: ${c.name}`, () => matches(c));
   for (const c of UNREADABLE) it(`lists a coverage gap: ${c.name}`, () => matches(c));
 
