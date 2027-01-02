@@ -568,7 +568,7 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 
 ## 5. Security Rule Catalog
 
-`sf-plugin-agentsec` ships with **53 deterministic rules** across 9 security domains:
+`sf-plugin-agentsec` ships with **57 deterministic rules** across 9 security domains:
 
 ### AgentScript (`.agent`)
 | Rule ID | Summary |
@@ -609,6 +609,10 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
 | `NOP-001` | Record-touching action has no linked principal input. High when a service agent reads customer records with no filter, medium otherwise |
 | `INJ-001` | Customer-written text reaches a topic that can also change records, send something or read sensitive data, with no confirmation that Salesforce enforces |
+| `APR-001` | An approval code, reference or approver's name given in the chat is accepted without looking it up |
+| `APR-002` | An action sets a record to approved without checking who approves it |
+| `IDV-001` | An action changes an email address, phone number or other field that the agent's identity check relies on, without a one-time code |
+| `IDV-002` | One topic requires the identity check before an action, and another topic runs the same action without it |
 
 The `SBC`, `DYN` and `NOP` rules report one finding per action and name every chat input involved. They treat an action's caller as known in these cases:
 
@@ -653,6 +657,24 @@ The finding is high, or medium in any of these cases:
 If the source of an output can't be read, and the topic has a harmful action, the audit lists a coverage gap. Examples are a class, Flow or template that isn't in the project, a query built at run time, a managed package, a `ConnectApi` call, or a response from another system. A gap is also listed when a topic has customer text and an action that can't be read, such as an external service or MCP tool whose name doesn't say what it does.
 
 The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, or instructions that a customer types in the chat.
+
+#### `APR` and `IDV`: weak approval and identity checks
+
+These rules read the Apex class or Flow behind each action, including the classes and subflows it calls. Each rule reports an action's class or Flow once.
+
+- **`APR-001` (high)** looks for inputs that are meant to prove that staff agreed, such as `approvalRef`, `managerCode` or `approvedBy`. The input counts as checked when the code uses it to find a record, or compares it with something other than an empty value. Actions that only leave a request for staff are not reported.
+- **`APR-002` (high)** looks for a status, stage or decision that is set to approved. The code must check that the person may approve, with a permission or the approver or manager on the record. Showing that the record belongs to them is not enough, because people could then approve their own requests. It is medium in an employee agent when the change is limited by the user's own edit access. Quotes, appointments and similar things that customers accept themselves are not reported.
+- **`IDV-001` (high)** compares the fields that the identity check looks people up by, or sends codes to, with the fields that other actions change from the chat. A one-time code or another check that a stranger could not pass clears it.
+- **`IDV-002` (medium)** compares the topics that use the same class or Flow. A topic counts as protected by `available when`, by a guard on every route into it, or by a check that sends unverified people away.
+
+If an approval value is passed to code that can't be read, such as another system, the audit lists a coverage gap instead of a finding.
+
+These rules don't cover:
+
+- **Business rules.** For example, if a promo code may be used once but the action only compares it with the last code used, a customer can alternate two codes. Nothing in the code says what the rule should be, so test such rules yourself.
+- **What an approval covers.** Once a reference is looked up, the rule doesn't check that the approval is for the same record and amount, or still valid.
+- **Codes written in the source.** An approval value that is compared with a fixed text counts as checked.
+- **Actions that can change any field.** When the chat also chooses the field, `SBC-001` and `SBC-002` report the action, not `IDV-001`.
 
 ### FSM & Workflow Invariants
 | Rule ID | Summary |

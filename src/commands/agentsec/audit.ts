@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Messages } from '@salesforce/core';
 import { Flags, SfCommand } from '@salesforce/sf-plugins-core';
 import yaml from 'js-yaml';
+import { auditApprovalChecks } from '../../auditors/approvalChecks.js';
 import { auditChannelInventory } from '../../auditors/channelInventory.js';
 import { auditCustomerText } from '../../auditors/customerText.js';
 import { auditCrossAgentPermissions } from '../../auditors/crossAgentPermissions.js';
@@ -304,8 +305,9 @@ export default class AgentsecAudit extends SfCommand<AuditResult> {
           for (const b of bundles) {
             const res = analyzeTaint(b.model, apexMap);
             const text = auditCustomerText(b.model, textSources, res.edges);
-            findings.push(...[...res.findings, ...text.findings].map((f) => ({ ...f, agent: b.name })));
-            gaps.push(...res.gaps, ...text.gaps);
+            const approvals = auditApprovalChecks(b.model, textSources);
+            findings.push(...[...res.findings, ...text.findings, ...approvals.findings].map((f) => ({ ...f, agent: b.name })));
+            gaps.push(...res.gaps, ...text.gaps, ...approvals.gaps);
           }
         } else {
           gaps.push({

@@ -47,6 +47,7 @@ export interface TypedFieldDef {
   userInput: boolean | null;
   displayable: boolean | null;
   label?: string;
+  description?: string;
   /** `filter_from_agent: True` or `is_used_by_planner: False`: the model never sees the value. */
   hidden?: boolean;
 }
@@ -549,6 +550,7 @@ function consumeTypedIo(
       else if (ln.text.startsWith('is_user_input:')) field.userInput = ln.text.toLowerCase().includes('true');
       else if (ln.text.startsWith('is_displayable:')) field.displayable = ln.text.toLowerCase().includes('true');
       else if (/^(?:filter_from_agent:\s*true|is_used_by_planner:\s*false)\b/i.test(ln.text)) field.hidden = true;
+      else if (ln.text.startsWith('description:')) field.description = ln.text.slice(12).trim().replace(/^"+|"+$/g, '');
       else if (ln.text.startsWith('label:')) field.label = ln.text.split(':').slice(1).join(':').trim().replace(/^"+|"+$/g, '');
     }
     i += 1;

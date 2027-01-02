@@ -9,6 +9,7 @@ import path from 'node:path';
 import { ApexProject, originalNames, type LinkedApex } from '../core/apexCalls.js';
 import { checksInput, recordScope, type OpenQuery } from '../core/apexScope.js';
 import { findAction, type ProgramActionUse, ProgramModel, TaintFact, taintFacts } from '../core/agentProgram.js';
+import { apexFix } from '../core/fixAdvice.js';
 import { findVerifiedIdentity, isLiteral, namesCustomerData, words } from '../core/verifiedIdentity.js';
 import { AuditGap, Finding } from '../types.js';
 import { actionRisk } from './staticAgentScript.js';
@@ -452,6 +453,11 @@ export function analyzeTaint(
     });
   }
 
+  const fixFor = (e: TaintEdge, usual: string): string => {
+    const code = apexOf(e.targetClass)?.linked.code;
+    return code ? apexFix(code, usual) : usual;
+  };
+
   // One finding per rule and action, naming every chat input involved
   const untrustedByScope = new Map<string, TaintEdge[]>();
   for (const e of edges) {
@@ -490,7 +496,7 @@ export function analyzeTaint(
           severity: 'high',
           title: `Trusted customer ID not proven to scope ${inputs}`,
           evidence: `${chain} — ${e.action} receives a linked or verified ID, but it is not proven to limit every record selection`,
-          remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`,
+          remediation: fixFor(e, `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`),
           metadata: metadataFor(group),
         });
       } else {
@@ -500,7 +506,7 @@ export function analyzeTaint(
           severity: 'critical',
           title: `Slot-Binding Confusion on ${inputs} (no linked principal)`,
           evidence: `${chain} — untrusted conversational input selects/mutates records with NO linked or verified customer ID`,
-          remediation: `Pass a session-linked identity variable (non-External), or an ID set by a verification action, into ${e.action} and scope SOQL/DML in ${e.targetClass} to it.`,
+          remediation: fixFor(e, `Pass a session-linked identity variable (non-External), or an ID set by a verification action, into ${e.action} and scope SOQL/DML in ${e.targetClass} to it.`),
           metadata: metadataFor(group),
         });
       }
@@ -535,7 +541,7 @@ export function analyzeTaint(
             : e.limitedToSignedInUser
               ? '; the action also uses the signed-in user'
               : ''),
-        remediation: 'Validate and constrain conversational write inputs server-side and require explicit confirmation + caller scoping.',
+        remediation: fixFor(e, 'Validate and constrain conversational write inputs server-side and require explicit confirmation + caller scoping.'),
         metadata: metadataFor(group),
       });
     }
@@ -586,7 +592,7 @@ export function analyzeTaint(
       file: program.file,
       line: e.line,
       evidence: `action ${e.action} passes only trusted IDs (${inputs.map((x) => `${x.arg}: ${x.source}`).join('; ')}), but class ${e.targetClass} reads or changes records that they are not proven to limit`,
-      remediation: `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`,
+      remediation: fixFor(e, `Ensure ${e.targetClass} enforces caller ownership using the linked or verified ID on every query/DML path.`),
       metadata: { action: e.action, arg: e.arg, args: [], targetClass: e.targetClass },
     });
   }

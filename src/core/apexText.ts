@@ -6,8 +6,8 @@
  * there. Facts about the text, such as its length or whether it is empty, don't carry it.
  */
 
-import { originalNames, type LinkedApex } from './apexCalls.js';
-import { argumentsAt, DECLARATION_RE, endOf, GENERIC, LOOP_RE, splitTop, statementsOf } from './apexScope.js';
+import { originalNames, STANDARD_OBJECT_RE, type LinkedApex } from './apexCalls.js';
+import { argumentsAt, DECLARATION_RE, endOf, GENERIC, LOOP_RE, readSoql, splitTop, statementsOf, type Statement } from './apexScope.js';
 import type { ObjectSchema, TextSource } from './customerText.js';
 
 /** Records from a query. Without a field list, any field can be read. */
@@ -143,6 +143,16 @@ const UNKNOWN_RE = /\u0001/;
 const MAX_QUERY_PARTS = 5000;
 const NAME = String.raw`[A-Za-z_]\w*`;
 const CAST_RE = new RegExp(String.raw`^\(\s*[A-Za-z_][\w.]*(?:\s*${GENERIC})?(?:\s*\[\s*\])*\s*\)\s*(?=[A-Za-z_('\[])`);
+/** The object of a text in the code, and of the signed-in user, when a value holds those. */
+export const LITERAL = '$text';
+export const SIGNED_IN = '$user';
+const GENERIC_RE = new RegExp(GENERIC, 'g');
+const PICK_RE = /(?<!\?)\?(?![.?])/;
+const CONDITION_RE = /&&|\|\||[=!]==?|<>|[<>]=?|\binstanceof\b/;
+const JOIN_RE = /\?\?|[+\-*/]/;
+const PAIR_RE = /=>|=(?!=)/;
+const COMPARISON_RE = /[=!]==?|<>|[<>]=?/;
+const CHANGE_RE = /^(insert|update|upsert|delete|undelete|merge)\s+(?![=.])(?:as\s+(?:user|system)\s+)?/i;
 /** Methods whose result says something about a value without containing it. */
 const FACT_RE =
   /^(?:size|length|isEmpty|isBlank|isNotBlank|isNotEmpty|isNumeric|isAlpha\w*|contains\w*|equals\w*|startsWith\w*|endsWith\w*|indexOf\w*|lastIndexOf\w*|matches|find|hitEnd|lookingAt|countMatches|compareTo|hashCode|hasNext|charAt|codePointAt|getLevenshteinDistance|getSObjectType|getDescribe|isSet|isAccessible|isSuccess|getId|debug|generateDigest|now|today|valueOfGmt)$/i;
@@ -159,6 +169,17 @@ const FIELD_RE = new RegExp(String.raw`^${MODIFIERS}${TYPE}\s+(${NAME})\s*(?:=(?
 const UNSET_RE = new RegExp(String.raw`^${MODIFIERS}${TYPE}\s+(${NAME}(?:\s*,\s*${NAME})*)\s*(?:=(?!=)([\s\S]+))?$`, 'i');
 const PROPERTY_RE = new RegExp(String.raw`^${MODIFIERS}${TYPE}\s+(${NAME})$`, 'i');
 
+/** Something the code does with its values, for rules that need more than what an action returns. */
+export type ApexEvent = { at: number } & (
+  | { kind: 'compare'; left: Value; right: Value; equal: boolean; ordered: boolean }
+  /** A condition that isn't a comparison. */
+  | { kind: 'test'; value: Value; equal: boolean }
+  | { kind: 'filter'; object: string; field: string; value: Value; equal: boolean }
+  | { kind: 'call'; name: string; receiver: Value; args: Value[]; unread: boolean }
+  | { kind: 'write'; object?: string; field: string; value: Value }
+  | { kind: 'dml'; verb: string; records: Value }
+);
+
 interface Part {
   name: string;
   args?: string[];
@@ -172,21 +193,26 @@ export interface ApexText {
 }
 
 interface Assignment {
+  at: number;
   scope: number;
   kind: 'set';
   target: string;
   value: string;
 }
 interface Returned {
+  at: number;
   scope: number;
   kind: 'return';
   from: string;
   value: string;
 }
 interface Run {
+  at: number;
   scope: number;
   kind: 'run';
   value: string;
+  /** The condition of an `if` or a loop. */
+  condition?: boolean;
 }
 type Step = Assignment | Returned | Run;
 
@@ -208,8 +234,17 @@ class ApexTracer {
   /** Fields of the classes in the text, which their own methods set without naming the object. */
   private readonly ownFields = new Set<string>();
   private readonly queries: Value[] = [];
+  private readonly soql: string[] = [];
   private readonly steps: Step[] = [];
+  public statements: Statement[] = [];
+  /** Receives what the code does, once all values are known. */
+  private onEvent?: (event: ApexEvent) => void;
+  private at = 0;
   private readonly unfollowed: Set<string>;
+  /** Every round reads the same expressions, so their parts are kept. */
+  private readonly splits = new Map<RegExp, Map<string, string[]>>();
+  private readonly paths = new Map<string, Part[] | undefined>();
+  private readonly plain = new Map<string, string>();
   private size = 0;
 
   public constructor(
@@ -219,7 +254,9 @@ class ApexTracer {
     inputs: Map<string, Value>,
     /** Name of the invocable method. */
     private readonly entry: string,
-    private readonly knowsType: (name: string) => boolean
+    private readonly knowsType: (name: string) => boolean,
+    /** Also follow values that can't hold text, short texts in the code and the signed-in user. */
+    private readonly everything = false
   ) {
     this.unfollowed = new Set(linked.handOffs.map((h) => h.label.toLowerCase()));
     this.readSteps(this.takeQueries(linked.inPlace));
@@ -244,6 +281,97 @@ class ApexTracer {
         else this.evaluate(s.value);
       }
     }
+  }
+
+  /** Goes through the code once more and reports what it does. Call it after `run`. */
+  public report(onEvent: (event: ApexEvent) => void): void {
+    this.onEvent = onEvent;
+    for (const s of this.steps) {
+      this.scope = s.scope;
+      this.at = s.at;
+      if (s.kind === 'set') this.assign(s.target, this.evaluate(s.value));
+      else if (s.kind === 'run' && s.condition) this.condition(s.value, true);
+      else this.evaluate(s.value);
+    }
+    this.onEvent = undefined;
+  }
+
+  private emit(event: ApexEvent extends infer E ? (E extends ApexEvent ? Omit<E, 'at'> : never) : never): void {
+    this.onEvent?.({ ...event, at: this.at } as ApexEvent);
+  }
+
+  /** Reports each part of a condition, and whether it has to be true or false for the code to go in. */
+  private condition(expression: string, wanted: boolean): void {
+    const text = this.withoutTypes(expression).trim();
+    if (!text) return;
+    const parts = splitTop(text, /&&|\|\|/);
+    if (parts.length > 1) return parts.forEach((p) => this.condition(p, wanted));
+    if (/^!(?!=)/.test(text)) return this.condition(text.slice(1), !wanted);
+    if (text.startsWith('(') && endOf(text, 0) === text.length) return this.condition(text.slice(1, -1), wanted);
+    if (splitTop(text, COMPARISON_RE).length > 1) return this.compare(text, wanted);
+    const [checked, type] = splitTop(text, /\binstanceof\b/);
+    if (type !== undefined) return this.emit({ kind: 'test', value: this.evaluate(checked), equal: wanted });
+    const [receiver, method, argument] = this.equalsCall(text) ?? [];
+    if (method) return this.compared(receiver!, argument!, wanted, false);
+    this.emit({ kind: 'test', value: this.evaluate(text), equal: wanted });
+  }
+
+  /** `a.equals(b)` and the like, as its two sides. */
+  private equalsCall(text: string): [string, string, string] | undefined {
+    const m = /\.\s*(equals|equalsIgnoreCase)\s*(?=\()/i.exec(text);
+    if (!m || endOf(text, m.index + m[0].length) !== text.length) return undefined;
+    return [text.slice(0, m.index), m[1], argumentsAt(text, m.index + m[0].length)[0] ?? ''];
+  }
+
+  private compare(text: string, wanted: boolean): void {
+    const [left, right = ''] = splitTop(text, COMPARISON_RE);
+    const operator = new RegExp(COMPARISON_RE.source).exec(text.slice(left.length))?.[0] ?? '';
+    const differs = /^(?:!|<>)/.test(operator);
+    this.compared(left, right, differs ? !wanted : wanted, /^[<>]=?$/.test(operator));
+  }
+
+  private compared(left: string, right: string, equal: boolean, ordered: boolean): void {
+    this.emit({ kind: 'compare', left: this.evaluate(left), right: this.evaluate(right), equal, ordered });
+  }
+
+  /** The filters of a query, each with the value that it compares with. */
+  private filters(soql: string): void {
+    const { object, where } = readSoql(soql.replace(/^\s*select\b/i, ''));
+    const visit = (text: string): void => {
+      const c = text.trim();
+      if (!c) return;
+      const parts = splitTop(c, /\b(?:and|or)\b/);
+      if (parts.length > 1) return parts.forEach(visit);
+      if (c.startsWith('(') && endOf(c, 0) === c.length) return visit(c.slice(1, -1));
+      const inner = /\(\s*(select\b[\s\S]*)\)$/i.exec(c);
+      if (inner) return this.filters(inner[1]);
+      const m = /^(?:(not)\s+)?([\w.]+)\s*(=|!=|<>|[<>]=?|\blike\b|\bnot\s+in\b|\bin\b)\s*([\s\S]+)$/i.exec(c);
+      if (!m) return;
+      const value = m[4].trim().startsWith(':') ? this.evaluate(m[4].trim().slice(1)) : this.evaluate(m[4]);
+      this.emit({ kind: 'filter', object, field: m[2], value, equal: !m[1] && !/^(?:!=|<>|not)/i.test(m[3]) });
+    };
+    visit(where);
+  }
+
+  /** Filters of a query that is put together from strings. What is joined in can end up in any of them. */
+  private dynamicFilters(args: string[]): void {
+    const soql = this.literal(args[0] ?? '', [], { left: MAX_QUERY_PARTS });
+    const names = [...soql.matchAll(/:\s*([A-Za-z_]\w*)/g)].map((m) => this.variable(m[1]));
+    const value = new Value().add(...args.map((a) => asText(this.schema, this.evaluate(a))), ...names);
+    const fields = [...soql.matchAll(/([A-Za-z_][\w.]*)\s*(!?=|\blike\b|\bin\b)\s*(?:\(\s*)?(?::|'?%?\u0001)/gi)];
+    const object = /\bfrom\s+([A-Za-z_]\w*)/i.exec(soql)?.[1] ?? '';
+    if (fields.length === 0) this.emit({ kind: 'filter', object, field: '', value, equal: true });
+    for (const [, field, operator] of fields) this.emit({ kind: 'filter', object, field, value, equal: operator !== '!=' });
+  }
+
+  private isObject(type: string): boolean {
+    return STANDARD_OBJECT_RE.test(type) && !this.constructors.has(type.toLowerCase());
+  }
+
+  /** The one object type of these records, if it is known. */
+  private objectOf(value: Value): string | undefined {
+    const objects = new Set([...value.records.values()].map((r) => r.object));
+    return objects.size === 1 ? [...objects][0] : undefined;
   }
 
   public field(name: string): Value {
@@ -300,6 +428,7 @@ class ApexTracer {
         const value = records.length > 0 ? Value.records(...records) : Value.unread('a query that could not be read');
         out += `query${this.queries.length}_zzq`;
         this.queries.push(value);
+        this.soql.push(query);
         i = end;
       } else {
         out += code[i];
@@ -312,11 +441,12 @@ class ApexTracer {
   private readSteps(code: string): void {
     let method = '';
     let scope = 0;
+    let at = -1;
     const local = (name: string): void => {
       this.locals[scope].add(name.toLowerCase());
     };
-    const step = (s: { kind: 'set'; target: string; value: string } | { kind: 'return'; from: string; value: string } | { kind: 'run'; value: string }): void => {
-      this.steps.push({ ...s, scope });
+    const step = (s: { kind: 'set'; target: string; value: string } | { kind: 'return'; from: string; value: string } | { kind: 'run'; value: string; condition?: boolean }): void => {
+      this.steps.push({ ...s, scope, at });
     };
     /** `a = b = c` gives both the last value. */
     const assignment = (target: string, value: string): void => {
@@ -326,7 +456,10 @@ class ApexTracer {
     const classes: number[] = [];
     /** Directly in a class. Fields that were joined from other classes stand outside any class. */
     const isMember = (depth: number): boolean => (classes.at(-1) ?? -1) === depth - 1;
-    for (const { text, end, depth } of statementsOf(code)) {
+    this.statements = statementsOf(code);
+    for (const { text: written, end, depth } of this.statements) {
+      at += 1;
+      const text = this.everything ? written.replace(/^else\s+(?=if\b)/i, '') : written;
       if (!text) continue;
       while (classes.length > 0 && classes.at(-1)! >= depth) classes.pop();
       if (end === '{' && /\b(?:class|interface|enum)\s+\w+/i.test(text)) classes.push(depth);
@@ -372,7 +505,7 @@ class ApexTracer {
       }
       const inside = /^(?:if|while|for|switch\s+on)\s*(?=\()/i.exec(text);
       if (inside) {
-        step({ kind: 'run', value: text.slice(inside[0].length) });
+        step({ kind: 'run', value: text.slice(inside[0].length), condition: /^(?:if|while)/i.test(text) });
         continue;
       }
       const declared = DECLARED_RE.exec(text);
@@ -380,7 +513,7 @@ class ApexTracer {
         const isField = isMember(depth);
         if (!isField) local(declared[2]);
         const [first, ...more] = splitTop(declared[3].replace(new RegExp(GENERIC, 'g'), ''), /,/);
-        if (VALUE_TYPE_RE.test(declared[1].trim())) step({ kind: 'run', value: declared[3] });
+        if (!this.everything && VALUE_TYPE_RE.test(declared[1].trim())) step({ kind: 'run', value: declared[3] });
         else {
           assignment(declared[2], first);
           for (const m of more) {
@@ -413,6 +546,9 @@ class ApexTracer {
     if (!parts || parts.length === 0) return;
     const last = parts.at(-1)!;
     const [head] = parts;
+    if (this.onEvent && parts.length > 1 && !last.args) {
+      this.emit({ kind: 'write', object: this.objectOf(this.follow(parts.slice(0, -1))), field: last.name, value });
+    }
     if (parts.length === 1) {
       const name = head.name.toLowerCase();
       this.grow(this.variables, this.inScope(name), value);
@@ -439,20 +575,33 @@ class ApexTracer {
   private evaluate(expression: string): Value {
     let text = expression.trim();
     if (!text) return new Value();
-    const picks = splitTop(text.replace(new RegExp(GENERIC, 'g'), ''), /(?<!\?)\?(?![.?])/);
+    if (this.everything) {
+      if (/^(?:true|false)$/i.test(text)) return Value.text({ object: LITERAL, field: text.toLowerCase(), author: 'possible' });
+      const change = CHANGE_RE.exec(text);
+      if (change) {
+        const records = this.evaluate(text.slice(change[0].length));
+        this.emit({ kind: 'dml', verb: change[1].toLowerCase(), records });
+        return new Value();
+      }
+    }
+    const picks = this.split(this.withoutTypes(text), PICK_RE);
     if (picks.length > 1) {
       // The condition only decides which value it is
       this.evaluate(picks[0]);
       const [first, ...rest] = splitTop(picks.slice(1).join('?'), /:/);
       return new Value().add(this.evaluate(first), this.evaluate(rest.join(':')));
     }
-    text = text.replace(new RegExp(GENERIC, 'g'), '');
-    const compared = splitTop(text, /&&|\|\||[=!]==?|<>|[<>]=?|\binstanceof\b/);
+    text = this.withoutTypes(text);
+    const compared = this.split(text, CONDITION_RE);
     if (compared.length > 1 || text.startsWith('!')) {
+      if (this.onEvent) {
+        this.condition(text, true);
+        return new Value();
+      }
       compared.forEach((c) => this.evaluate(c.replace(/^\s*!/, '')));
       return new Value();
     }
-    const joined = splitTop(text, /\?\?|[+\-*/]/);
+    const joined = this.split(text, JOIN_RE);
     if (joined.length > 1) return new Value().add(...joined.map((j) => asText(this.schema, this.evaluate(j))));
     for (let cast = CAST_RE.exec(text); cast; cast = CAST_RE.exec(text)) text = text.slice(cast[0].length);
     const parts = this.parts(text);
@@ -461,8 +610,27 @@ class ApexTracer {
     return new Value().add(...(text.match(/[A-Za-z_]\w*/g) ?? []).map((n) => this.variable(n)));
   }
 
-  /** Splits `a.b(c)[0].d` into its names and calls. A group or a literal comes first as `(...)`. */
+  private split(text: string, separator: RegExp): string[] {
+    const known = this.splits.get(separator) ?? new Map<string, string[]>();
+    this.splits.set(separator, known);
+    const found = known.get(text) ?? splitTop(text, separator);
+    known.set(text, found);
+    return found;
+  }
+
+  private withoutTypes(text: string): string {
+    const found = this.plain.get(text) ?? text.replace(GENERIC_RE, '');
+    this.plain.set(text, found);
+    return found;
+  }
+
   private parts(text: string): Part[] | undefined {
+    if (!this.paths.has(text)) this.paths.set(text, this.readParts(text));
+    return this.paths.get(text);
+  }
+
+  /** Splits `a.b(c)[0].d` into its names and calls. A group or a literal comes first as `(...)`. */
+  private readParts(text: string): Part[] | undefined {
     const out: Part[] = [];
     let i = 0;
     const space = (): void => {
@@ -475,7 +643,7 @@ class ApexTracer {
       i = 1;
       while (i < text.length && text[i] !== "'") i += text[i] === '\\' ? 2 : 1;
       i += 1;
-      out.push({ name: "'", args: [] });
+      out.push({ name: "'", args: [text.slice(1, i - 1)] });
     }
     for (space(); i < text.length; space()) {
       const dot = /^\??\.\s*/.exec(text.slice(i));
@@ -511,15 +679,22 @@ class ApexTracer {
   }
 
   private follow(parts: Part[]): Value {
-    const [head, ...rest] = parts;
+    const [head, ...rest] = this.everything && /^System$/i.test(parts[0].name) && !parts[0].args && parts.length > 1 ? parts.slice(1) : parts;
     let value: Value;
     let label = head.name;
+    if (this.everything && /^UserInfo$/i.test(head.name) && rest[0]?.args) {
+      return Value.text({ object: SIGNED_IN, field: rest[0].name.replace(/^get/i, ''), author: 'possible' });
+    }
     if (head.name === '(') value = this.evaluate(head.args![0]);
-    else if (head.name === "'") value = new Value();
+    else if (head.name === "'") {
+      const text = head.args![0];
+      value = this.everything && /^[\w ./-]{1,40}$/.test(text) ? Value.text({ object: LITERAL, field: text, author: 'possible' }) : new Value();
+    }
     else if (head.name.startsWith('new ')) value = this.construct(head);
     else if (head.args) value = this.call(head.name, head.args, new Value(), label);
     else {
       const query = /^query(\d+)_zzq$/.exec(head.name);
+      if (query && this.onEvent) this.filters(this.soql[Number(query[1])]);
       value = query ? this.queries[Number(query[1])] : this.variable(head.name);
       // `Missing.latestText`: a class that isn't there
       const first = rest[0];
@@ -532,16 +707,22 @@ class ApexTracer {
       if (!part.args) {
         const holder = value;
         const key = part.name.toLowerCase();
-        value = readField(this.schema, holder.records.values(), part.name).add(this.members.get(key), this.ownFields.has(key) ? this.variables.get(key) : undefined, this.properties.has(key) ? this.returned.get(key) : undefined);
+        // An input can have the same name as the field of a record
+        const selected = this.everything && [...holder.records.values()].some((r) => r.fields?.has(key) || r.related.has(key));
+        value = readField(this.schema, holder.records.values(), part.name).add(selected ? undefined : this.members.get(key), this.ownFields.has(key) ? this.variables.get(key) : undefined, this.properties.has(key) ? this.returned.get(key) : undefined);
         holder.unread.forEach((u) => value.unread.add(u));
         return;
       }
       if (DYNAMIC_QUERY_RE.test(path) || /^Search\.query$/i.test(path)) {
+        if (this.onEvent) this.dynamicFilters(part.args);
         value = this.dynamicQuery(part.args[0] ?? '');
         return;
       }
       if (FILL_RE.test(part.name) && i === rest.length - 1) {
         const given = new Value().add(...part.args.map((a) => this.evaluate(a)));
+        const object = this.onEvent && /^put$/i.test(part.name) ? this.objectOf(value) : undefined;
+        const field = object && /^'(\w+)'$/.exec(part.args[0]?.trim() ?? '')?.[1];
+        if (field) this.emit({ kind: 'write', object, field, value: this.evaluate(part.args[1] ?? '') });
         this.fill(parts.slice(0, -1), given);
       }
       value = this.call(part.name, part.args, value, label);
@@ -571,12 +752,20 @@ class ApexTracer {
     const key = type.split('.').at(-1)!.toLowerCase();
     if (this.constructors.has(key)) this.pass(key, args, args.map((a) => this.evaluate(a)));
     const out = new Value();
+    const isObject = this.everything && this.isObject(type);
+    if (isObject) out.add(Value.records({ object: type, related: new Map() }));
     for (const a of args) {
+      const named = isObject ? /^\s*(\w+)\s*=(?![=>])([\s\S]*)$/.exec(a) : null;
       // `new Case(Description = text)`, `new Map<Id, String>{ id => text }`
-      const [first, second] = splitTop(a, /=>|=(?!=)/);
-      out.add(this.evaluate(second ?? first));
+      const [first, second] = this.split(a, PAIR_RE);
+      const value = this.evaluate(named?.[2] ?? second ?? first);
+      if (named) this.emit({ kind: 'write', object: type, field: named[1], value });
+      out.add(value);
     }
-    if (this.unfollowed.has(`new ${type}`.toLowerCase())) out.unread.add(`new ${type}`);
+    if (this.unfollowed.has(`new ${type}`.toLowerCase())) {
+      out.unread.add(`new ${type}`);
+      this.emit({ kind: 'call', name: `new ${type}`, receiver: new Value(), args: args.map((a) => this.evaluate(a)), unread: true });
+    }
     return out;
   }
 
@@ -600,6 +789,13 @@ class ApexTracer {
     const values = args.map((a) => this.evaluate(a));
     if (/^(?:this|super)$/.test(key)) for (const c of this.constructors) this.pass(c, args, values);
     if (this.pass(key, args, values)) return new Value().add(this.returned.get(key));
+    if (this.onEvent) {
+      const change = /^(?:Database|EventBus)\.(insert|update|upsert|delete|merge|undelete)/i.exec(label)?.[1].toLowerCase();
+      if (change) this.emit({ kind: 'dml', verb: change, records: values[0] ?? new Value() });
+      else if (/^Database\.countQuery/i.test(label)) this.dynamicFilters(args);
+      else if (/^equals(?:IgnoreCase)?$/i.test(name)) this.emit({ kind: 'compare', left: receiver, right: values[0] ?? new Value(), equal: true, ordered: false });
+      else this.emit({ kind: 'call', name: label, receiver, args: values, unread: this.unfollowed.has(label.toLowerCase()) });
+    }
     if (FACT_RE.test(name)) return new Value();
     const out = new Value().add(receiver, ...values);
     const unread = this.unfollowed.has(label.toLowerCase());
@@ -708,4 +904,23 @@ export function traceApexText(
       return tracer.result(entry).add(tracer.field(name), parent);
     },
   };
+}
+
+/** What an action's class does with its inputs, in the order of the code. */
+export function traceApexEvents(
+  linked: LinkedApex,
+  schema: ObjectSchema,
+  knowsType: (name: string) => boolean,
+  given: Map<string, Value>
+): { events: ApexEvent[]; statements: Statement[] } {
+  const [, entry = '', open = ''] = /@InvocableMethod\b(?:\s*\((?:'(?:\\.|[^'\\])*'|[^')])*\))?[^;{}(]*?([A-Za-z_]\w*)\s*(\()/i.exec(linked.own) ?? [];
+  const inputs = new Map(given);
+  // Without a request class, the parameter itself is the input
+  const [, received = '', parameter = ''] = (open && new RegExp(String.raw`\b${entry}\s*\(\s*(?:final\s+)?(${TYPE})\s+(${NAME})\s*\)`, 'i').exec(linked.own)) || [];
+  if (/<\s*(?:String|Id|Boolean|Decimal|Integer|Double|Long|Date|Datetime)\s*>/i.test(received)) inputs.set(parameter, new Value().add(...given.values()));
+  const tracer = new ApexTracer(linked, schema, inputs, entry.toLowerCase(), knowsType, true);
+  tracer.run();
+  const events: ApexEvent[] = [];
+  tracer.report((e) => events.push(e));
+  return { events, statements: tracer.statements };
 }

@@ -1,0 +1,361 @@
+/**
+ * Lists what the Apex class or Flow behind an action does with the action's inputs: what it compares,
+ * looks up and writes, and whether a condition lets the change through or stops it.
+ */
+
+import { extractAllTags, extractBlocks, extractFirstTag } from '../auditors/flowAccess.js';
+import { type ApexEvent, LITERAL, type Records, readField, SIGNED_IN, traceApexEvents, Value } from './apexText.js';
+import type { Statement } from './apexScope.js';
+import { ObjectSchema, type TextSource } from './customerText.js';
+import type { TextSources } from './textSources.js';
+
+/** Where a value comes from: a field of a record, or one of the sources below. */
+export interface Origin {
+  object: string;
+  field: string;
+}
+
+/** Sources that aren't records. The field is the input's name, the text, or the detail of the user. */
+export const INPUT = '$input';
+export const PERMISSION = '$permission';
+export { LITERAL, SIGNED_IN };
+
+/** True when the change only happens if the condition holds, false when only if it doesn't. */
+type Allows = boolean | undefined;
+
+export type Fact =
+  | { kind: 'compare'; left: Origin[]; right: Origin[]; equal: boolean; ordered: boolean; allows: Allows }
+  | { kind: 'test'; value: Origin[] }
+  | { kind: 'filter'; object: string; field: string; value: Origin[]; equal: boolean }
+  | { kind: 'call'; name: string; receiver: Origin[]; args: Origin[]; unread: boolean }
+  | { kind: 'write'; object: string; field: string; value: Origin[] }
+  | { kind: 'change'; verb: string; objects: string[] };
+
+export interface ActionFacts {
+  facts: Fact[];
+  /** Record fields that are read. */
+  reads: Origin[];
+  /** Changes are limited by what the running user may edit. */
+  asUser: boolean;
+}
+
+/** Keeps the name of every field, not only of those that hold customer text. */
+class EveryField extends ObjectSchema {
+  public override source(object: string, field: string): TextSource {
+    return { object, field, author: 'possible' };
+  }
+
+  public override textOf(): TextSource[] {
+    return [];
+  }
+}
+
+const schema = new EveryField();
+const MAX_DEPTH = 10;
+const DML_RE = /\b(?:update|upsert|delete|undelete|merge)\s+(?![=.)])\S|\bDatabase\s*\.\s*(?:update|upsert|delete|undelete|merge)\w*\s*\(|\bApproval\s*\.\s*process\s*\(/i;
+const INSERT_RE = /\binsert\s+(?![=.)])\S|\bDatabase\s*\.\s*insert\w*\s*\(/i;
+const AS_USER_RE = /\b(?:insert|update|upsert|delete|merge)\s+as\s+user\b|AccessLevel\s*\.\s*USER_MODE|\bstripInaccessible\s*\(|\.\s*isUpdateable\s*\(/i;
+
+const source = (object: string, field: string): Value => Value.text({ object, field, author: 'possible' });
+
+function origins(value: Value): Origin[] {
+  const out = [...value.text.values()].map(({ object, field }) => ({ object, field }));
+  for (const r of value.records.values()) {
+    out.push({ object: r.object, field: '*' });
+    for (const s of r.fields?.values() ?? []) if (s) out.push({ object: s.object, field: s.field });
+    for (const inner of r.related.values()) out.push(...origins(Value.records(inner)));
+  }
+  return out;
+}
+
+/** Statements inside the block that starts after this one, and the position after it. */
+function bodyOf(statements: Statement[], at: number): { body: Statement[]; next: number } {
+  let next = at + 1;
+  while (next < statements.length && statements[next].depth > statements[at].depth) next += 1;
+  return { body: statements.slice(at + 1, next), next };
+}
+
+/** Says for each `if` whether the change happens inside it, or only when its condition is false. */
+function gatesOf(statements: Statement[], events: ApexEvent[]): (at: number) => { gates: boolean; allows: Allows } {
+  const updates = events.some((e) => e.kind === 'dml' && e.verb !== 'insert') || statements.some((s) => DML_RE.test(s.text));
+  const changes = updates ? DML_RE : INSERT_RE;
+  const written = new Set(events.flatMap((e) => (e.kind === 'write' && /__c$|^status$|^stagename$/i.test(e.field) && e.object ? [e.at] : [])));
+  const methods = new Map<string, { from: number; to: number }>();
+  statements.forEach((s, at) => {
+    const name = s.end === '{' && !/^(?:if|for|while|else|try|catch|do|switch|return|new)\b/i.test(s.text) ? /([A-Za-z_]\w*)\s*\([^()]*\)\s*$/.exec(s.text)?.[1] : undefined;
+    if (name) methods.set(name.toLowerCase(), { from: at + 1, to: bodyOf(statements, at).next });
+  });
+  const acting = new Set(statements.flatMap((s, at) => (changes.test(s.text) || written.has(at) ? [at] : [])));
+  for (let before = -1; before !== acting.size; ) {
+    before = acting.size;
+    const names = [...methods].flatMap(([name, { from, to }]) => ([...acting].some((a) => a >= from && a < to) ? [name] : []));
+    if (names.length === 0) break;
+    const calls = new RegExp(String.raw`(?<!new\s)\b(?:${names.join('|')})\s*\(`, 'i');
+    statements.forEach((s, at) => {
+      if (calls.test(s.text) && !methods.has((/([A-Za-z_]\w*)\s*\([^()]*\)\s*$/.exec(s.end === '{' ? s.text : '')?.[1] ?? '').toLowerCase())) acting.add(at);
+    });
+  }
+  const acts = (from: number, to: number): boolean => [...acting].some((a) => a >= from && a < to);
+  const known = new Map<number, { gates: boolean; allows: Allows }>();
+  const read = (at: number): { gates: boolean; allows: Allows } => {
+    if (!/^(?:else\s+)?(?:if|while)\b/i.test(statements[at]?.text ?? '')) return { gates: true, allows: undefined };
+    const { body, next } = bodyOf(statements, at);
+    const leaves = /^(?:throw|return|continue|break)\b/i.test(body.filter((s) => s.text).at(-1)?.text ?? '') || body.some((s) => /\.\s*addError\s*\(/i.test(s.text));
+    const inside = acts(at + 1, next);
+    if (inside && !leaves) return { gates: true, allows: true };
+    // `if (fine) { change; return; }` with a refusal after it
+    if (inside) return { gates: true, allows: !acts(next, statements.length) || body.some((s) => DML_RE.test(s.text)) };
+    if (leaves) return { gates: true, allows: false };
+    let end = next;
+    while (/^else\b/i.test(statements[end]?.text ?? '') || (statements[end] && statements[end].depth === statements[at].depth && !statements[end].text && statements[end].end === '{')) end = bodyOf(statements, end).next;
+    if (acts(next, end)) return { gates: true, allows: false };
+    // Setting a variable can decide something later. Setting only a message can't.
+    return { gates: body.some((s) => /^(?:[A-Za-z_][\w.<>]*\s+)?[A-Za-z_]\w*\s*[+]?=(?!=)|\.\s*add\w*\s*\(/.test(s.text)), allows: undefined };
+  };
+  return (at) => {
+    const found = known.get(at) ?? read(at);
+    known.set(at, found);
+    return found;
+  };
+}
+
+/** Combines the facts of an action with those of the classes and Flows it calls. */
+export class ActionFactReader {
+  private readonly known = new Map<string, ActionFacts | undefined>();
+
+  public constructor(private readonly sources: TextSources) {}
+
+  /** Undefined when the code isn't in the project. */
+  public of(type: string, target: string, inputs: string[]): ActionFacts | undefined {
+    const name = target.split('?')[0];
+    const key = `${type}:${name}:${inputs.join()}`.toLowerCase();
+    if (!this.known.has(key)) this.known.set(key, this.read(type, name, new Map(inputs.map((i) => [i, source(INPUT, i)])), []));
+    return this.known.get(key);
+  }
+
+  private read(type: string, name: string, given: Map<string, Value>, callers: string[]): ActionFacts | undefined {
+    const key = `${type}:${name}`.toLowerCase();
+    if (callers.includes(key) || callers.length > MAX_DEPTH) return { facts: [], reads: [], asUser: true };
+    if (/^apex$/i.test(type)) return this.apex(name, given);
+    if (/^flow$/i.test(type)) return this.flow(name, given, [...callers, key]);
+    return undefined;
+  }
+
+  private apex(name: string, given: Map<string, Value>): ActionFacts | undefined {
+    const linked = this.sources.linkedApex(name);
+    if (!linked) return undefined;
+    const { events, statements } = traceApexEvents(linked, schema, (n) => this.sources.knowsType(n), given);
+    const gate = gatesOf(statements, events);
+    const facts = events.flatMap((e): Fact[] => {
+      switch (e.kind) {
+        case 'compare': {
+          const { gates, allows } = gate(e.at);
+          return gates ? [{ kind: 'compare', left: origins(e.left), right: origins(e.right), equal: e.equal, ordered: e.ordered, allows }] : [];
+        }
+        case 'test':
+          return gate(e.at).gates ? [{ kind: 'test', value: origins(e.value) }] : [];
+        case 'filter':
+          return [{ kind: 'filter', object: e.object, field: e.field, value: origins(e.value), equal: e.equal }];
+        case 'call':
+          return [{ kind: 'call', name: e.name, receiver: origins(e.receiver), args: e.args.flatMap(origins), unread: e.unread }];
+        case 'write':
+          return [{ kind: 'write', object: e.object ?? '', field: e.field, value: origins(e.value) }];
+        default:
+          return [{ kind: 'change', verb: e.verb, objects: [...new Set([...e.records.records.values()].map((r) => r.object))] }];
+      }
+    });
+    const reads = [...linked.code.matchAll(/\bselect\b([\s\S]*?)\bfrom\s+([A-Za-z_]\w*)/gi)].flatMap(([, fields, object]) =>
+      fields.split(',').map((f) => ({ object, field: f.trim() }))
+    );
+    return { facts, reads, asUser: AS_USER_RE.test(linked.code) };
+  }
+
+  private flow(name: string, given: Map<string, Value>, callers: string[]): ActionFacts | undefined {
+    const xml = this.sources.files.flows.get(name.toLowerCase());
+    if (xml === undefined) return undefined;
+    const reader = new FlowReader(xml, given);
+    const mode = extractFirstTag(xml, 'runInMode') ?? 'DefaultMode';
+    const out: ActionFacts = { facts: reader.facts(), reads: reader.reads, asUser: /^DefaultMode$/i.test(mode) };
+    for (const { type, target, inputs } of reader.calls) {
+      const inner = this.read(type, target, inputs, callers);
+      if (inner) {
+        out.facts.push(...inner.facts);
+        out.reads.push(...inner.reads);
+        if (inner.facts.some((f) => f.kind === 'change')) out.asUser &&= inner.asUser;
+      } else if (!/^(?:email\w*|chatterPost|customNotificationAction|submit)$/i.test(type)) {
+        out.facts.push({ kind: 'call', name: target || type, receiver: [], args: [...inputs.values()].flatMap(origins), unread: true });
+      }
+    }
+    return out;
+  }
+}
+
+const unescape = (text: string): string =>
+  text.replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+/** Parts of a formula that only ask whether something is filled in, or how long it is. */
+const FILLED_RE = /\b(?:ISBLANK|ISNULL|LEN|BEGINS|ISNUMBER)\s*\((?:[^()]|\([^()]*\))*\)/gi;
+
+class FlowReader {
+  public readonly calls: Array<{ type: string; target: string; inputs: Map<string, Value> }> = [];
+  public readonly reads: Origin[] = [];
+  private readonly values = new Map<string, Value>();
+  private readonly types = new Map<string, string>();
+  private size = 0;
+
+  public constructor(private readonly xml: string, given: Map<string, Value>) {
+    for (const b of this.blocks('variables')) {
+      const object = extractFirstTag(b, 'objectType');
+      if (object) this.types.set(this.name(b).toLowerCase(), object);
+    }
+    for (const b of this.blocks('recordLookups')) this.types.set(this.name(b).toLowerCase(), extractFirstTag(b, 'object') ?? '');
+    given.forEach((value, name) => this.give(name, value));
+    for (let before = -1; before !== this.size; ) {
+      before = this.size;
+      this.spread();
+    }
+  }
+
+  private blocks(tag: string, xml = this.xml): string[] {
+    return extractBlocks(xml, tag);
+  }
+
+  private name(block: string): string {
+    return extractFirstTag(block, 'name') ?? '';
+  }
+
+  private give(reference: string, value: Value): void {
+    const key = reference.toLowerCase();
+    const known = this.values.get(key) ?? new Value();
+    const before = known.size;
+    this.values.set(key, known.add(value));
+    this.size += known.size - before;
+  }
+
+  private get(reference: string): Value {
+    const names = reference.trim().split('.');
+    const [first, second = ''] = names;
+    if (/^\$User$/i.test(first)) return source(SIGNED_IN, names.slice(1).join('.'));
+    if (/^\$(?:Permission|Profile|UserRole)$/i.test(first)) return source(PERMISSION, second);
+    if (names.length === 1) return new Value().add(this.values.get(first.toLowerCase()));
+    let value = new Value().add(this.values.get(first.toLowerCase()));
+    for (const n of names.slice(1)) value = readField(schema, value.records.values(), n);
+    return value.add(this.values.get(names.join('.').toLowerCase()));
+  }
+
+  private merged(text: string): Value {
+    return new Value().add(...[...unescape(text).replace(FILLED_RE, '').matchAll(/\{!\s*([^}]+?)\s*\}/g)].map((m) => this.get(m[1])));
+  }
+
+  private valueIn(block: string): Value {
+    const texts = extractAllTags(block, 'stringValue');
+    return new Value().add(
+      ...extractAllTags(block, 'elementReference').map((r) => this.get(r)),
+      ...texts.map((t) => this.merged(t)),
+      ...[...texts.filter((t) => !t.includes('{!')), ...extractAllTags(block, 'booleanValue')].map((t) => source(LITERAL, t))
+    );
+  }
+
+  private spread(): void {
+    for (const b of this.blocks('recordLookups')) {
+      const object = extractFirstTag(b, 'object') ?? '';
+      const record: Records = { object, related: new Map() };
+      for (const to of [this.name(b), extractFirstTag(b, 'outputReference')]) if (to) this.give(to, Value.records(record));
+      for (const a of this.blocks('outputAssignments', b)) this.give(extractFirstTag(a, 'assignToReference') ?? '', source(object, extractFirstTag(a, 'field') ?? ''));
+    }
+    for (const b of this.blocks('assignmentItems')) this.give(extractFirstTag(b, 'assignToReference') ?? '', this.valueIn(extractBlocks(b, 'value')[0] ?? ''));
+    for (const b of this.blocks('loops')) {
+      const items = this.get(extractFirstTag(b, 'collectionReference') ?? '');
+      for (const to of [this.name(b), extractFirstTag(b, 'assignNextValueToReference')]) if (to) this.give(to, items);
+    }
+    for (const b of this.blocks('collectionProcessors')) this.give(this.name(b), this.get(extractFirstTag(b, 'collectionReference') ?? ''));
+    for (const b of this.blocks('formulas')) {
+      const expression = extractFirstTag(b, 'expression') ?? '';
+      this.give(this.name(b), this.merged(expression));
+      for (const [, text] of unescape(expression).matchAll(/"([\w ./-]{1,40})"/g)) this.give(this.name(b), source(LITERAL, text));
+    }
+    for (const b of this.blocks('textTemplates')) this.give(this.name(b), this.merged(extractFirstTag(b, 'text') ?? ''));
+  }
+
+  /** Whether a change can follow, going on from a step. */
+  private acts(from: Array<string | undefined>): boolean {
+    const steps = new Map<string, { block: string; changes: boolean }>();
+    for (const tag of ['assignments', 'decisions', 'loops', 'recordLookups', 'recordCreates', 'recordUpdates', 'recordDeletes', 'actionCalls', 'subflows', 'collectionProcessors', 'transforms', 'customErrors']) {
+      for (const block of this.blocks(tag)) {
+        const mail = tag === 'actionCalls' && !/^(?:apex|flow)$/i.test(extractFirstTag(block, 'actionType') ?? '');
+        steps.set(this.name(block), { block, changes: /^(?:recordCreates|recordUpdates|recordDeletes|subflows)$/.test(tag) || (tag === 'actionCalls' && !mail) });
+      }
+    }
+    const queue = from.flatMap((f) => f ?? []);
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+      const next = queue.pop()!;
+      const step = steps.get(next);
+      if (!step || seen.has(next)) continue;
+      if (step.changes) return true;
+      seen.add(next);
+      queue.push(...extractAllTags(step.block, 'targetReference'));
+    }
+    return false;
+  }
+
+  public facts(): Fact[] {
+    const out: Fact[] = [];
+    const objectOf = (b: string): string => extractFirstTag(b, 'object') ?? this.types.get((extractFirstTag(b, 'inputReference') ?? '').toLowerCase()) ?? '';
+    for (const tag of ['recordLookups', 'recordUpdates', 'recordDeletes']) {
+      for (const b of this.blocks(tag)) {
+        const object = objectOf(b);
+        if (tag === 'recordLookups') {
+          const named = [...extractAllTags(b, 'queriedFields'), ...this.blocks('outputAssignments', b).flatMap((a) => extractAllTags(a, 'field'))];
+          const used = [...this.xml.matchAll(new RegExp(String.raw`\b${this.name(b)}\.(\w+)`, 'g'))].map((m) => m[1]);
+          this.reads.push(...[...named, ...used, '*'].map((field) => ({ object, field })));
+        }
+        for (const f of this.blocks('filters', b)) {
+          out.push({ kind: 'filter', object, field: extractFirstTag(f, 'field') ?? '', value: origins(this.valueIn(f)), equal: !/^Not/i.test(extractFirstTag(f, 'operator') ?? '') });
+        }
+      }
+    }
+    for (const decision of this.blocks('decisions')) {
+      const rules = this.blocks('rules', decision);
+      const targets = rules.map((r) => extractFirstTag(extractBlocks(r, 'connector')[0] ?? '', 'targetReference'));
+      const fallback = extractFirstTag(extractBlocks(decision, 'defaultConnector')[0] ?? '', 'targetReference');
+      rules.forEach((rule, i) => {
+        const yes = this.acts([targets[i]]);
+        const otherwise = this.acts([fallback, ...targets.filter((_, n) => n !== i)]);
+        // The change happens either way, so the condition protects nothing
+        if (yes === otherwise) return;
+        for (const c of this.blocks('conditions', rule)) {
+          const left = origins(this.get(extractFirstTag(c, 'leftValueReference') ?? ''));
+          const operator = extractFirstTag(c, 'operator') ?? '';
+          const right = extractBlocks(c, 'rightValue')[0] ?? '';
+          if (/^(?:IsNull|IsBlank|IsEmpty|WasSet|WasSelected|WasVisited)$/i.test(operator) || /<booleanValue>/.test(right)) out.push({ kind: 'test', value: left });
+          else out.push({ kind: 'compare', left, right: origins(this.valueIn(right)), equal: !/^Not/i.test(operator), ordered: /Than/i.test(operator), allows: yes });
+        }
+      });
+    }
+    for (const b of this.blocks('formulas')) {
+      const side = String.raw`(\{![^}]+\}|"[^"]*"|\$?[\w.]+)`;
+      for (const [, left, operator, right] of unescape(extractFirstTag(b, 'expression') ?? '').matchAll(new RegExp(String.raw`${side}\s*(==?|!=|<>)\s*${side}`, 'g'))) {
+        const read = (t: string): Origin[] => (t.startsWith('"') ? [{ object: LITERAL, field: t.slice(1, -1) }] : origins(this.merged(t)));
+        out.push({ kind: 'compare', left: read(left), right: read(right), equal: operator.startsWith('='), ordered: false, allows: undefined });
+      }
+    }
+    for (const [tag, verb] of [['recordCreates', 'insert'], ['recordUpdates', 'update'], ['recordDeletes', 'delete']]) {
+      for (const b of this.blocks(tag)) {
+        const object = objectOf(b);
+        out.push({ kind: 'change', verb, objects: object ? [object] : [] });
+        for (const a of this.blocks('inputAssignments', b)) out.push({ kind: 'write', object, field: extractFirstTag(a, 'field') ?? '', value: origins(this.valueIn(a)) });
+      }
+    }
+    for (const b of this.blocks('assignmentItems')) {
+      const [base, field] = (extractFirstTag(b, 'assignToReference') ?? '').split('.');
+      const object = this.types.get(base.toLowerCase());
+      if (field && object) out.push({ kind: 'write', object, field, value: origins(this.valueIn(extractBlocks(b, 'value')[0] ?? '')) });
+    }
+    for (const b of [...this.blocks('actionCalls'), ...this.blocks('subflows')]) {
+      const given = [...this.blocks('inputAssignments', b), ...this.blocks('inputParameters', b)].map((a) => [this.name(a), this.valueIn(a)] as const);
+      const subflow = extractFirstTag(b, 'flowName');
+      this.calls.push({ type: subflow ? 'flow' : (extractFirstTag(b, 'actionType') ?? ''), target: subflow ?? extractFirstTag(b, 'actionName') ?? '', inputs: new Map(given) });
+    }
+    return out;
+  }
+}
