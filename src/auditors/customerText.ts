@@ -355,11 +355,17 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
       const variable = /^@variables\.(\w+)$/.exec(source.trim())?.[1];
       return variable ? program.variables[variable]?.kind === 'fixed' : /^(?:"[^"]*"|'[^']*'|-?\d+(?:\.\d+)?|true|false|none)$/i.test(source.trim());
     };
+    /** Filled by what someone says. A variable that an action fills can hold something the chat never showed. */
+    const typed = (source: string): boolean => {
+      const variable = /@variables\.(\w+)/.exec(source)?.[1];
+      return !variable || program.effects.every((e) => e.var !== variable || !e.value.includes('@'));
+    };
     const details = contacts.of(
       {
         action,
         chosenInChat: inputs.some((e) => e.trusted !== true && !fixed(e.source)),
         trustedInputs: inputs.filter((e) => e.trusted === true).map((e) => e.arg),
+        typedInputs: inputs.filter((e) => e.trusted !== true && typed(e.source)).map((e) => e.arg),
         openQueries: inputs[0]?.openQueries,
       },
       (results) => seenIn(use, action, results).flatMap((s) => s.values)
@@ -392,7 +398,8 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
         const readsOnlyOwn = edgesOf(use).some((e) => e.trustedInputControlsSelection || e.limitedToSignedInUser);
         const { found, unread } = harmFinder.of(action, readsOnlyOwn, employeeAgent);
         const harms = found.length > 0 ? found : contactHarm(use, action);
-        if (harms.length === 0 && unread) unknown.set(action, unread);
+        // The part that could not be read might do more than look someone up
+        if (found.length === 0 && unread) unknown.set(action, unread);
         return harms.length > 0 ? [{ use, action, harms, confirmed }] : [];
       });
     for (const [action, label] of unknown) {

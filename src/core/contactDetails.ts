@@ -6,22 +6,25 @@
  */
 
 import { extractAllTags, extractBlocks, extractFirstTag } from '../auditors/flowAccess.js';
+import { ActionFactReader, INPUT } from './actionFacts.js';
 import type { ProgramAction } from './agentProgram.js';
-import type { OpenQuery } from './apexScope.js';
+import { type OpenQuery, splitTop } from './apexScope.js';
 import { asText, readSelect, Value } from './apexText.js';
 import { ObjectSchema, type TextSource } from './customerText.js';
 import { TextSources } from './textSources.js';
 import { words } from './verifiedIdentity.js';
 
-const DETAIL_RE = /\b(?:email(?: address)?|(?:phone|mobile|cell|telephone|fax)(?: (?:number|no))?|(?:address|street)(?: line)?(?: \d)?)$/;
+const DETAIL_RE = /\b(?:email(?: address)?|(?:phone|mobile|cell|telephone|fax)(?: (?:number|no))?|(?:address|street)(?: line)?)$/;
+/** What tells several of them apart, as in Email_2__c and Phone_Home__c. */
+const WHICH_RE = / ?\d+\b|(?: (?:primary|secondary|alternate|alternative|other|home|work|personal))+$/g;
 /** An address that isn't where a person lives or gets messages, or a field that only says something about one. */
 const NOT_DETAIL_RE = /^(?:is|has|do not)\b|\b(?:ip|mac|web|website|site|url|support|office|store|branch|company)\b/;
 const PERSON_WORDS = new Set([
   'contact', 'customer', 'client', 'guest', 'patient', 'member', 'tenant', 'subscriber', 'passenger', 'traveler', 'traveller', 'student', 'donor',
   'applicant', 'claimant', 'shopper', 'buyer', 'visitor', 'person', 'people', 'individual', 'lead',
 ]);
-/** Places and teams that serve people, as in Contact_Center__c. */
-const PLACE_WORDS = new Set(['center', 'centre', 'service', 'support', 'store', 'office', 'site', 'team', 'desk', 'branch', 'portal', 'location', 'facility', 'clinic', 'hotel']);
+/** Places, teams and other things with a person word in their name, as in Contact_Center__c and Lead_Time__c. */
+const PLACE_WORDS = new Set(['center', 'centre', 'service', 'support', 'store', 'office', 'site', 'team', 'desk', 'branch', 'portal', 'location', 'facility', 'clinic', 'hotel', 'plan', 'program', 'time']);
 /** Accounts can be people. `Who` is the person of a task or event. */
 const PERSON_OBJECT_RE = /^(?:Account|Who|\w*[a-z]Account|ContactPoint(?:Email|Phone|Address))$/;
 const STANDARD_DETAILS: Record<string, string[]> = {
@@ -34,8 +37,12 @@ const OTHER_TYPE_RE = /^(?:checkbox|date|datetime|time|number|currency|percent|p
 
 const hasAny = (name: string[], set: Set<string>): boolean => name.some((w) => set.has(w) || set.has(w.replace(/s$/, '')));
 const namesPerson = (name: string[]): boolean => hasAny(name, PERSON_WORDS) && !hasAny(name, PLACE_WORDS);
-const wordsOf = (name: string): string[] => words(name.replace(/__\w+$/, ''));
-const namesDetail = (name: string[]): boolean => DETAIL_RE.test(name.join(' ')) && !NOT_DETAIL_RE.test(name.join(' '));
+/** Words of an API name, without the prefix of a package and the suffix: `npe01__HomeEmail__c` is a home email. */
+const wordsOf = (name: string): string[] => words(name.replace(/__[a-z]{1,3}$/i, '').split('__').at(-1)!);
+const namesDetail = (name: string[]): boolean => {
+  const text = name.join(' ').replace(WHICH_RE, '');
+  return DETAIL_RE.test(text) && !NOT_DETAIL_RE.test(text);
+};
 const keyOf = (s: TextSource): string => `${s.object}.${s.field}`.toLowerCase();
 
 /** Knows which fields are a person's contact details, where the project's own schema knows who writes them. */
@@ -76,6 +83,8 @@ export interface LookupCall {
   chosenInChat: boolean;
   /** Inputs that hold the ID of the verified customer. */
   trustedInputs: string[];
+  /** Inputs that hold what someone said in the chat. */
+  typedInputs: string[];
   /** Queries in its Apex class that are not limited to that customer. Undefined when it is not a class in the project. */
   openQueries?: OpenQuery[];
 }
@@ -83,10 +92,12 @@ export interface LookupCall {
 export class ContactLookups {
   private readonly schema: ContactSchema;
   private readonly contacts: TextSources;
+  private readonly facts: ActionFactReader;
 
   public constructor(sources: TextSources) {
     this.schema = new ContactSchema(sources.files.schema);
     this.contacts = new TextSources({ ...sources.files, schema: this.schema });
+    this.facts = new ActionFactReader(sources);
   }
 
   /**
@@ -102,7 +113,7 @@ export class ContactLookups {
     const target = action.target.split('?')[0];
     const flow = type === 'flow' ? this.contacts.files.flows.get(target.toLowerCase()) : undefined;
     let open = returned;
-    if (openQueries) open = this.openInApex(returned, openQueries, chosenInChat);
+    if (openQueries) open = this.openInApex(returned, openQueries, call);
     else if (flow !== undefined) open = this.openInFlow(returned, flow, call);
     else if (!chosenInChat) open = [];
     if (open.length > 0) return [...new Set(open.map((s) => `${s.object}.${s.field}`))];
@@ -110,23 +121,32 @@ export class ContactLookups {
     return returned.length === 0 && values.unread.size > 0 && chosenInChat ? namedDetails(action) : [];
   }
 
-  private openInApex(returned: TextSource[], queries: OpenQuery[], chosenInChat: boolean): TextSource[] {
+  /** The query finds a person by this very detail, and the value comes straight from the chat. */
+  private alreadyKnown(q: OpenQuery, s: TextSource, { action, typedInputs }: LookupCall): boolean {
+    const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+    if (!same(s.object, q.object) || splitTop(q.where, /\bor\b/).length > 1) return false;
+    const match = new RegExp(String.raw`^\s*${s.field}\s*(?:=|\bin\b)\s*:`, 'i');
+    if (!splitTop(q.where, /\band\b/).some((c) => match.test(c))) return false;
+    const filters = (this.facts.of('apex', action.target.split('?')[0], typedInputs)?.facts ?? []).flatMap((f) => (f.kind === 'filter' && same(f.object, s.object) && same(f.field, s.field) ? [f.value] : []));
+    return filters.length > 0 && filters.every((value) => value.length > 0 && value.every((o) => o.object === INPUT));
+  }
+
+  private openInApex(returned: TextSource[], queries: OpenQuery[], call: LookupCall): TextSource[] {
     const open = new Set<string>();
     for (const q of queries) {
-      if (!chosenInChat && q.filtered) continue;
+      if (!call.chosenInChat && q.filtered) continue;
       const records = q.object ? readSelect(this.schema, `${q.selected} FROM ${q.object}`) : undefined;
       // A search, or a query built at run time, can return any of them
       if (!records) return returned;
       for (const s of asText(this.schema, Value.records(records)).text.values()) {
         // Finding someone by email and giving that email back tells nothing new
-        const known = new RegExp(String.raw`(?<![\w.])${s.field}\s*=\s*:`, 'i').test(q.where) && !/\bor\b/i.test(q.where);
-        if (!known) open.add(keyOf(s));
+        if (!this.alreadyKnown(q, s, call)) open.add(keyOf(s));
       }
     }
     return returned.filter((s) => open.has(keyOf(s)));
   }
 
-  private openInFlow(returned: TextSource[], xml: string, { chosenInChat, trustedInputs }: LookupCall): TextSource[] {
+  private openInFlow(returned: TextSource[], xml: string, { chosenInChat, trustedInputs, typedInputs }: LookupCall): TextSource[] {
     if (returned.length === 0) return [];
     // What other Flows and classes do with the customer's ID is not followed
     const callsOthers = /<subflows>|<actionType>(?:apex|flow)<\/actionType>/i.test(xml);
@@ -164,7 +184,8 @@ export class ContactLookups {
       }
     }
     const open = lookups.filter((l) => !own.has(l) && (chosenInChat || l.filters.length === 0));
-    const known = (l: (typeof lookups)[number], s: TextSource): boolean => !l.any && l.filters.some((f) => f.field === s.field.toLowerCase() && f.reference !== undefined);
+    const typed = new Set(typedInputs.map((t) => t.toLowerCase()).filter((t) => !assigned.has(t)));
+    const known = (l: (typeof lookups)[number], s: TextSource): boolean => !l.any && l.filters.some((f) => f.field === s.field.toLowerCase() && typed.has(f.reference ?? ''));
     return returned.filter((s) => {
       const from = lookups.filter((l) => l.details.has(keyOf(s)));
       // Reached through a relationship, so it can come from any of them

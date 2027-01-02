@@ -660,7 +660,7 @@ The finding is high, or medium in any of these cases:
 **Contact details.** Many ordinary service agents look up contacts, so these lookups never make a finding high. They count when the action returns the details to the model, from contacts, leads, accounts, the contact fields of a case, and custom objects or fields named after a person, such as `Guest__c` or `Customer_Email__c`. They don't count when:
 
 - The lookup is limited to the verified customer's own record, through a linked or verified ID.
-- It only gives back the email or phone that it was searched by.
+- It only gives back the email or phone that it was searched by, and that value comes from the chat.
 - The action is an identity check, or sets `require_user_confirmation: True`.
 - The agent is an employee agent, where the employee's own access applies.
 
@@ -668,7 +668,7 @@ If the action's code can't be read, its name and output names decide. Details th
 
 If the source of an output can't be read, and the topic has a harmful action, the audit lists a coverage gap. Examples are a class, Flow or template that isn't in the project, a query built at run time, a managed package, a `ConnectApi` call, or a response from another system. A gap is also listed when a topic has customer text and an action that can't be read, such as an external service or MCP tool whose name doesn't say what it does.
 
-The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, delivery addresses on orders, addresses in emails, or instructions that a customer types in the chat.
+The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, delivery addresses on orders, addresses in emails, the email of a portal user, or instructions that a customer types in the chat.
 
 #### `APR` and `IDV`: weak approval and identity checks
 

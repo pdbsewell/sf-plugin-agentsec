@@ -86,6 +86,29 @@ describe('Contact details of anyone, next to customer text (#97)', () => {
   expectLookup('missing class whose names say so', 'medium', { name: 'get_contact', outputs: ['email: string'] }, {});
   expectLookup('hidden output shown through a variable', 'medium', { outputs: ['result: string|filter_from_agent: True'], set: ['@variables.kept = @outputs.result'] }, byId('Email', 'c.Email'), (a) => a.replace('instructions: |\n            Help the person with their request.', 'instructions: ->\n            | Reply to {!@variables.kept}.'));
 
+  // From the review of the first version
+  const ORDER = 'Order x = [SELECT Buyer_Login__c FROM Order WHERE OrderNumber = :r.recordId];';
+  expectLookup('found by an email that an order gave', 'medium', {}, details(`${ORDER} String e = x.Buyer_Login__c; Contact c = [SELECT Email FROM Contact WHERE Email = :e]; o.result = c.Email;`));
+  expectLookup('found by an email that a Flow read from an order', 'medium', FLOW, flow('Details', lookup(equals('OrderNumber', 'recordId'), ['Buyer_Login__c'], 'Order', 'Get_Order') + lookup(equals('Email', 'Get_Order.Buyer_Login__c'), ['Email']) + output('Get_It.Email')));
+  expectLookup('colleagues of someone found by email', 'medium', {}, details('List<String> all = new List<String>(); for (Contact c : [SELECT Email FROM Contact WHERE AccountId IN (SELECT AccountId FROM Contact WHERE Email = :r.recordId)]) all.add(c.Email); o.result = String.join(all, \',\');'));
+  expectLookup('found by an email that an earlier action kept from the model', 'medium', { bind: ['recordId = @variables.kept'] }, details('Contact c = [SELECT Email FROM Contact WHERE Email = :r.recordId]; o.result = c.Email;'), (a) => a.replace(/^( +)(get_case: @actions\.get_case\n +with [^\n]+\n)/m, '$1$2$1    set @variables.kept = @outputs.summary\n'));
+  for (const [object, name] of [['Contact', 'npe01__HomeEmail__c'], ['hosp__Guest__c', 'hosp__Mobile_Phone__c'], ['Account', 'Home_Email__pc'], ['Patient__c', 'Email_1__c'], ['Contact', 'Email2__c'], ['Contact', 'Phone_2__c'], ['Contact', 'Email_Secondary__c']]) {
+    expectLookup(`${object}.${name}`, 'medium', {}, byId(name, `c.${name}`, object));
+  }
+  expectLookup('email in a set made from the chat', 'none', {}, details('Set<String> e = new Set<String>{ r.recordId.trim() }; Contact c = [SELECT Name, Email FROM Contact WHERE Email IN :e]; o.result = c.Email;'));
+  expectLookup('phone typed into a Flow', 'none', FLOW, flow('Details', lookup(equals('Phone', 'recordId'), ['Phone']) + output('Get_It.Phone')));
+  expectLookup('carrier phone on a lead time', 'none', {}, byId('Carrier_Phone__c', 'c.Carrier_Phone__c', 'Lead_Time__c'));
+
+  it('keeps the coverage gap of a lookup that also runs something unreadable', () => {
+    const missing = '<actionCalls><name>E</name><actionName>Gone</actionName><actionType>apex</actionType></actionCalls>';
+    const inFlow = audit([READ_CASE, { name: 'get_details', target: 'flow://Details', outputs: ['result: string'] }], flow('Details', lookup(equals('Id', 'recordId'), ['Email']) + output('Get_It.Email') + missing));
+    const outside = audit([READ_CASE, { name: 'customer_tool', target: 'mcpTool://crm.op17', outputs: ['phone: string'] }], {});
+    for (const r of [inFlow, outside]) {
+      assert.deepEqual(severities(r), ['medium']);
+      assert.ok(r.gaps.some((g) => /could not be read/.test(g.reason)), JSON.stringify(r.gaps));
+    }
+  });
+
   expectLookup('own record by the linked ID', 'none', { bind: LINKED }, byId('Email, Phone', 'c.Email + c.Phone'));
   expectLookup('own record in a Flow', 'none', { ...FLOW, bind: LINKED }, flow('Details', lookup(equals('Id', 'recordId'), ['Email']) + output('Get_It.Email')));
   expectLookup('own record in a Flow that also takes an order number', 'none', { ...FLOW, bind: LINKED }, flow('Details', OTHER_INPUT + lookup(equals('Id', 'recordId'), ['Email']) + lookup(equals('OrderNumber', 'orderNumber'), ['Status'], 'Order', 'Get_Order') + output('Get_It.Email')), withOrder);
