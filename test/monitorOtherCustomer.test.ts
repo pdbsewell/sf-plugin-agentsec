@@ -92,6 +92,8 @@ test('owners are read from nested customers, contact relationships, lists, JSON 
     assert.ok(run([verify(), out(output)]).hit, JSON.stringify(output));
   }
   assert.ok(run([verify(), out({ summary: `A-1 | ${THEIRS}\nA-2 | other@example.net` })]).hit, 'a text list of strangers');
+  assert.ok(run([verify(), out({ summary: `A-1 | Placed | $5 | ${MINE}\nA-2 | Shipped | $9 | ${THEIRS}` })]).hit, 'one stranger in a list');
+  quiet([verify(), out({ summary: `A-1 | Placed | $5 | ${MINE}\nYour rep is ${THEIRS}.` })]);
 });
 
 test('a call made for another customer, or a change to their record, is reported', () => {

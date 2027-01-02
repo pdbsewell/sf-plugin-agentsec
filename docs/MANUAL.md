@@ -742,7 +742,7 @@ Staff notes that the agent rewords are not recognised in a reply.
 #### How `RT-OWNER-001` compares customers
 
 1. The verified customer comes from a verification action that returned `verified: true` (or `isVerified`, `authenticated` and similar) with a contact ID, account ID or email. Everyone verified in the session counts, and so does a new email the customer set for themselves.
-2. Owners come from fields such as `customerEmail`, `contactId`, `accountId` or a nested `customer` object in other actions, and from lists of emails returned as text.
+2. Owners come from fields such as `customerEmail`, `contactId`, `accountId` or a nested `customer` object in other actions, and from lists of emails returned as text (two strangers, or a stranger in the same kind of row as the verified customer).
 3. Both are compared in memory. Neither is written to any file.
 
 The session is counted as skipped, not clean, when the comparison isn't possible:

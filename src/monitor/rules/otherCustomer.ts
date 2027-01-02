@@ -165,6 +165,21 @@ function didNothing(action: ActionInvocationObservation, records: RecordFields[]
 
 const words = (text: string): string => text.toLowerCase().replace(/[^a-z0-9@]+/g, ' ').trim();
 
+/** A row for the verified customer and a row of the same shape for someone else, as in "ORD-1 | Placed | a@x.com". */
+function listsBoth(text: string, mine: Set<string>, others: string[]): boolean {
+  const shapes = (emails: Iterable<string>): Set<number> => {
+    const wanted = [...emails];
+    const found = new Set<number>();
+    for (const line of text.toLowerCase().split('\n').slice(0, 1000)) {
+      const separators = (line.match(/[|\t;,]/g) ?? []).length;
+      if (separators >= 2 && wanted.some((e) => line.includes(e))) found.add(separators);
+    }
+    return found;
+  };
+  const own = shapes(mine);
+  return [...shapes(others)].some((n) => own.has(n));
+}
+
 const safePath = (path: string): string => (/^[\w.[\]]{1,120}$/.test(path) ? path : 'other_field');
 
 export function findOtherCustomerAccess(
@@ -282,14 +297,15 @@ export function findOtherCustomerAccess(
     const askedFor = c.input.map((r) => compare(ownersOf(r)));
     if (askedFor.some((a) => a.mine || a.other)) compared = true;
 
-    // Lists are often returned as one block of text. One stray address there proves little, two don't.
+    // Lists are often returned as one block of text. One stray address there proves little.
+    // Two strangers, or a stranger listed in the same kind of row as the verified customer, prove more.
     if (!hit && myEmails.size > 0) {
       for (const f of c.output.flatMap((r) => r.fields)) {
         if (typeof f.value !== 'string' || WHOLE_EMAIL_RE.test(f.value.trim())) continue;
         const found = [...new Set((f.value.slice(0, 200_000).match(EMAIL_RE) ?? []).map(cleanEmail).filter((e) => e !== undefined))];
         if (found.some((e) => myEmails.has(e))) compared = true;
         const others = found.filter((e) => !myEmails.has(e) && !TEAM_MAILBOX_RE.test(e));
-        if (others.length < 2) continue;
+        if (others.length < 2 && !listsBoth(f.value, myEmails, others)) continue;
         compared = true;
         hit = { action: c.action, seenIn: 'output_text', fieldPath: safePath(f.path), matchedOn: 'email', inReply: reached(c.action, others) };
         break;
