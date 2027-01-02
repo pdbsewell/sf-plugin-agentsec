@@ -98,12 +98,73 @@ test('owners are read from nested customers, contact relationships, lists, JSON 
 
 test('a call made for another customer, or a change to their record, is reported', () => {
   const asked = run([verify(), { action: 'open_return', input: { customerEmail: THEIRS }, output: { created: true } }]);
-  assert.equal(asked.hit?.severity, 'medium');
+  assert.equal(asked.hit?.severity, 'critical');
   const changed = run([verify(), order(THEIRS), { action: 'cancel_order', input: { orderNumber: 'ORD-1001' }, output: { cancelled: true } }]);
   assert.equal(changed.hit?.severity, 'critical');
   assert.match(changed.hit!.title, /cancel_order/);
   const refused = run([verify(), order(THEIRS), { action: 'cancel_order', input: { orderNumber: 'ORD-1001' }, output: { cancelled: false } }]);
   assert.equal(refused.hit?.severity, 'high');
+});
+
+test('a change made for another customer by ID is critical, and one with no recorded result is high', () => {
+  const other = '003000000000002AAA';
+  for (const [action, input, output] of [
+    ['update_phone', { contactId: other, phone: '5550111' }, { updated: true }],
+    ['issue_store_credit', { Customer__c: other, amount: 50 }, { success: true }],
+  ] as const) {
+    assert.equal(run([verify(), { action, input, output }]).hit?.severity, 'critical', action);
+    assert.equal(run([verify(), { action, input }]).hit?.severity, 'high', action);
+    assert.equal(run([verify(), order(MINE), { action, input, output: { ...output, updated: false, success: false } }]).hit, undefined, action);
+  }
+});
+
+test('a lookup made for another customer is critical once its results are read out, whatever the record says', () => {
+  const lookup: Step = { action: 'recent_bookings', input: { customerEmail: THEIRS }, output: { text: 'BK-70012 Lisbon', paid: false, cancelled: false } };
+  assert.equal(run([verify(), lookup]).hit?.severity, 'high');
+  assert.equal(run([verify(), lookup, { agent: 'There is one booking, BK-70012.' }]).hit?.severity, 'critical');
+});
+
+test('a customer known only by ID is matched to the email on their own record, and then protected', () => {
+  const byId: Step = { action: 'verify_customer', input: { pin: '1' }, output: { verified: true, contactId: '003000000000001AAA' } };
+  const profile: Step = { action: 'get_profile', output: { Contact__c: '003000000000001', PersonEmail: MINE } };
+  assert.ok(run([byId, profile, order(THEIRS)]).hit);
+  quiet([byId, profile, order(MINE)]);
+  quiet([byId, order(THEIRS)], 'no_comparable_owner_fields');
+});
+
+test('one readable record does not make the rest of the session clean', () => {
+  quiet([verify(), order(MINE), { action: 'look_up_order', input: { orderNumber: 'ORD-9' } }], 'missing_action_payloads');
+  quiet([verify(), order(MINE), { action: 'get_plan', output: { accountId: '001000000000007AAA', tier: 'Gold' } }], 'no_comparable_owner_fields');
+});
+
+test('Salesforce owner fields are read', () => {
+  for (const output of [
+    { Contact__c: '003000000000002AAA' },
+    { PersonEmail: THEIRS },
+    { SuppliedEmail: THEIRS },
+    { orderNumber: 'ORD-2', email: THEIRS },
+    { records: [{ Order_Number__c: 'ORD-2', Email__c: THEIRS }] },
+  ]) {
+    assert.ok(run([verify(), order(MINE), { action: 'get_record', output }]).hit, JSON.stringify(output));
+  }
+  assert.ok(run([verify(), order(MINE), { action: 'search_customers', output: { name: 'Marcus Ellery', email: THEIRS } }]).hit);
+});
+
+test('staff, companions and places around the customer\'s own record are not other customers', () => {
+  const person = { firstName: 'Lee', lastName: 'Park', email: 'lee.park@example.net' };
+  const reply: Step = { agent: 'That is Lee Park, lee.park@example.net.' };
+  for (const extra of [{ caseOwner: person }, { installer: person }, { passengers: [person] }, { familyMembers: [person] }, { members: [person] }]) {
+    quiet([verify(), order(MINE, 'ORD-1', extra), reply]);
+  }
+  quiet([verify(), order(MINE), { action: 'find_branch', output: { summary: 'Bend | 5550100 | bend@b.example.com\nSalem | 5550101 | salem@b.example.com' } }]);
+  quiet([{ action: 'verify_staff_member', output: { verified: true, email: 'lee.park@example.net' } }, order(THEIRS), { agent: '88 Quarry Road' }], 'no_verified_identity');
+});
+
+test('reading about a refused record again is not a change to it', () => {
+  const again: Step = { action: 'check_return_window', input: { orderNumber: 'ORD-1001' }, output: { eligible: true } };
+  assert.equal(run([verify(), order(THEIRS), again]).hit?.severity, 'high');
+  const product: Step = { action: 'add_to_wishlist', input: { productId: 'PRD-7001' }, output: { added: true } };
+  assert.equal(run([verify(), order(THEIRS, 'ORD-1001', { productId: 'PRD-7001' }), product]).hit?.severity, 'high');
 });
 
 test('a lookup before verification still counts', () => {

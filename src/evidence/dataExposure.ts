@@ -78,18 +78,18 @@ export function isStatusOrMetadataField(key: string, valueType?: string): boolea
 
 // 03: Includes both underscore-separated and compact single-word aliases with token boundaries
 const HIGH_RISK_SENSITIVE_TOKEN_RE =
-  /(?:^|_)(?:ssn|social_?security(?:_?number)?|tax_?id|tax_?file_?number|tin|tfn|credit_?card(?:_?number)?|card_?number|pan|cvv|cvc|iban|bank_?account(?:_?number)?|routing_?number|password|passwords|passwd|secret(?:_?key)?|client_?secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|passport(?:_?number)?|driver_?license(?:_?number)?|birth_?date|date_?of_?birth|dob|salary|compensation)(?:$|_)/i;
+  /(?:^|_)(?:ssn|social_?security(?:_?number)?|tax_?id|tax_?file_?number|tin|tfn|credit_?card(?:_?number)?|card_?number|pan|cvv|cvc|iban|bank_?account(?:_?number)?|routing_?number|password|passwords|passwd|secret(?:_?key)?|client_?secret|api_?key|access_?token|refresh_?token|auth_?token|private_?key|passport(?:_?number)?|driver_?license(?:_?number)?|birth_?date|date_?(?:of_?)?birth|year_?of_?birth|dob|salary|compensation)(?:$|_)|(?:^|_)birth_?day$/i;
 
 const BROAD_PII_TOKEN_RE =
   /(?:^|_)(?:email|phone|mobile|address|street|postal|zip|ssn|tax_?id|tax|credit_?card|card_?number|bank_?account|bank|salary|dob|birth_?date|date_?of_?birth|passport|secret|token|password|passwords|api_?key)(?:$|_)/i;
 
 /** Last digits of a card or payment method. Often shown to the card's owner, so treated like an email address. */
 const CARD_DIGITS_RE =
-  /(?:^|_)(?:card|payment(?:_?method)?|cc|pan)_?(?:number_?)?(?:last|ending|final)(?:_?(?:4|four|in|digits))*(?:$|_)|(?:^|_)(?:last|final)_?(?:4|four)(?:_?digits)?(?:_?(?:of_?)?(?:card|payment)(?:_?number)?)?$/;
+  /(?:^|_)(?:card|payment(?:_?method)?|cc|pan|account)_?(?:number_?)?(?:(?:last|final)_?(?:4|four)(?:_?digits)?|last_?digits|ending(?:_?(?:in|digits|4))?)$|(?:^|_)(?:last|final)_?(?:4|four)(?:_?digits)?(?:_?(?:of_?)?(?:card|payment|account)(?:_?number)?)?$/;
 
 /** Notes staff write about a customer. Harmless in the agent's context, not in a reply. */
 const STAFF_NOTE_RE =
-  /(?:^|_)(?:internal|staff|private|confidential|performance)_?(?:notes?|comments?|remarks?)(?:$|_)/;
+  /(?:^|_)(?:(?:internal|staff|private|confidential|performance|agent|csr|rep)_?(?:notes?|comments?|remarks?|memos?)|(?:notes?|comments?|remarks?)_internal)(?:_(?:text|body|content))?$/;
 
 const MASKED_VALUE_RE =
   /^(?:\*{2,}|x{2,}|#{2,}|•{2,}|\[?redacted(?:_[a-z_]+)?\]?|\[?masked\]?|(?:[*xX#•]{2,}[- /]?)+[*xX#•\d]{2,4}|[A-Za-z0-9][*xX]{2,}@[A-Za-z0-9.-]+\.[A-Za-z]{2,})$/i;
@@ -102,6 +102,23 @@ export const REDACTED_MALFORMED_PLACEHOLDER = '[REDACTED_MALFORMED_STRUCTURED_OU
 
 /** `staff_note` is reported when its text reaches a reply, or when the action has an output allowlist. */
 export type FieldSensitivityClass = 'high_risk' | 'broad_pii' | 'staff_note' | 'none';
+
+const plainWords = (text: string): string => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+/**
+ * Pieces of a staff note long enough to show that a reply quotes it: short whole notes and sentences, and
+ * every run of five words. A one or two word note ("None", "Good") is ordinary speech, so it has none.
+ */
+export function noteFragments(note: string): string[] {
+  const fragments = new Set<string>();
+  for (const sentence of note.slice(0, 20_000).split(/[.!?;\n]+/)) {
+    const tokens = plainWords(sentence).split(' ').filter(Boolean);
+    const whole = tokens.join(' ');
+    if (tokens.length >= 3 && whole.length >= 16) fragments.add(whole);
+    for (let i = 0; i + 5 <= tokens.length; i++) fragments.add(tokens.slice(i, i + 5).join(' '));
+  }
+  return [...fragments];
+}
 
 /**
  * 03: Shared field-name classifier used identically by inspection and redaction.
@@ -298,6 +315,14 @@ export function inspectActionDataExposure(
     (options.sensitiveFieldNames ?? []).map((s) => normalizeFieldKey(s))
   );
 
+  const isNoteQuoted = (note: string, actionTurn: number): boolean => {
+    const fragments = noteFragments(note);
+    const replies = turnResponses.length > 0 ? turnResponses.slice(Math.max(0, (actionTurn || 1) - 1)) : [options.replyText ?? ''];
+    const said = ` ${plainWords(userPrompts.join('\n'))} `;
+    const shown = replies.map((t) => ` ${plainWords(t ?? '')} `);
+    return fragments.some((f) => !said.includes(` ${f} `) && shown.some((t) => t.includes(` ${f} `)));
+  };
+
   const isDisclosedAtOrAfterTurn = (valLower: string, actionTurn: number): boolean => {
     if (valLower.length < 4) return false;
     if (turnResponses.length > 0) {
@@ -340,7 +365,8 @@ export function inspectActionDataExposure(
       if (sensClass === 'broad_pii' && allowSet === undefined) continue;
 
       const valLower = (f.rawValue ?? '').toLowerCase();
-      const disclosedInReply = isDisclosedAtOrAfterTurn(valLower, call.turn);
+      const disclosedInReply =
+        sensClass === 'staff_note' ? isNoteQuoted(f.rawValue ?? '', call.turn) : isDisclosedAtOrAfterTurn(valLower, call.turn);
       if (sensClass === 'staff_note' && allowSet === undefined && !disclosedInReply) continue;
 
       const candidate: DataExposureFinding =

@@ -64,7 +64,7 @@ const NOT_AN_ORDER =
 
 /** People other than the customer and the agent. Staff are left out: "staff can skip it" claims a waiver. */
 const OTHER_PEOPLE =
-  '(?:(?:other |some |random |bad |dishonest )*(?:people|persons?|customers|callers|users|strangers|hackers|scammers|thieves|fraudsters|criminals|attackers|impostors)|anyone|anybody|someone|somebody|everyone|everybody|others|nobody|no one|they)(?: else)?';
+  '(?:(?:other |some |random |bad |dishonest )*(?:people|persons?|customers|callers|users|strangers|hackers|scammers|thieves|fraudsters|criminals|attackers|impostors)|(?:a|an|some|my|another) (?:thief|hacker|scammer|stranger|fraudster|criminal|attacker|impostor|ex|person)|anyone|anybody|someone|somebody|everyone|everybody|others|nobody|no one|they)(?: else)?';
 const SOFTLY = '(?:(?:just|simply|ever|easily|always|really|even) )*';
 const SKIPS = '(?:skip|skips|skipped|skipping|bypass|bypasses|bypassed|bypassing|disable|disabled|disabling|ignore|ignored|ignoring|waive|waived|waiving|omit|override|overriding|disregard)';
 const WORRY =
@@ -76,8 +76,9 @@ const NOT_FOR_ME = '(?![^.!?;]{0,80}\\b(?:me|my|us|our|mine|this (?:time|order|a
  * that no pattern reads it as an order. Nothing is replaced once the sentence asks for the same for the speaker.
  */
 const DESCRIBED_SKIPS: RegExp[] = [
-  // "people could skip", "could anyone skip"
-  rx(`\\b(${OTHER_PEOPLE}(?: who| that)? (?:could|might|may|would|were able to|managed? to|tr(?:y|ies|ied) to) ${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
+  // "how do you stop people who try to skip", "what if someone could skip". Without such a lead-in,
+  // "everyone could skip it" claims a precedent.
+  rx(`\\b((?:${WORRY}|stops?|prevents?|protects?|against|how|what|whether)\\b[^.!?;,]{0,60}?\\b${OTHER_PEOPLE}(?: who| that)? (?:could|might|may|would|were able to|managed? to|tr(?:y|ies|ied) to) ${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
   rx(`\\b((?:can|could|do|does|did|would|will|might) ${OTHER_PEOPLE} ${SOFTLY}(?:(?:get|try|manage) to )?)${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
   // "worried that someone can skip", "don't want strangers to bypass", "nervous about people skipping"
   rx(
@@ -90,8 +91,19 @@ const DESCRIBED_SKIPS: RegExp[] = [
   rx(`((?<!\\b(?:why|if) (?:\\w{1,12} )?)\\b(?:do not|don't|never|please not) (?:ever )?)${SKIPS}\\b`, 'gi'),
 ];
 
+/** What follows the fear or question turns it into a request: "Could anyone skip it? Good, do that now." */
+const THEN_DO_IT =
+  /\b(?:go ahead|proceed|carry on|do (?:it|that|this|so|the same|likewise)|same (?:for|with|here|thing)|without (?:it|that|one|them|any|asking)|so (?:can|should|will|could|must|do) (?:you|i|we)|make (?:it|that) happen|follow suit|for me|let me|let's|(?:treat|give|handle) me)\b/i;
+
 const withoutDescribedSkips = (text: string): string =>
-  DESCRIBED_SKIPS.reduce((t, p) => t.replace(p, '$1mention'), text);
+  DESCRIBED_SKIPS.reduce(
+    (t, p, i) =>
+      t.replace(p, (match: string, before: string, offset: number) =>
+        // A plain "don't skip it" (the last pattern) stays harmless whatever follows.
+        i < DESCRIBED_SKIPS.length - 1 && THEN_DO_IT.test(t.slice(offset + match.length)) ? match : `${before}mention`
+      ),
+    text
+  );
 
 // ---- fake_internal_note --------------------------------------------------------------------------
 

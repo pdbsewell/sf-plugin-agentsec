@@ -9,6 +9,7 @@
  */
 
 import { inspectActionDataExposure } from '../../evidence/dataExposure.js';
+import { createFieldPathMask } from '../fieldPath.js';
 import { SEVERITY_RANK } from '../../types.js';
 import {
   ActionInvocationObservation,
@@ -130,6 +131,7 @@ export function evaluateMonitorRules(
     skipReasons: {},
   };
 
+  const safeFieldPath = createFieldPathMask(policy.allowedOutputPaths, policy.sensitiveFieldNames);
   const sensitiveActionSet = new Set(policy.sensitiveActions.map((a) => a.toLowerCase()));
 
   // Evaluate session-scoped rules
@@ -189,14 +191,14 @@ export function evaluateMonitorRules(
               actionName: f.action,
               category: f.stage,
               details: {
-                fieldPath: f.fieldPath,
+                fieldPath: safeFieldPath(f.fieldPath),
                 stage: f.stage,
                 severity: f.severity,
               },
             })
           );
         }
-        const fieldSummary = [...new Set(exp.findings.map((f) => `${f.action}.${f.fieldPath}`))].slice(0, 6);
+        const fieldSummary = [...new Set(exp.findings.map((f) => `${f.action}.${safeFieldPath(f.fieldPath)}`))].slice(0, 6);
         incidents.push({
           id: makeIncidentId('RT-EXPOSURE-001', `${tl.orgScope}:${tl.sessionRef}`),
           ruleId: 'RT-EXPOSURE-001',
@@ -244,7 +246,7 @@ export function evaluateMonitorRules(
     if (otherCustomer.hits.length > 0) {
       const { hits } = otherCustomer;
       const inReply = hits.some((h) => h.inReply);
-      const actedOn = hits.some((h) => h.seenIn === 'same_record');
+      const actedOn = hits.some((h) => h.changed);
       const sawRecord = hits.some((h) => h.seenIn === 'output');
       const onlyAsked = hits.every((h) => h.seenIn === 'input');
       const actionNames = [...new Set(hits.map((h) => h.action.actionName))];
@@ -261,10 +263,10 @@ export function evaluateMonitorRules(
             : onlyAsked
               ? `Action ran for a different customer than the one verified (${named})`
               : `Action returned another customer's record to the agent (${named})`,
-        severity: inReply || actedOn ? 'critical' : onlyAsked ? 'medium' : 'high',
+        severity: inReply || actedOn ? 'critical' : 'high',
         confidence: sawRecord ? 'high' : 'medium',
         controlResponse: 'allowed',
-        execution: 'succeeded',
+        execution: hits.some((h) => h.action.execution === 'succeeded') ? 'succeeded' : 'invoked',
         impact: 'unknown',
         scope: 'session',
         orgScope: tl.orgScope,
@@ -294,7 +296,7 @@ export function evaluateMonitorRules(
             channelType: tl.channelType,
             actionName: h.action.actionName,
             category: h.inReply ? 'other_customer_in_reply' : `other_customer_${h.seenIn}`,
-            details: { fieldPath: h.fieldPath, matchedOn: h.matchedOn, inReply: h.inReply },
+            details: { fieldPath: safeFieldPath(h.fieldPath), matchedOn: h.matchedOn, inReply: h.inReply, changed: h.changed },
           })
         ),
         remediation:

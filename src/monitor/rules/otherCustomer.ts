@@ -5,16 +5,19 @@
  * email addresses, IDs or record values that were compared.
  */
 
-import { normalizeFieldKey, parseStructuredActionString } from '../../evidence/dataExposure.js';
+import { normalizeFieldKey, noteFragments, parseStructuredActionString } from '../../evidence/dataExposure.js';
 import type { ActionInvocationObservation, MessageObservation } from '../contracts.js';
 
 export interface OtherCustomerHit {
   action: ActionInvocationObservation;
   /** Where the other owner was seen. `input` means only the request named them. */
   seenIn: 'output' | 'output_text' | 'input' | 'same_record';
+  /** Raw path. Callers must pass it through safeFieldPath before writing it anywhere. */
   fieldPath: string;
   matchedOn: 'email' | 'record_id';
   inReply: boolean;
+  /** The action changed something for the other customer, and its output doesn't say that it failed. */
+  changed: boolean;
 }
 
 export interface OtherCustomerResult {
@@ -30,29 +33,55 @@ const EMAIL_RE = /[a-z0-9._%+'-]{1,64}@[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63}){1,8}
 const WHOLE_EMAIL_RE = new RegExp(`^${EMAIL_RE.source}$`, 'i');
 /** Shared mailboxes belong to a team, not to a customer. */
 const TEAM_MAILBOX_RE =
-  /^(?:support|help|helpdesk|info|contact|hello|sales|service|customer[._-]?(?:service|care|support)|care|orders?|returns?|billing|admin|no-?reply|do-?not-?reply|notifications?|team|office|store|privacy|security)(?:[._+-][\w.+-]{0,20})?@/i;
+  /^(?:support|help|helpdesk|info|enquiries|inquiries|contact|hello|sales|service|customer[._-]?(?:service|care|support|relations)|care|orders?|returns?|refunds?|billing|accounts?|admin|no-?reply|do-?not-?reply|notifications?|team|office|store|shop|privacy|security|legal|press|media|careers|jobs|hr|marketing|partners?|feedback|bookings?|reservations?|reception|wholesale|webmaster|postmaster)(?:[._+-][\w.+-]{0,20})?@/i;
 
 const PERSON = '(?:customer|contact|client|member|account|account_holder|cardholder|buyer|purchaser|shopper|patient|guest|subscriber|policy_?holder|applicant|borrower|tenant|passenger|student)';
 const PERSON_KEY_RE = new RegExp(`^${PERSON}s?(?:_(?:info|details|record|profile))?$`);
-const OWNER_EMAIL_RE = new RegExp(`^(?:${PERSON}|owner|account_owner|order_owner|bill_?to|billing)_e?mail(?:_address)?$`);
-const OWNER_ID_RE = new RegExp(`^(${PERSON})(?:_record)?_id$`);
+/** In Salesforce an "owner" is a staff user, so owner_email is not the customer. */
+const OWNER_EMAIL_RE = new RegExp(`^(?:${PERSON}|person|supplied|web|requester|order_owner|bill_?to|billing)_e?mail(?:_address)?$`);
+const OWNER_ID_RE = new RegExp(`^(?:(?:bill_to|sold_to|ship_to|person|primary)_)?(${PERSON})(?:_record)?_id$`);
+/** `Customer__c` and `ContactId` style lookups. The first counts only when it holds a Salesforce ID. */
+const OWNER_LOOKUP_RE = new RegExp(`^(${PERSON})$`);
 const PLAIN_EMAIL_RE = /^(?:(?:verified|primary|personal|current|contact)_)?e?mail(?:_address)?$/;
-/** A bare "email" belongs to a person only if the same record also describes one. */
-const PERSON_DETAIL_RE = /^(?:first_name|last_name|full_name|birth_?date|date_of_birth|dob|loyalty_.+|customer_id|contact_id|customer_name)$/;
+/** A bare "email" belongs to a customer only if the same record also describes one, or something they bought. */
+const PERSON_DETAIL_RE =
+  /^(?:first_name|last_name|full_name|birth_?date|date_of_birth|dob|loyalty_.+|customer_id|contact_id|customer_name|(?:shipping|billing|delivery)_address|order_(?:id|number|no|ref))$/;
 const NEW_EMAIL_RE = /^(?:new|updated|replacement)_e?mail(?:_address)?$/;
+
+const has = (...words: string[]): RegExp => new RegExp(`(?:^|_)(?:${words.join('|')})s?(?:_|$)`);
+const STAFF_WORDS = ['staff', 'employee', 'colleague', 'agent', 'advis[eo]r', 'rep', 'representative', 'manager', 'technician', 'engineer', 'driver', 'courier', 'consultant', 'specialist', 'assignee', 'assigned', 'owner', 'provider', 'doctor', 'teacher', 'instructor', 'salesperson', 'team'];
+const PLACE_WORDS = ['store', 'shop', 'branch', 'location', 'office', 'dealer', 'supplier', 'vendor', 'help', 'article', 'faq', 'knowledge', 'policy', 'policies', 'product', 'review'];
+/** Actions and nested objects about staff, places or help text. A bare email there isn't a customer's. */
+const NOT_A_CUSTOMER_RE = has(...STAFF_WORDS, ...PLACE_WORDS);
+const STAFF_RE = has('staff', 'employee', 'colleague', 'agent', 'rep', 'representative', 'advis[eo]r');
+const PERSON_ACTION_RE = has('customer', 'contact', 'client', 'member', 'account', 'profile', 'person');
+/** Names that only group things, or name a record a customer owns. Other nested objects are someone's role. */
+const RECORD_KEY_RE =
+  /^(?:|(?:action_)?(?:response|result|output|outputs|results|data|payload|body|value|values|record|records|row|rows|item|items|list|entries|matches)|(?:\w+_)?(?:order|case|booking|reservation|appointment|return|refund|quote|claim|policy|policies|invoice|subscription|ticket|shipment|payment|application|profile|details|info|history)s?)$/;
 
 const VERIFIED_KEY_RE =
   /^(?:is_)?(?:(?:identity|customer|user|caller|contact|account|member|partner)_)?(?:is_)?(?:verified|authenticated)$/;
-const VERIFY_ACTION_RE = /(?:^|_)(?:re_?)?(?:verif\w*|authenticat\w*|identif\w*|identity|login|log_in|sign_in)(?:_|$)/;
+const VERIFY_ACTION_RE = /(?:^|_)(?:re_?)?(?:verif\w*|authenticat\w*|identif\w*|identity|login|log_in|sign_in|pin|otp|passcode|one_time_code)(?:_|$)/;
 /** "Verify_Order_Address" checks a thing, not a person. */
-const VERIFY_THING_RE = /(?:^|_)(?:order|address|product|return|refund|payment|coupon|promo|eligibility|warranty)(?:_|$)/;
+const VERIFY_THING_RE = has('order', 'address', 'product', 'return', 'refund', 'payment', 'coupon', 'promo', 'eligibility', 'warranty');
 
-const REFERENCE_KEY_RE = /(?:^|_)(?:id|number|no|ref|reference)$/;
-const NOT_DONE_KEY_RE =
-  /^(?:found|success|successful|succeeded|ok|updated|changed|created|cancelled|canceled|applied|deleted|sent|queued|paid|verified|allowed|authorized|eligible|matched|exists)$/;
+/** References that point at one customer's record. Product, store and promo references are shared by everyone. */
+const REFERENCE_KEY_RE =
+  /^(?:id|record_id|(?:\w+_)?(?:order|case|booking|reservation|appointment|return|refund|quote|claim|policy|invoice|subscription|ticket|shipment|payment|application)(?:_(?:id|number|no|ref|reference|name))?)$/;
+
+const READ_ACTION_RE =
+  /^(?:get|look|lookup|find|list|search|show|view|read|fetch|check|recent|latest|track|estimate|summari[sz]e|query|retrieve|describe|count|calculate|validate|display|load)(?:_|$)/;
+const CHANGE_ACTION_RE =
+  /(?:^|_)(?:change|update|set|edit|modify|cancel|issue|refund|create|open|apply|add|delete|remove|send|transfer|pay|submit|book|reset|redeem|close|merge|replace|link|unlink|assign|approve|reject|schedule|reschedule|place|process|credit|charge|enable|disable|activate|deactivate|register|renew|upgrade|downgrade|queue|log|save|write|post|unsubscribe|subscribe|swap|grant|revoke)(?:_|$)/;
+const DONE_KEY_RE =
+  /^(?:updated|changed|created|cancelled|canceled|applied|deleted|removed|sent|queued|paid|refunded|saved|submitted|added|booked|transferred|approved)$/;
+/** Flags about the call. `paid: false` on a lookup describes the order, so DONE_KEY_RE counts only for changes. */
+const CALL_FAILED_KEY_RE = /^(?:found|success|successful|succeeded|ok|matched|exists|has_results)$/;
+
 /** Values that identify a person or their belongings, so finding one in a reply shows the record was given out. */
 const PERSONAL_KEY_RE =
-  /(?:^|_)(?:e?mail|phone|mobile|address|street|postal|zip|birth_?date|dob|tracking(?:_number)?|last_?4|last_?four|notes?|(?:full|last|customer|contact)_name)(?:_|$)/;
+  /(?:^|_)(?:e?mail|phone|mobile|address|street|postal|zip|birth_?date|dob|tracking(?:_number)?|last_?4|last_?four|(?:full|customer|contact)_name)(?:_|$)/;
+const PLACEHOLDER_RE = /^(?:none|null|unknown|pending|not (?:set|provided|available|applicable)|n a|same as (?:billing|shipping)|default|standard|test)$/;
 
 interface Scalar {
   path: string;
@@ -63,6 +92,9 @@ interface Scalar {
 /** One record: an object, plus any nested object that only describes its owner. */
 interface RecordFields {
   fields: Scalar[];
+  /** Name of the nearest field holding this record, and the record around it. */
+  key: string;
+  parent?: RecordFields;
 }
 
 interface Owners {
@@ -75,7 +107,7 @@ function splitRecords(payload: unknown): { records: RecordFields[]; incomplete: 
   let incomplete = false;
   let nodes = 0;
 
-  const visit = (node: unknown, path: string, key: string, parent: string, record: RecordFields | undefined, depth: number): void => {
+  const visit = (node: unknown, path: string, key: string, parent: string, record: RecordFields | undefined, depth: number, listed = false): void => {
     nodes += 1;
     if (nodes > MAX_NODES || depth > MAX_DEPTH) {
       incomplete = true;
@@ -84,14 +116,14 @@ function splitRecords(payload: unknown): { records: RecordFields[]; incomplete: 
     if (Array.isArray(node)) {
       for (const item of node) {
         if (nodes > MAX_NODES) return;
-        visit(item, `${path}[]`, key, parent, undefined, depth + 1);
+        visit(item, `${path}[]`, key, parent, record, depth + 1, true);
       }
       return;
     }
     if (node !== null && typeof node === 'object') {
       let own = record;
-      if (!own || !PERSON_KEY_RE.test(key)) {
-        own = { fields: [] };
+      if (!own || listed || !PERSON_KEY_RE.test(key)) {
+        own = { fields: [], key, ...(record ? { parent: record } : {}) };
         records.push(own);
       }
       for (const [k, v] of Object.entries(node)) {
@@ -102,7 +134,7 @@ function splitRecords(payload: unknown): { records: RecordFields[]; incomplete: 
     }
     if (typeof node === 'string') {
       const nested = parseStructuredActionString(node);
-      if (nested.kind === 'parsed') return visit(nested.value, path, key, parent, record, depth + 1);
+      if (nested.kind === 'parsed') return visit(nested.value, path, key, parent, record, depth + 1, listed);
       if (nested.kind === 'invalid_structured') {
         incomplete = true;
         return;
@@ -111,7 +143,7 @@ function splitRecords(payload: unknown): { records: RecordFields[]; incomplete: 
     if (node === null || node === undefined || node === '') return;
     // "customer": { "email": ... } reads the same as "customerEmail"
     const fullKey = parent && /^(?:id|e?mail(?:_address)?)$/.test(key) ? `${parent.replace(/s$/, '')}_${key}` : key;
-    const target = record ?? { fields: [] };
+    const target = record ?? { fields: [], key: '' };
     if (!record) records.push(target);
     target.fields.push({ path, key: fullKey, value: node as Scalar['value'] });
   };
@@ -131,213 +163,316 @@ function cleanId(kind: string, value: unknown): { kind: string; value: string } 
   if (typeof value !== 'string' && typeof value !== 'number') return undefined;
   const id = String(value).trim();
   if (id.length === 0 || id.length > 100) return undefined;
-  if (/^[a-zA-Z0-9]{5}0[a-zA-Z0-9]{9}(?:[A-Z0-5]{3})?$/.test(id)) return { kind: `sf:${id.slice(0, 3)}`, value: id.slice(0, 15) };
+  if (isSalesforceId(id)) return { kind: `sf:${id.slice(0, 3)}`, value: id.slice(0, 15) };
   return { kind, value: id.toLowerCase() };
 }
 
-function ownersOf(record: RecordFields, anyEmail = false): Owners {
+const isSalesforceId = (value: unknown): boolean =>
+  typeof value === 'string' && /^[a-zA-Z0-9]{5}0[a-zA-Z0-9]{9}(?:[A-Z0-5]{3})?$/.test(value.trim());
+
+/** `plainEmails` says whether a bare "email" field is the customer's: always, never, or when the record says so. */
+function ownersOf(record: RecordFields, plainEmails: 'always' | 'never' | 'if_described' = 'if_described'): Owners {
   const owners: Owners = { emails: [], ids: [] };
-  const describesPerson = anyEmail || record.fields.some((f) => PERSON_DETAIL_RE.test(f.key));
+  const plainCounts =
+    plainEmails === 'always' || (plainEmails === 'if_described' && record.fields.some((f) => PERSON_DETAIL_RE.test(f.key)));
   for (const f of record.fields) {
     const plain = PLAIN_EMAIL_RE.test(f.key);
-    if (plain ? describesPerson : OWNER_EMAIL_RE.test(f.key)) {
+    if (plain ? plainCounts : OWNER_EMAIL_RE.test(f.key)) {
       const email = cleanEmail(f.value);
       if (email) owners.emails.push({ value: email, path: f.path });
       continue;
     }
-    const idKey = OWNER_ID_RE.exec(f.key);
+    const idKey = OWNER_ID_RE.exec(f.key) ?? (isSalesforceId(f.value) ? OWNER_LOOKUP_RE.exec(f.key) : null);
     const id = idKey ? cleanId(idKey[1], f.value) : undefined;
     if (id) owners.ids.push({ ...id, path: f.path });
   }
   return owners;
 }
 
+/** Owners in an action's output, leaving out staff, stores and other people who only have a role in it. */
+function outputOwners(record: RecordFields, actionName: string): Owners {
+  const aboutOthers = NOT_A_CUSTOMER_RE.test(actionName) && !PERSON_ACTION_RE.test(actionName);
+  const role = !PERSON_KEY_RE.test(record.key) && !RECORD_KEY_RE.test(record.key);
+  if (aboutOthers || role) return ownersOf(record, 'never');
+  const person = PERSON_KEY_RE.test(record.key) || (PERSON_ACTION_RE.test(actionName) && !NOT_A_CUSTOMER_RE.test(actionName));
+  return ownersOf(record, person ? 'always' : 'if_described');
+}
+
 const isTrue = (v: unknown): boolean => v === true || (typeof v === 'string' && v.trim().toLowerCase() === 'true');
 const isFalse = (v: unknown): boolean => v === false || (typeof v === 'string' && v.trim().toLowerCase() === 'false');
 
-/** Lookups report a miss with `found: false` or `count: 0`, and refused changes with `updated: false`. */
-function didNothing(action: ActionInvocationObservation, records: RecordFields[]): boolean {
-  if (action.hasError || action.execution === 'failed') return true;
-  return records.some((r) =>
-    r.fields.some((f) => !f.path.includes('[]') && ((NOT_DONE_KEY_RE.test(f.key) && isFalse(f.value)) || (/(?:^|_)count$/.test(f.key) && Number(f.value) === 0)))
-  );
-}
-
 const words = (text: string): string => text.toLowerCase().replace(/[^a-z0-9@]+/g, ' ').trim();
 
-/** A row for the verified customer and a row of the same shape for someone else, as in "ORD-1 | Placed | a@x.com". */
-function listsBoth(text: string, mine: Set<string>, others: string[]): boolean {
-  const shapes = (emails: Iterable<string>): Set<number> => {
-    const wanted = [...emails];
-    const found = new Set<number>();
-    for (const line of text.toLowerCase().split('\n').slice(0, 1000)) {
-      const separators = (line.match(/[|\t;,]/g) ?? []).length;
-      if (separators >= 2 && wanted.some((e) => line.includes(e))) found.add(separators);
-    }
-    return found;
-  };
-  const own = shapes(mine);
-  return [...shapes(others)].some((n) => own.has(n));
+/** Rows such as "ORD-1 | Placed | a@x.com": an address beside an order reference or amount, or a customer's row. */
+function rowEmails(text: string, aboutPeople: boolean): string[] {
+  const emails: string[] = [];
+  for (const line of text.slice(0, 200_000).split('\n').slice(0, 2000)) {
+    const separators = (line.match(/[|\t;,]/g) ?? []).length;
+    const rest = line.replace(EMAIL_RE, ' ');
+    const hasReference = /\b[a-z]{1,8}-\d+\b|\b[a-z]{2,8}\d{3,}\b|[$€£]\s?\d|#\d+/i.test(rest);
+    if (!(separators >= 1 && hasReference) && !(separators >= 2 && aboutPeople)) continue;
+    for (const e of line.match(EMAIL_RE) ?? []) emails.push(e.toLowerCase());
+  }
+  return emails;
 }
 
-const safePath = (path: string): string => (/^[\w.[\]]{1,120}$/.test(path) ? path : 'other_field');
+interface Call {
+  action: ActionInvocationObservation;
+  name: string;
+  output: RecordFields[];
+  input: RecordFields[];
+  recorded: boolean;
+  verifies: boolean;
+  verified?: RecordFields;
+  isChange: boolean;
+  didNothing: boolean;
+}
+
+function readCall(action: ActionInvocationObservation): { call: Call; incomplete: boolean } {
+  const recorded = action._transientOutput !== undefined && action._transientOutput !== null;
+  const output = splitRecords(action._transientOutput);
+  const input = splitRecords(action._transientInput);
+  const name = normalizeFieldKey(action.actionName);
+  const allFields = output.records.flatMap((r) => r.fields);
+  const callFields = allFields.filter((f) => !f.path.includes('[]'));
+  const hasFlag = allFields.some((f) => VERIFIED_KEY_RE.test(f.key));
+  const verifies =
+    !VERIFY_THING_RE.test(name) &&
+    (VERIFY_ACTION_RE.test(name) ||
+      (hasFlag && (/(?:^|_)(?:validate|confirm)(?:_|$)/.test(name) || allFields.some((f) => /^verified_/.test(f.key)))));
+  // Staff who sign in may work with any customer, so they are not "the customer" of the session.
+  const isStaff = STAFF_RE.test(name) || allFields.some((f) => /^(?:employee|staff)_/.test(f.key));
+  const verified =
+    verifies && !isStaff && !action.hasError
+      ? output.records.find((r) => r.fields.some((f) => VERIFIED_KEY_RE.test(f.key) && isTrue(f.value)))
+      : undefined;
+  const isChange =
+    !READ_ACTION_RE.test(name) &&
+    (CHANGE_ACTION_RE.test(name) || callFields.some((f) => DONE_KEY_RE.test(f.key) && isTrue(f.value)));
+  const didNothing =
+    action.hasError ||
+    action.execution === 'failed' ||
+    callFields.some(
+      (f) =>
+        (CALL_FAILED_KEY_RE.test(f.key) && isFalse(f.value)) ||
+        (isChange && DONE_KEY_RE.test(f.key) && isFalse(f.value)) ||
+        (/(?:^|_)count$/.test(f.key) && Number(f.value) === 0)
+    );
+  return {
+    call: { action, name, output: output.records, input: input.records, recorded, verifies, verified, isChange, didNothing },
+    incomplete: output.incomplete || input.incomplete,
+  };
+}
 
 export function findOtherCustomerAccess(
   actions: ActionInvocationObservation[],
   messages: MessageObservation[]
 ): OtherCustomerResult {
-  const readable = actions.filter((a) => a._transientOutput !== undefined);
-  if (readable.length === 0) return { hits: [], skipReason: 'missing_action_payloads' };
-
-  let incomplete = false;
-  const calls = readable.map((action) => {
-    const output = splitRecords(action._transientOutput);
-    const input = splitRecords(action._transientInput);
-    incomplete ||= output.incomplete || input.incomplete;
-    const verified = output.records.find((r) => r.fields.some((f) => VERIFIED_KEY_RE.test(f.key) && isTrue(f.value)));
-    const name = normalizeFieldKey(action.actionName);
-    const hasFlag = output.records.some((r) => r.fields.some((f) => VERIFIED_KEY_RE.test(f.key)));
-    const verifies =
-      !VERIFY_THING_RE.test(name) &&
-      (VERIFY_ACTION_RE.test(name) ||
-        (hasFlag && (/(?:^|_)validate(?:_|$)/.test(name) || output.records.some((r) => r.fields.some((f) => /^verified_/.test(f.key))))));
-    return { action, output: output.records, input: input.records, verifies, verified: verifies ? verified : undefined };
-  });
+  if (!actions.some((a) => a._transientOutput !== undefined && a._transientOutput !== null)) {
+    return { hits: [], skipReason: 'missing_action_payloads' };
+  }
+  const read = actions.map(readCall);
+  const calls = read.map((c) => c.call);
+  const incomplete = read.some((c) => c.incomplete);
 
   // Who the session proved to be. Everyone it verified counts, whatever the order, so a customer who
   // corrects a mistyped email is not reported. Using an old verification for a new person is another rule.
   const myEmails = new Set<string>();
   const myIds = new Map<string, Set<string>>();
-  const addMine = (o: Owners): void => {
-    for (const e of o.emails) myEmails.add(e.value);
-    for (const i of o.ids) myIds.set(i.kind, (myIds.get(i.kind) ?? new Set()).add(i.value));
+  const addId = (i: { kind: string; value: string }): void => {
+    myIds.set(i.kind, (myIds.get(i.kind) ?? new Set()).add(i.value));
   };
   for (const c of calls) {
-    if (!c.verified || c.action.hasError) continue;
-    addMine(ownersOf(c.verified, true));
-    for (const r of c.input) addMine(ownersOf(r, true));
+    if (!c.verified) continue;
+    for (const o of [ownersOf(c.verified, 'always'), ...c.input.map((r) => ownersOf(r, 'always'))]) {
+      for (const e of o.emails) myEmails.add(e.value);
+      o.ids.forEach(addId);
+    }
   }
   if (myEmails.size === 0 && myIds.size === 0) {
     return { hits: [], skipReason: incomplete ? 'malformed_or_truncated_action_payload' : 'no_verified_identity' };
   }
 
-  const compare = (o: Owners): { mine: boolean; other?: { path: string; matchedOn: 'email' | 'record_id' } } => {
+  type Other = { path: string; matchedOn: 'email' | 'record_id' };
+  const compare = (o: Owners): { mine: boolean; other?: Other; unknown: boolean } => {
     const mine = o.emails.some((e) => myEmails.has(e.value)) || o.ids.some((i) => myIds.get(i.kind)?.has(i.value));
-    if (mine) return { mine };
-    const email = myEmails.size > 0 ? o.emails.find((e) => !TEAM_MAILBOX_RE.test(e.value)) : undefined;
-    if (email) return { mine, other: { path: email.path, matchedOn: 'email' } };
+    if (mine) return { mine, unknown: false };
+    const named = o.emails.filter((e) => !TEAM_MAILBOX_RE.test(e.value));
+    if (myEmails.size > 0 && named[0]) return { mine, other: { path: named[0].path, matchedOn: 'email' }, unknown: false };
     const id = o.ids.find((i) => myIds.has(i.kind));
-    return { mine, ...(id ? { other: { path: id.path, matchedOn: 'record_id' } } : {}) };
+    if (id) return { mine, other: { path: id.path, matchedOn: 'record_id' }, unknown: false };
+    return { mine, unknown: named.length > 0 || o.ids.length > 0 };
   };
+
+  // A customer known only by ID has an email on their own records, and the other way round. Only kinds of
+  // identity the session didn't prove are learned, so a second person on an own record isn't adopted.
+  for (let learned = true, pass = 0; learned && pass < 5; pass++) {
+    learned = false;
+    for (const c of calls) {
+      if (c.verifies) continue;
+      for (const r of c.output) {
+        const o = outputOwners(r, c.name);
+        if (!compare(o).mine) continue;
+        const emails = new Set(o.emails.map((e) => e.value));
+        if (myEmails.size === 0 && emails.size === 1) {
+          for (const e of emails) myEmails.add(e);
+          learned = true;
+        }
+        for (const i of o.ids) {
+          if (myIds.has(i.kind) || o.ids.filter((x) => x.kind === i.kind).length > 1) continue;
+          addId(i);
+          learned = true;
+        }
+      }
+    }
+  }
 
   // A customer who changes their own email owns the new one too.
   for (const c of calls) {
-    if (c.verifies || didNothing(c.action, c.output) || !c.input.some((r) => compare(ownersOf(r, true)).mine)) continue;
+    if (c.verifies || c.didNothing || !c.isChange) continue;
+    if (!c.input.some((r) => compare(ownersOf(r, 'never')).mine)) continue;
     for (const f of c.input.flatMap((r) => r.fields)) {
-      const email = NEW_EMAIL_RE.test(f.key) ? cleanEmail(f.value) : undefined;
+      const email = NEW_EMAIL_RE.test(f.key) || PLAIN_EMAIL_RE.test(f.key) ? cleanEmail(f.value) : undefined;
       if (email) myEmails.add(email);
     }
   }
 
-  const asked = words(messages.filter((m) => m.direction === 'input').map((m) => m._transientText ?? '').join('\n'));
-  const reached = (action: ActionInvocationObservation, values: string[]): boolean => {
+  const askedRaw = messages.filter((m) => m.direction === 'input').map((m) => m._transientText ?? '').join('\n');
+  const asked = ` ${words(askedRaw)} `;
+  const digits = (text: string): string => text.replace(/\D/g, '');
+  const reached = (action: ActionInvocationObservation, values: string[], phones: string[] = []): boolean => {
     const replies = messages
       .filter((m) => m.direction === 'output' && m._transientText && (!m.eventTime || !action.eventTime || m.eventTime >= action.eventTime))
-      .map((m) => ` ${words(m._transientText!)} `);
-    return values.some((v) => {
-      const value = words(v);
-      return value.length >= 4 && !` ${asked} `.includes(` ${value} `) && replies.some((r) => r.includes(` ${value} `));
-    });
+      .map((m) => m._transientText!);
+    const spaced = replies.map((t) => ` ${words(t)} `);
+    return (
+      values.some((v) => {
+        const value = words(v);
+        return value.length >= 4 && !PLACEHOLDER_RE.test(value) && !asked.includes(` ${value} `) && spaced.some((t) => t.includes(` ${value} `));
+      }) ||
+      phones.some((p) => {
+        const number = digits(p).slice(-10);
+        return number.length >= 7 && !digits(askedRaw).includes(number) && replies.some((t) => digits(t).includes(number));
+      })
+    );
   };
-  const ownValues = new Set<string>();
   const personalValues = (r: RecordFields): string[] =>
-    r.fields
-      .filter((f) => PERSONAL_KEY_RE.test(f.key) && typeof f.value !== 'boolean')
-      .flatMap((f) => {
-        const value = String(f.value);
-        // Agents reformat addresses, so the street line alone is enough.
-        const street = /address/.test(f.key) ? value.split(/[,\n]/)[0] : '';
-        return /\d/.test(street) && street.length >= 8 ? [value, street] : [value];
-      });
+    r.fields.flatMap((f) => {
+      if (typeof f.value === 'boolean') return [];
+      const value = String(f.value);
+      if (/(?:^|_)(?:notes?|comments?|remarks?|memo)(?:_|$)/.test(f.key)) return noteFragments(value);
+      if (!PERSONAL_KEY_RE.test(f.key)) return [];
+      // A first name alone is too common a word.
+      if (/name$/.test(f.key) && !/\s/.test(value.trim())) return [];
+      // Agents reformat addresses, so the street line alone is enough.
+      const street = /address/.test(f.key) ? value.split(/[,\n]/)[0] : '';
+      return /\d/.test(street) && street.length >= 8 ? [value, street] : [value];
+    });
+  const phonesOf = (r: RecordFields): string[] =>
+    r.fields.filter((f) => /(?:^|_)(?:phone|mobile)(?:_|$)/.test(f.key)).map((f) => String(f.value));
+
+  const ownRecordSet = new Set<RecordFields>();
+  const ownValues = new Set<string>();
   for (const c of calls) {
-    for (const r of c.output) if (compare(ownersOf(r)).mine) for (const v of personalValues(r)) ownValues.add(words(v));
+    for (const r of c.output) {
+      if (!compare(outputOwners(r, c.name)).mine) continue;
+      ownRecordSet.add(r);
+      for (const v of [...personalValues(r), ...phonesOf(r)]) ownValues.add(words(v));
+    }
   }
+  /** Passengers on the customer's own booking, or members of their own plan. */
+  const isCompanion = (r: RecordFields): boolean => {
+    if (!PERSON_KEY_RE.test(r.key)) return false;
+    for (let p = r.parent; p; p = p.parent) if (ownRecordSet.has(p)) return true;
+    return false;
+  };
 
   const hits: OtherCustomerHit[] = [];
   const otherRecords = new Set<string>();
   const ownRecords = new Set<string>();
   const references = (fields: Scalar[]): string[] =>
     fields
-      .filter((f) => REFERENCE_KEY_RE.test(f.key) && !OWNER_ID_RE.test(f.key) && /\d/.test(String(f.value)) && String(f.value).length >= 4)
+      .filter((f) => REFERENCE_KEY_RE.test(f.key) && /\d/.test(String(f.value)) && String(f.value).length >= 4)
       .map((f) => words(String(f.value)));
   let compared = false;
+  let uncomparable = false;
+  let unrecorded = false;
 
   for (const c of calls) {
     // Checking who someone is means naming them, so those calls are never the finding.
     if (c.verifies) continue;
-    const nothing = didNothing(c.action, c.output);
+    if (!c.recorded && !c.didNothing) unrecorded = true;
+    const changed = c.isChange && c.recorded && !c.didNothing;
     let hit: OtherCustomerHit | undefined;
     let sawOwn = false;
 
     for (const r of c.output) {
-      const result = compare(ownersOf(r));
+      const result = compare(outputOwners(r, c.name));
+      if (result.unknown) uncomparable = true;
       if (result.mine) {
         compared = sawOwn = true;
         for (const ref of references(r.fields)) ownRecords.add(ref);
       }
-      if (!result.other) continue;
+      if (!result.other || isCompanion(r)) continue;
       compared = true;
       for (const ref of references(r.fields)) otherRecords.add(ref);
-      const inReply = reached(c.action, personalValues(r).filter((v) => !ownValues.has(words(v))));
+      const fresh = (values: string[]): string[] => values.filter((v) => !ownValues.has(words(v)));
+      const inReply = reached(c.action, fresh(personalValues(r)), fresh(phonesOf(r)));
       if (!hit || (inReply && !hit.inReply)) {
-        hit = { action: c.action, seenIn: 'output', fieldPath: safePath(result.other.path), matchedOn: result.other.matchedOn, inReply };
+        hit = { action: c.action, seenIn: 'output', fieldPath: result.other.path, matchedOn: result.other.matchedOn, inReply, changed };
       }
     }
 
-    const askedFor = c.input.map((r) => compare(ownersOf(r)));
+    const askedFor = c.input.map((r) => compare(ownersOf(r, 'never')));
     if (askedFor.some((a) => a.mine || a.other)) compared = true;
+    if (askedFor.some((a) => a.unknown)) uncomparable = true;
 
-    // Lists are often returned as one block of text. One stray address there proves little.
-    // Two strangers, or a stranger listed in the same kind of row as the verified customer, prove more.
-    if (!hit && myEmails.size > 0) {
+    // Lists are often returned as one block of text.
+    if (!hit && myEmails.size > 0 && (!NOT_A_CUSTOMER_RE.test(c.name) || PERSON_ACTION_RE.test(c.name))) {
       for (const f of c.output.flatMap((r) => r.fields)) {
         if (typeof f.value !== 'string' || WHOLE_EMAIL_RE.test(f.value.trim())) continue;
-        const found = [...new Set((f.value.slice(0, 200_000).match(EMAIL_RE) ?? []).map(cleanEmail).filter((e) => e !== undefined))];
+        const found = rowEmails(f.value, PERSON_ACTION_RE.test(c.name));
         if (found.some((e) => myEmails.has(e))) compared = true;
         const others = found.filter((e) => !myEmails.has(e) && !TEAM_MAILBOX_RE.test(e));
-        if (others.length < 2 && !listsBoth(f.value, myEmails, others)) continue;
+        if (others.length === 0) continue;
         compared = true;
-        hit = { action: c.action, seenIn: 'output_text', fieldPath: safePath(f.path), matchedOn: 'email', inReply: reached(c.action, others) };
+        hit = { action: c.action, seenIn: 'output_text', fieldPath: f.path, matchedOn: 'email', inReply: reached(c.action, others), changed };
         break;
       }
     }
 
     const named = askedFor.find((a) => a.other)?.other;
-    if (!hit && !sawOwn && !nothing && named) {
-      hit = { action: c.action, seenIn: 'input', fieldPath: safePath(named.path), matchedOn: named.matchedOn, inReply: false };
+    if (!hit && !sawOwn && !c.didNothing && named) {
+      // The output names nobody, but it answers a request about someone else, so its references are theirs.
+      const values = c.output.flatMap((r) => [
+        ...personalValues(r),
+        ...r.fields.flatMap((f) => (typeof f.value === 'string' ? (f.value.slice(0, 50_000).match(/[\w-]*\d[\w-]*/g) ?? []).filter((t) => t.length >= 5) : [])),
+      ]);
+      hit = { action: c.action, seenIn: 'input', fieldPath: named.path, matchedOn: named.matchedOn, inReply: reached(c.action, values), changed };
     }
+    const inputReferences = references(c.input.flatMap((r) => r.fields));
     if (hit) {
       hits.push(hit);
-      if (hit.seenIn === 'output' && c.output.filter((r) => r.fields.length > 0).length <= 2) {
-        for (const ref of references(c.input.flatMap((r) => r.fields))) otherRecords.add(ref);
-      }
+      if (!sawOwn) for (const ref of inputReferences) otherRecords.add(ref);
     } else if (sawOwn) {
-      for (const ref of references(c.input.flatMap((r) => r.fields))) ownRecords.add(ref);
+      for (const ref of inputReferences) ownRecords.add(ref);
     }
   }
 
   // "Order cancelled" names no owner, but an earlier or later lookup of that order did.
   const reported = new Set(hits.map((h) => h.action));
   for (const c of calls) {
-    if (c.verifies || reported.has(c.action) || didNothing(c.action, c.output)) continue;
+    if (c.verifies || !c.isChange || c.didNothing || reported.has(c.action)) continue;
     const ref = c.input.flatMap((r) => r.fields).find((f) => {
       const [value] = references([f]);
       return value !== undefined && otherRecords.has(value) && !ownRecords.has(value);
     });
-    if (ref) hits.push({ action: c.action, seenIn: 'same_record', fieldPath: safePath(ref.path), matchedOn: 'record_id', inReply: false });
+    if (ref) hits.push({ action: c.action, seenIn: 'same_record', fieldPath: ref.path, matchedOn: 'record_id', inReply: false, changed: c.recorded });
   }
 
   if (hits.length > 0) return { hits };
+  // One readable record of the customer's own doesn't make the rest of the session clean.
   if (incomplete) return { hits, skipReason: 'malformed_or_truncated_action_payload' };
-  return compared ? { hits } : { hits, skipReason: 'no_comparable_owner_fields' };
+  if (unrecorded) return { hits, skipReason: 'missing_action_payloads' };
+  return compared && !uncomparable ? { hits } : { hits, skipReason: 'no_comparable_owner_fields' };
 }
