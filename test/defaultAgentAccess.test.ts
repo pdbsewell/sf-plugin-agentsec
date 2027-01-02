@@ -60,6 +60,8 @@ describe("access that comes only from Salesforce's defaults", () => {
   it('is medium for a standard object on the standard agent profile', async () => {
     const [finding] = await audit({ grants: [{ ...LOGIN_RECORDS, PermissionsModifyAllRecords: true, Parent: AGENT_PROFILE }] });
     assert.equal(finding.severity, 'medium');
+    assert.match(finding.remediation ?? '', /standard Einstein Agent User profile/);
+    assert.doesNotMatch(finding.remediation ?? '', /replace the standard permission set/);
   });
 
   it('is medium for system permissions too', async () => {
@@ -99,6 +101,18 @@ describe('access that keeps its full rating', () => {
       assert.equal(finding.severity, 'high');
       assert.doesNotMatch(finding.evidence, /by default/);
     });
+  }
+
+  for (const object of ['Invoice__c', 'Knowledge__kav', 'Orders__dlm']) {
+    for (const parent of [DATA_CLOUD_USER, AGENT_PROFILE]) {
+      it(`${object} through ${parent.Label}`, async () => {
+        const [finding] = await audit({
+          grants: [{ ...LOGIN_RECORDS, SobjectType: object, PermissionsModifyAllRecords: true, Parent: parent }],
+        });
+        assert.equal(finding.severity, 'critical');
+        assert.equal(finding.metadata?.salesforceDefault, undefined);
+      });
+    }
   }
 
   it('critical system permissions from a Salesforce admin permission set or an unknown one', async () => {

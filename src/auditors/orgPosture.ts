@@ -63,7 +63,9 @@ function capDefaultAccess(severity: Severity, isDefault: boolean): Severity {
 
 const DEFAULT_ACCESS_EVIDENCE = '. This comes from access that Salesforce gives agent users by default, not from this org\'s own setup';
 const DEFAULT_ACCESS_REMEDIATION =
-  'Salesforce\'s standard permission sets and agent profile can\'t be edited. If the agent doesn\'t need this access, replace the standard permission set with a custom one that grants only what its actions use, and test the agent afterwards.';
+  'This is one of Salesforce\'s standard permission sets. If the agent doesn\'t need this access, replace the standard permission set with a custom one that grants only what its actions use, and test the agent afterwards.';
+const DEFAULT_PROFILE_REMEDIATION =
+  'This access is part of Salesforce\'s standard Einstein Agent User profile, so changing the agent\'s permission sets doesn\'t remove it. Take it into account when you decide what the agent\'s actions may do, and check that they don\'t use this object unless they need to.';
 
 const PLATFORM_METADATA_PREFIXES = [
   'AbnExperiment', 'Activation', 'Actv', 'CalculatedAffinity',
@@ -262,10 +264,9 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
       ].filter(Boolean);
       const isBroadAll = Boolean(o.PermissionsModifyAllRecords || o.PermissionsViewAllRecords);
       const parent = (o.Parent as Record<string, unknown> | null | undefined) ?? {};
-      // A custom object on the standard agent profile was put there by the org.
-      const isDefault =
-        isDefaultAgentPermissionSet(parent) ||
-        (parent.IsCustom === false && agentProfileIds.has(String(parent.ProfileId ?? '')) && !sobject.includes('__'));
+      const onAgentProfile = parent.IsCustom === false && agentProfileIds.has(String(parent.ProfileId ?? ''));
+      // Salesforce can't grant access to an object the org created, so that is never a default.
+      const isDefault = !sobject.includes('__') && (onAgentProfile || isDefaultAgentPermissionSet(parent));
       findings.push({
         ruleId: 'ORG-A2',
         layer: 'org',
@@ -277,7 +278,9 @@ export async function auditOrgPosture(client: OrgClient): Promise<OrgPostureResu
         location: `org:${client.username}/ObjectPermissions/${sobject}`,
         evidence: `PermissionSet '${psLabel}' grants ${ops.join(', ')} on ${sobject}${isDefault ? DEFAULT_ACCESS_EVIDENCE : ''}`,
         remediation: isDefault
-          ? DEFAULT_ACCESS_REMEDIATION
+          ? onAgentProfile
+            ? DEFAULT_PROFILE_REMEDIATION
+            : DEFAULT_ACCESS_REMEDIATION
           : 'Least-privilege the agent running user to only the objects and operations its actions explicitly need; remove ViewAllRecords/ModifyAllRecords.',
         metadata: { sobject, permissionSet: psLabel, ops, ...(isDefault ? { salesforceDefault: true } : {}) },
       });
