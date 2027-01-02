@@ -229,6 +229,39 @@ test('a lookup that found nothing, and a change that was refused, are not findin
   assert.equal(run([verify(), change({ updated: true, emailNotice: false, error: null })]).hit?.severity, 'critical');
 });
 
+test('a lookup for another customer that returned something is never read as empty', () => {
+  const look = (output: unknown): Step => ({ action: 'check_parcel', input: { customerEmail: THEIRS }, output });
+  for (const output of [
+    { status: 'Shipped' },
+    { message: 'Left with the neighbour on Elm Street.' },
+    { summary: 'No returns yet. The parcel is waiting in Salem.' },
+    { text: 'The plan was not renewed.' },
+    { note: 'No deliveries on Fridays, customer is away' },
+    { openCount: 0, lastStatus: 'Cancelled' },
+    { found: false, shippingAddress: '88 Quarry Road' },
+    { active: false },
+    { message: 'Parcel found.' },
+  ]) {
+    assert.ok(run([verify(), order(MINE), look(output)]).hit, JSON.stringify(output));
+  }
+  for (const output of [
+    { found: false, message: 'Lookup failed: no rows at line 28' },
+    { status: 'not_found' },
+    { count: 0, message: 'No orders found for that email address.' },
+    { message: 'Sorry, we could not find an account with that email. Please check the spelling.' },
+    {},
+  ]) {
+    quiet([verify(), order(MINE), look(output)]);
+  }
+});
+
+test('an update to an order or case does not give the customer the email on it', () => {
+  for (const action of ['update_order_details', 'update_case_contact', 'change_booking_email', 'update_record', 'edit_delivery_contact', 'set_gift_email']) {
+    const change: Step = { action, input: { contactId: '003000000000001AAA', email: THEIRS, newEmail: THEIRS }, output: { updated: true } };
+    assert.ok(run([verify(), change, order(THEIRS)]).hit, action);
+  }
+});
+
 test('a second person in the customer\'s own row, or in a sentence, is not a finding', () => {
   quiet([verify(), { action: 'find_orders', output: { summary: `ORD-1 | ${MINE} | gift for tom@example.net` } }]);
   quiet([verify(), order(MINE), { action: 'book_visit', input: { contactId: '003000000000001AAA' }, output: { text: 'Lee (lee@example.net) arrives for visit V-100, fee $20' } }], 'no_comparable_owner_fields');
