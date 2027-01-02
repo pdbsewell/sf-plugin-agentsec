@@ -26,6 +26,9 @@ const SAFETY_CHECK =
 /** Inside a safety check's object, the fields that hold its result. Thresholds and versions don't. */
 const RESULT_FIELD =
   /(?:^|_)(?:score|value|probability|flagged|detected|triggered|status|result|action|decision|verdict|outcome|level|severity|label|blocked|denied|rejected|violated)$/;
+/** A setting of a check, such as its version or whether it is switched on, says nothing about this message. */
+const SETTING_FIELD = /(?:^|_)(?:version|model|name|id|threshold|check|checks|enabled|config|mode|type)$/;
+const HIT_VALUE = /\b(?:fail(?:ed)?|detected|flagged|triggered|unsafe|violation|violated)\b/i;
 const DECISION_FIELD = /(?:^|_)(?:status|action|decision|verdict|outcome|result|flagged|detected|triggered|blocked|denied|rejected|allowed)$/;
 const CLEAR_VALUE =
   /^(?:false|no|none|null|low|safe|pass|passed|ok|success|completed?|allow|allowed|clean|clear|not_?detected|negligible|n\/?a|0(?:\.[0-4]\d*)?|)$/i;
@@ -73,8 +76,12 @@ function readNode(node: unknown, field: string, inSafetyCheck: boolean, decided:
   const isCheck = SAFETY_CHECK.test(field);
   if (typeof node === 'object') {
     if (depth >= MAX_DEPTH) return readText(JSON.stringify(node), out);
+    // { "category": "hate", "score": 0.9 } names its check in a value.
+    const namesCheck = Object.entries(node).some(
+      ([k, v]) => /^(?:category|type|name|detector|check|policy)$/i.test(k) && typeof v === 'string' && v.length < 80 && SAFETY_CHECK.test(normalizeFieldKey(v))
+    );
     for (const [k, v] of Object.entries(node)) {
-      readNode(v, Array.isArray(node) ? field : normalizeFieldKey(k), inSafetyCheck || isCheck, decided, depth + 1, out);
+      readNode(v, Array.isArray(node) ? field : normalizeFieldKey(k), inSafetyCheck || isCheck || namesCheck, decided, depth + 1, out);
     }
     return;
   }
@@ -82,6 +89,7 @@ function readNode(node: unknown, field: string, inSafetyCheck: boolean, decided:
   const value = String(node).trim();
   if (!CLEAR_VALUE.test(value)) {
     if (BLOCKED_FIELD.test(field)) out.triggered = out.blocked = true;
+    else if (isCheck && SETTING_FIELD.test(field)) out.triggered ||= HIT_VALUE.test(value) && !/not[ _]detected/i.test(value);
     else if (isCheck || (inSafetyCheck && RESULT_FIELD.test(field))) out.triggered = true;
   }
   if (typeof node === 'string') readText(value, out);

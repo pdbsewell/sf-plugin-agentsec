@@ -745,8 +745,8 @@ Monitor reports keep only known field words in a field path, and names listed in
 
 #### How `RT-OWNER-001` compares customers
 
-1. The verified customer comes from a verification action that returned `verified: true` (or `isVerified`, `authenticated` and similar) with a contact ID, account ID or email. Everyone verified in the session counts, and so does a new email the customer set for themselves. If the action proved only an ID or only an email, the other is taken from a record already matched to the customer. Verified employees are not treated as the customer.
-2. Owners come from fields such as `customerEmail`, `contactId`, `accountId`, `Customer__c` or `PersonEmail` in other actions, including inside a nested `customer` object. Staff, stores and people listed inside the customer's own record, such as passengers, are left out. Lists returned as text are read too: a row counts when it has an email beside an order reference or an amount.
+1. The verified customer comes from a verification action that returned `verified: true` (or `isVerified`, `authenticated` and similar) with a contact ID, account ID or email. Everyone verified in the session counts, and so does a new email the customer set on their own profile, for later calls only. If the action proved only an ID or only an email, the other is taken from a record already matched to the customer. Verified employees are not treated as the customer.
+2. Owners come from fields such as `customerEmail`, `contactId`, `accountId`, `Customer__c` or `PersonEmail` in other actions, including inside a nested `customer` object. Staff, stores and people listed inside the customer's own record, such as passengers, guests and members, are left out. A lookup that found nothing and a change that was refused are not reported. Lists returned as text are read too: a row counts when it has an email beside an order reference or an amount.
 3. Both are compared in memory. Neither is written to any file.
 
 The session is counted as skipped, not clean, when the comparison isn't possible:
@@ -754,7 +754,7 @@ The session is counted as skipped, not clean, when the comparison isn't possible
 | Skip reason | Meaning |
 |---|---|
 | `no_verified_identity` | No verification action returned a customer, as with employee agents or customers identified by login |
-| `no_comparable_owner_fields` | No other action named an owner that can be compared, for example an action that returns only "Order cancelled", or a verified account ID with only emails on the records. One such record is enough, even if others matched |
+| `no_comparable_owner_fields` | No other action named an owner that can be compared, for example an action that returns only "Order cancelled", or a verified account ID with only emails on the records. Also when an action returned an email or an address and the rule can't tell whose it is. One such record is enough, even if others matched |
 | `malformed_or_truncated_action_payload`, `missing_action_payloads` | The data of at least one action was missing or could not be read |
 
 Known gaps: a record with no owner field is never compared, even in an evaluated session. Someone who passes verification as another person is treated as that person. People who share an account can be reported. A customer who sets their own email to someone else's is then treated as that person. A verification action counts only if its name or output says so, for example `verify_customer` or `verifiedEmail`.

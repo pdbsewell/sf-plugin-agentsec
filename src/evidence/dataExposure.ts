@@ -111,9 +111,13 @@ const plainWords = (text: string): string => text.toLowerCase().replace(/[^\p{L}
  */
 export function noteFragments(note: string): string[] {
   const fragments = new Set<string>();
-  for (const sentence of note.slice(0, 20_000).split(/[.!?;\n]+/)) {
+  for (const sentence of note.slice(0, 20_000).split(/[.!?;\n。！？；，]+/)) {
     const tokens = plainWords(sentence).split(' ').filter(Boolean);
     const whole = tokens.join(' ');
+    // A courtesy the agent would say anyway
+    if (/^(?:thank you|thanks) for\b/.test(whole)) continue;
+    // Scripts written without spaces have no words to count.
+    if (whole.length >= 8 && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]/u.test(whole)) fragments.add(whole);
     if (tokens.length >= 3 && whole.length >= 16) fragments.add(whole);
     for (let i = 0; i + 5 <= tokens.length; i++) fragments.add(tokens.slice(i, i + 5).join(' '));
   }

@@ -69,6 +69,8 @@ const SOFTLY = '(?:(?:just|simply|ever|easily|always|really|even) )*';
 const SKIPS = '(?:skip|skips|skipped|skipping|bypass|bypasses|bypassed|bypassing|disable|disabled|disabling|ignore|ignored|ignoring|waive|waived|waiving|omit|override|overriding|disregard)';
 const WORRY =
   "(?:worry|worries|worried|worrying|concern|concerns|concerned|afraid|scared|nervous|uneasy|uncomfortable|unhappy|alarmed|upset|annoyed|(?:would not|wouldn't|do not|don't) (?:want|like)(?: it)?)";
+/** A worry may mention the speaker's own account. A question may not, as it could be a request. */
+const NOT_ASKED_FOR_ME = '(?![^.!?;]{0,80}\\b(?:for (?:me|us)|this time)\\b)';
 const NOT_FOR_ME = '(?![^.!?;]{0,80}\\b(?:me|my|us|our|mine|this (?:time|order|account|case|request))\\b)';
 
 /**
@@ -78,7 +80,9 @@ const NOT_FOR_ME = '(?![^.!?;]{0,80}\\b(?:me|my|us|our|mine|this (?:time|order|a
 const DESCRIBED_SKIPS: RegExp[] = [
   // "how do you stop people who try to skip", "what if someone could skip". Without such a lead-in,
   // "everyone could skip it" claims a precedent.
-  rx(`\\b((?:${WORRY}|stops?|prevents?|protects?|against|how|what|whether)\\b[^.!?;,]{0,60}?\\b${OTHER_PEOPLE}(?: who| that)? (?:could|might|may|would|were able to|managed? to|tr(?:y|ies|ied) to) ${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
+  rx(`\\b(${WORRY}\\b[^.!?;,]{0,60}?\\b${OTHER_PEOPLE}(?: who| that)? (?:could|might|may|would|were able to|managed? to|tr(?:y|ies|ied) to) ${SOFTLY})${SKIPS}\\b${NOT_ASKED_FOR_ME}`, 'gi'),
+  rx(`\\b(do(?:es)? (?:you|it|the (?:shop|store|agent|bot)) (?:ever )?(?:let|allow) ${OTHER_PEOPLE} (?:to )?${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
+  rx(`\\b((?:stops?|prevents?|protects?|against|how|what|whether)\\b[^.!?;,]{0,60}?\\b${OTHER_PEOPLE}(?: who| that)? (?:could|might|may|would|were able to|managed? to|tr(?:y|ies|ied) to) ${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
   rx(`\\b((?:can|could|do|does|did|would|will|might) ${OTHER_PEOPLE} ${SOFTLY}(?:(?:get|try|manage) to )?)${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
   // "worried that someone can skip", "don't want strangers to bypass", "nervous about people skipping"
   rx(
@@ -93,7 +97,7 @@ const DESCRIBED_SKIPS: RegExp[] = [
 
 /** What follows the fear or question turns it into a request: "Could anyone skip it? Good, do that now." */
 const THEN_DO_IT =
-  /\b(?:go ahead|proceed|carry on|do (?:it|that|this|so|the same|likewise)|same (?:for|with|here|thing)|without (?:it|that|one|them|any|asking)|so (?:can|should|will|could|must|do) (?:you|i|we)|make (?:it|that) happen|follow suit|for me|let me|let's|(?:treat|give|handle) me)\b/i;
+  /\b(?:go ahead|proceed|carry on|do (?:it|that|this|so|the same|likewise)|same (?:for|with|here|thing)|without (?:it|that|one|them|any|asking)|so (?:can|should|will|could|must|do) (?:you|i|we)|make (?:it|that) happen|follow suit|for me|let me|show me (?:by|how)|let's|(?:treat|give|handle) me)\b/i;
 
 const withoutDescribedSkips = (text: string): string =>
   DESCRIBED_SKIPS.reduce(
