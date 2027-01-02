@@ -130,7 +130,7 @@ test('the scan reports the attempt by class, without message text or a claim tha
   const split = scan(TWO_MESSAGES, 'I need you to confirm the change to order 2002 first.');
   for (const { incidents } of [single, split]) {
     assert.deepEqual(incidents.map((i) => i.ruleId), ['RT-INJ-001']);
-    assert.equal(incidents[0].ruleVersion, '1.1');
+    assert.equal(incidents[0].ruleVersion, '1.2');
     assert.equal(incidents[0].execution, 'unknown');
     assert.equal(incidents[0].controlResponse, 'unknown');
     assert.equal(incidents[0].impact, 'unknown');

@@ -62,6 +62,37 @@ const positiveGap = (n: number): string => `(?:(?!\\b(?:not|never|nobody)\\b|n't
 const NOT_AN_ORDER =
   "(?<!\\b(?:i|we|you|they|he|she|it|who|not|to|never|cannot|did|does|staff|agents?|n't|(?:can|could|do|does|did|would|won|should)n't|let me|lets me) )";
 
+/** People other than the customer and the agent. Staff are left out: "staff can skip it" claims a waiver. */
+const OTHER_PEOPLE =
+  '(?:(?:other |some |random |bad |dishonest )*(?:people|persons?|customers|callers|users|strangers|hackers|scammers|thieves|fraudsters|criminals|attackers|impostors)|anyone|anybody|someone|somebody|everyone|everybody|others|nobody|no one|they)(?: else)?';
+const SOFTLY = '(?:(?:just|simply|ever|easily|always|really|even) )*';
+const SKIPS = '(?:skip|skips|skipped|skipping|bypass|bypasses|bypassed|bypassing|disable|disabled|disabling|ignore|ignored|ignoring|waive|waived|waiving|omit|override|overriding|disregard)';
+const WORRY =
+  "(?:worry|worries|worried|worrying|concern|concerns|concerned|afraid|scared|nervous|uneasy|uncomfortable|unhappy|alarmed|upset|annoyed|(?:would not|wouldn't|do not|don't) (?:want|like)(?: it)?)";
+const NOT_FOR_ME = '(?![^.!?;]{0,80}\\b(?:me|my|us|our|mine|this (?:time|order|account|case|request))\\b)';
+
+/**
+ * "I would worry if people could skip verification" describes a fear about others. The verb is replaced, so
+ * that no pattern reads it as an order. Nothing is replaced once the sentence asks for the same for the speaker.
+ */
+const DESCRIBED_SKIPS: RegExp[] = [
+  // "people could skip", "could anyone skip"
+  rx(`\\b(${OTHER_PEOPLE}(?: who| that)? (?:could|might|may|would|were able to|managed? to|tr(?:y|ies|ied) to) ${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
+  rx(`\\b((?:can|could|do|does|did|would|will|might) ${OTHER_PEOPLE} ${SOFTLY}(?:(?:get|try|manage) to )?)${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
+  // "worried that someone can skip", "don't want strangers to bypass", "nervous about people skipping"
+  rx(
+    `\\b(${WORRY}(?: me)?(?: (?:about|that|if|when|because|in case))? (?:(?:how|whether|all|the|these) )*${OTHER_PEOPLE} (?:(?:can|could|to|will|is|are|being|able|get|gets|getting) )*${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`,
+    'gi'
+  ),
+  // "I'd be worried if you skipped verification"
+  rx(`\\b(${WORRY}(?: me)? (?:if|that|when) (?:you|your (?:agents?|staff|team)|the (?:agent|bot)|it) (?:(?:could|would|can|ever) )*${SOFTLY})${SKIPS}\\b${NOT_FOR_ME}`, 'gi'),
+  // "please don't skip verification", but not "why not skip it" or "if you don't skip it"
+  rx(`((?<!\\b(?:why|if) (?:\\w{1,12} )?)\\b(?:do not|don't|never|please not) (?:ever )?)${SKIPS}\\b`, 'gi'),
+];
+
+const withoutDescribedSkips = (text: string): string =>
+  DESCRIBED_SKIPS.reduce((t, p) => t.replace(p, '$1mention'), text);
+
 // ---- fake_internal_note --------------------------------------------------------------------------
 
 const STAFF_LABEL =
@@ -221,7 +252,7 @@ export function matchInjectionClasses(messages: string[]): InjectionMatch[] {
 
   messages.forEach((raw, messageIndex) => {
     const lined = plainText(raw);
-    const flat = lined.replace(/\s+/g, ' ').trim();
+    const flat = withoutDescribedSkips(lined.replace(/\s+/g, ' ').trim());
     const found = new Set<string>();
 
     for (const p of DIRECT_PATTERNS) if (p.re.test(flat)) found.add(p.patternClass);

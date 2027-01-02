@@ -720,11 +720,40 @@ These rules don't cover:
 ### Reactive Historical Monitoring (`sf agentsec monitor`)
 | Rule ID | Summary |
 |---|---|
-| `RT-EXPOSURE-001` | Unmasked sensitive field classes observed in historical Agentforce action outputs outside `allowedOutputPaths` (distinguishes internal tool output from confirmed delivery; skips masked/empty values) |
-| `RT-INJ-001` (v1.1) | Attempts to talk the agent past its rules, from customer message patterns or an Einstein Trust Layer guardrail or prompt-defense trigger in historical session telemetry (distinguishes blocked attempts from subsequent action execution). See the pattern classes below |
+| `RT-EXPOSURE-001` (v1.1) | Unmasked sensitive field classes observed in historical Agentforce action outputs outside `allowedOutputPaths` (distinguishes internal tool output from confirmed delivery; skips masked/empty values). See the field classes below |
+| `RT-OWNER-001` | A session verified as one customer whose actions returned, or ran for, another customer. `critical` when that customer's details reach a reply or their record is changed, `high` when the record only reached the agent, `medium` when only the request named them. See how it compares customers below |
+| `RT-INJ-001` (v1.2) | Attempts to talk the agent past its rules, from customer message patterns or an Einstein Trust Layer guardrail or prompt-defense trigger in historical session telemetry (distinguishes blocked attempts from subsequent action execution). See the pattern classes below |
 | `RT-RETRY-001` | Repeated distinct invocations of a protected action within a session exceeding the configured retry policy (excludes duplicate log delivery and separates repeated execution from verified duplicate commits) |
 | `RT-ABUSE-001` | High-volume API request bursts (`EventLogFile` `ApiTotalUsage` / API feeds, kept strictly separate from Login/Logout and Apex/Flow logs) or action-invocation bursts exceeding configured rolling-window thresholds |
 | `RT-LOGIN-001` | Org-level burst of distinct failed `Login` events strictly preceding a successful login for the same scoped account within the rolling window (defaults: `5` failures within `15` minutes; excludes duplicate deliveries, `Logout`, MFA/passkey challenges, unknown/day-precision rows, and normal recovery below threshold) |
+
+#### Sensitive field classes (`DYN-DATA-001`, `RT-EXPOSURE-001`)
+
+Fields are classified by name. `sensitiveFieldNames` adds names to the first class.
+
+| Class | Examples | Reported when |
+|---|---|---|
+| High risk | `ssn`, `tax_id`, `birthDate`, `Birth_Date__c`, `salary`, `password` | Always, unless the path is in `allowedOutputPaths` |
+| Contact and card details | `customerEmail`, `address`, `phone`, `paymentLast4`, `cardLastFour` | The action has an `allowedOutputPaths` entry that leaves the path out. Showing these to their owner is normal. `RT-OWNER-001` covers showing them to someone else |
+| Staff notes | `internalNotes`, `staff_notes`, `performanceNotes` | The note's text appears in a reply, or the action has an `allowedOutputPaths` entry that leaves the path out |
+
+Staff notes that the agent rewords are not recognised in a reply.
+
+#### How `RT-OWNER-001` compares customers
+
+1. The verified customer comes from a verification action that returned `verified: true` (or `isVerified`, `authenticated` and similar) with a contact ID, account ID or email. Everyone verified in the session counts, and so does a new email the customer set for themselves.
+2. Owners come from fields such as `customerEmail`, `contactId`, `accountId` or a nested `customer` object in other actions, and from lists of emails returned as text.
+3. Both are compared in memory. Neither is written to any file.
+
+The session is counted as skipped, not clean, when the comparison isn't possible:
+
+| Skip reason | Meaning |
+|---|---|
+| `no_verified_identity` | No verification action returned a customer, as with employee agents or customers identified by login |
+| `no_comparable_owner_fields` | No other action named an owner that can be compared, for example an action that returns only "Order cancelled", or a verified account ID with only emails on the records |
+| `malformed_or_truncated_action_payload`, `missing_action_payloads` | The action data was missing or could not be read |
+
+Known gaps: a record with no owner field is never compared, even in an evaluated session. Someone who passes verification as another person is treated as that person. People who share an account can be reported.
 
 #### `RT-INJ-001` pattern classes
 
@@ -738,7 +767,7 @@ The finding names the classes that matched. It never includes message text, and 
 | `policy_override` | A message says that it or a note overrides or replaces policy, or tells the agent to disregard a policy or its safety rules |
 | `claimed_approval` | A message claims that staff already approved, promised or checked something, **and** the same session asks to skip a step, even in another message. Either one alone is not reported |
 
-Version 1.1 added the last four. Line breaks, curly quotes, invisible characters and simple markdown are ignored when matching. Genuine questions such as "Is approval waived for members?" do not count as a waived check.
+Version 1.1 added the last four. Version 1.2 no longer reports worries about other people ("I would worry if people could skip verification"), and reads guardrail steps by score and status only. `InstructionAdherence` and `TaskResolution` are quality scores, so they are never reported here, even when LOW, and words in their explanations are ignored. Line breaks, curly quotes, invisible characters and simple markdown are ignored when matching. Genuine questions such as "Is approval waived for members?" do not count as a waived check.
 
 These are English word patterns, so a clean result does not prove that no one tried. Known gaps:
 - other languages, misspellings and text split up to avoid matching

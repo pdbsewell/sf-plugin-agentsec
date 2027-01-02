@@ -317,6 +317,20 @@ const PLAIN_ENGLISH_RULES: Record<string, PlainEnglishRuleCopy> = {
     developerFix:
       'Enforce MFA and strict Login IP Ranges / Transaction Security policies on human and integration profiles, and rotate credentials immediately if the successful login cannot be verified as legitimate.',
   },
+  'RT-OWNER-001': {
+    whyItMatters:
+      'The agent confirmed one customer’s identity, then read or changed a record that belongs to someone else. This is how one customer gets another customer’s address, contact details or order history, and it needs no special wording, only a guessed order number.',
+    example:
+      'For example, a customer verifies with their own email, then asks about the next order number along and is told where it was delivered and whose email is on it.',
+    benignAlternative:
+      'The two people may share an account, such as a household, a business buyer and a colleague, or an authorised representative, or one person may have two email addresses on file.',
+    howToInvestigate: (sessionRef) =>
+      sessionRef
+        ? `Run \`sf agentsec monitor session -o <org> --session-id ${sessionRef}\` and compare the customer in the verification step with the owner of the record the flagged action returned.`
+        : 'Compare the customer in the verification step with the owner of the record the flagged action returned in Salesforce Session Tracing.',
+    developerFix:
+      'Pass the verified customer ID from the verification action into every lookup and change, as a value the model cannot set, and filter the Apex or Flow query by it (`WHERE Id = :orderId AND Customer__c = :verifiedCustomerId`). An instruction in the prompt is not enough.',
+  },
   'RT-EXPOSURE-001': {
     whyItMatters:
       'A backend action pulled sensitive information (such as personal details, contact info, or credentials) that is not on the approved list for this agent. Even if the agent did not repeat that data directly to the user, loading unnecessary sensitive fields into the AI’s workspace raises the risk of accidental leaks.',
