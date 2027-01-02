@@ -18,7 +18,9 @@ const DETAIL_RE = /\b(?:email(?: address)?|(?:phone|mobile|cell|telephone|fax)(?
 /** What tells several of them apart, as in Email_2__c and Phone_Home__c. */
 const WHICH_RE = / ?\d+\b|(?: (?:primary|secondary|alternate|alternative|other|home|work|personal))+$/g;
 /** An address that isn't where a person lives or gets messages, or a field that only says something about one. */
-const NOT_DETAIL_RE = /^(?:is|has|do not)\b|\b(?:ip|mac|web|website|site|url|support|office|store|branch|company)\b/;
+const NOT_DETAIL_RE = /^(?:is|has|do not)\b|\b(?:ip|mac|web|website|url)\b/;
+/** Whose address or phone it is, when it isn't a person's. */
+const BUSINESS_WORDS = new Set(['site', 'support', 'office', 'store', 'branch', 'company']);
 const PERSON_WORDS = new Set([
   'contact', 'customer', 'client', 'guest', 'patient', 'member', 'tenant', 'subscriber', 'passenger', 'traveler', 'traveller', 'student', 'donor',
   'applicant', 'claimant', 'shopper', 'buyer', 'visitor', 'person', 'people', 'individual', 'lead',
@@ -35,13 +37,15 @@ const STANDARD_DETAILS: Record<string, string[]> = {
 /** Field types that can't hold an email, phone or address. */
 const OTHER_TYPE_RE = /^(?:checkbox|date|datetime|time|number|currency|percent|picklist|multiselectpicklist|lookup|masterdetail|autonumber)$/;
 
-const hasAny = (name: string[], set: Set<string>): boolean => name.some((w) => set.has(w) || set.has(w.replace(/s$/, '')));
-const namesPerson = (name: string[]): boolean => hasAny(name, PERSON_WORDS) && !hasAny(name, PLACE_WORDS);
+const lastOf = (name: string[], set: Set<string>): number => name.map((w) => set.has(w) || set.has(w.replace(/s$/, ''))).lastIndexOf(true);
+/** The later word says what it is: a Hotel_Guest__c is a guest, and a Contact_Center__c is a center. */
+const namesPerson = (name: string[]): boolean => lastOf(name, PERSON_WORDS) > lastOf(name, PLACE_WORDS);
 /** Words of an API name, without the prefix of a package and the suffix: `npe01__HomeEmail__c` is a home email. */
 const wordsOf = (name: string): string[] => words(name.replace(/__[a-z]{1,3}$/i, '').split('__').at(-1)!);
 const namesDetail = (name: string[]): boolean => {
   const text = name.join(' ').replace(WHICH_RE, '');
-  return DETAIL_RE.test(text) && !NOT_DETAIL_RE.test(text);
+  const ofBusiness = lastOf(name, BUSINESS_WORDS) > lastOf(name, PERSON_WORDS);
+  return DETAIL_RE.test(text) && !NOT_DETAIL_RE.test(text) && !ofBusiness;
 };
 const keyOf = (s: TextSource): string => `${s.object}.${s.field}`.toLowerCase();
 

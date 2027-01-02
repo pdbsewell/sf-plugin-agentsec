@@ -95,6 +95,14 @@ describe('Contact details of anyone, next to customer text (#97)', () => {
   for (const [object, name] of [['Contact', 'npe01__HomeEmail__c'], ['hosp__Guest__c', 'hosp__Mobile_Phone__c'], ['Account', 'Home_Email__pc'], ['Patient__c', 'Email_1__c'], ['Contact', 'Email2__c'], ['Contact', 'Phone_2__c'], ['Contact', 'Email_Secondary__c']]) {
     expectLookup(`${object}.${name}`, 'medium', {}, byId(name, `c.${name}`, object));
   }
+  // The later of a person word and a place word decides
+  for (const [object, name, expected] of [
+    ['Hotel_Guest__c', 'Email__c', 'medium'], ['Clinic_Patient__c', 'Phone__c', 'medium'], ['Site_Visitor__c', 'Email__c', 'medium'], ['Program_Member__c', 'Email__c', 'medium'],
+    ['Care_Plan_Member__c', 'Email__c', 'medium'], ['Full_Time_Student__c', 'Phone__c', 'medium'], ['Case', 'Service_Contact_Email__c', 'medium'], ['Visit__c', 'Site_Contact_Phone__c', 'medium'],
+    ['Patient_Clinic__c', 'Phone__c', 'none'], ['Member_Program__c', 'Email__c', 'none'], ['Visit__c', 'Contact_Center_Phone__c', 'none'], ['Contact', 'Branch_Phone__c', 'none'],
+  ] as const) {
+    expectLookup(`${object}.${name}`, expected, {}, byId(name, `c.${name}`, object));
+  }
   expectLookup('email in a set made from the chat', 'none', {}, details('Set<String> e = new Set<String>{ r.recordId.trim() }; Contact c = [SELECT Name, Email FROM Contact WHERE Email IN :e]; o.result = c.Email;'));
   expectLookup('phone typed into a Flow', 'none', FLOW, flow('Details', lookup(equals('Phone', 'recordId'), ['Phone']) + output('Get_It.Phone')));
   expectLookup('carrier phone on a lead time', 'none', {}, byId('Carrier_Phone__c', 'c.Carrier_Phone__c', 'Lead_Time__c'));
