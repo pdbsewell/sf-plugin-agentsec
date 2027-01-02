@@ -608,7 +608,7 @@ Omit `--incident` for all eligible session findings. Org-only events lack agent 
 | `SBC-005` | Identity check relies only on details a stranger could know, such as an email address, and other actions trust its result |
 | `DYN-001` | Taint path requires dynamic behavioral verification (emits targeted payload) |
 | `NOP-001` | Record-touching action has no linked principal input. High when a service agent reads customer records with no filter, medium otherwise |
-| `INJ-001` | Customer-written text reaches a topic that can also change records, send something or read sensitive data, with no confirmation that Salesforce enforces |
+| `INJ-001` | Customer-written text reaches a topic that can also change records, send something, read sensitive data or look up anyone's contact details, with no confirmation that Salesforce enforces |
 | `APR-001` | An approval code, reference or approver's name given in the chat is accepted without looking it up |
 | `APR-002` | An action sets a record to approved without checking who approves it |
 | `IDV-001` | An action changes an email address, phone number or other field that the agent's identity check relies on, without a one-time code |
@@ -637,6 +637,8 @@ The rule reports one finding per topic. It needs both parts in the same topic:
 1. **An action returns text that customers wrote.** The rule follows the text through prompt templates (merge fields, related lists, record snapshots, and Apex and Flow data providers), Apex classes and what they call in other classes, and Flows with their subflows. Outputs marked `filter_from_agent: True` don't count, unless the instructions show them through a variable, or a variable passes them to another action that returns them.
 2. **Another action could do harm.** It changes or deletes records, sends an email or message, sends data to another system, resets a password, or reads sensitive data that isn't limited to the caller. Adding a log entry doesn't count, but changing or deleting one does. Identity checks may send a code, read identity details and note the result. Anything else that their code does counts, including a change to the person's email, phone or address. Actions that only the script runs count when customer text or the model decides their inputs or condition.
 
+   Returning a person's email, phone or address also counts, at medium, when the chat can choose whose. See below.
+
 Which fields count as customer-written:
 
 | Counts as | Fields |
@@ -652,11 +654,21 @@ The finding is high, or medium in any of these cases:
 - It isn't certain that customers write the text.
 - The text is limited to the verified customer's own records.
 - The harmful actions only open a case, task, event or lead.
+- The harmful actions only look up someone's contact details.
 - They wait for a confirmation variable that the model fills in. `require_user_confirmation: True` removes the action from the finding.
+
+**Contact details.** Many ordinary service agents look up contacts, so these lookups never make a finding high. They count when the action returns the details to the model, from contacts, leads, accounts, the contact fields of a case, and custom objects or fields named after a person, such as `Guest__c` or `Customer_Email__c`. They don't count when:
+
+- The lookup is limited to the verified customer's own record, through a linked or verified ID.
+- It only gives back the email or phone that it was searched by.
+- The action is an identity check, or sets `require_user_confirmation: True`.
+- The agent is an employee agent, where the employee's own access applies.
+
+If the action's code can't be read, its name and output names decide. Details that the code masks still count, unless the output's name says that they are masked. To clear the finding, filter on the customer's linked or verified ID, or don't return the details.
 
 If the source of an output can't be read, and the topic has a harmful action, the audit lists a coverage gap. Examples are a class, Flow or template that isn't in the project, a query built at run time, a managed package, a `ConnectApi` call, or a response from another system. A gap is also listed when a topic has customer text and an action that can't be read, such as an external service or MCP tool whose name doesn't say what it does.
 
-The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, or instructions that a customer types in the chat.
+The rule doesn't cover text read in one topic that steers an action in another, short contact fields such as a web case's `SuppliedName`, delivery addresses on orders, addresses in emails, or instructions that a customer types in the chat.
 
 #### `APR` and `IDV`: weak approval and identity checks
 

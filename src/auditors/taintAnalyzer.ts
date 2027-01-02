@@ -53,6 +53,8 @@ export interface TaintEdge {
   limitedToSignedInUser: boolean;
   /** Calls that pass chat input to code that can't be read. */
   unfollowedCalls: string[];
+  /** Queries that are not limited to the verified customer. Undefined without the class. */
+  openQueries?: OpenQuery[];
   line?: number;
 }
 
@@ -364,6 +366,7 @@ export function analyzeTaint(
   const actionTrustedControls: Record<string, boolean> = {};
   const actionLimitedToUser: Record<string, boolean> = {};
   const actionUnfollowed: Record<string, string[]> = {};
+  const actionOpenQueries: Record<string, OpenQuery[]> = {};
   const employeeAgent = program.agentType?.toLowerCase() === 'agentforceemployeeagent';
   for (const e of edges) {
     actionAnyTrusted[e.scope] ??= false;
@@ -379,6 +382,7 @@ export function analyzeTaint(
     const trustedVariables = inputs.filter((e) => e.trusted === true).flatMap((e) => apexVariablesFor(apex, e.arg));
     const reach = recordScope(apex.linked, trustedVariables, employeeAgent);
     actionUnfollowed[scope] = reach.unfollowed;
+    actionOpenQueries[scope] = reach.openQueries;
     if (actionTrustedControls[scope]) actionTrustedControls[scope] = reach.limited;
     for (const { label } of apex.linked.handOffs) {
       gaps.push({ layer: 'taint', reason: `Apex class '${apex.className}' calls '${label}', which could not be followed, so its queries and changes were not checked` });
@@ -391,6 +395,7 @@ export function analyzeTaint(
     e.trustedInputControlsSelection = actionTrustedControls[e.scope] ?? false;
     e.limitedToSignedInUser = actionLimitedToUser[e.scope] ?? false;
     e.unfollowedCalls = actionUnfollowed[e.scope] ?? [];
+    e.openQueries = actionOpenQueries[e.scope];
   }
 
   const findings: Finding[] = [];

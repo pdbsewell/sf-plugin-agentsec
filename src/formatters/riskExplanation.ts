@@ -289,11 +289,11 @@ export const RULE_EXPLANATIONS: Record<string, RuleExplanation> = {
   'INJ-001': {
     plainTitle: 'Text Written by Customers Can Steer the Agent Into a Harmful Action',
     whatItMeans:
-      'The agent reads text that customers wrote, such as a case, an email or a review, in a topic where it can also change records, send messages or read sensitive data without a confirmation step.',
+      'The agent reads text that customers wrote, such as a case, an email or a review, in a topic where it can also change records, send messages, read sensitive data or look up anyone’s contact details without a confirmation step.',
     whyItIsARisk:
       'Someone can hide instructions in that text. When the agent reads it while helping another person, it may follow them, for example by issuing a refund or sharing private data.',
     fixGuidance:
-      'Move the harmful actions to a topic that does not read customer-written text, or set `require_user_confirmation: True` on them. Check limits and ownership in the backing Apex or Flow as well.',
+      'Move the harmful actions to a topic that does not read customer-written text, or set `require_user_confirmation: True` on them. Limit lookups to the verified customer’s own record, and check limits and ownership in the backing Apex or Flow as well.',
   },
 
   'APR-001': {

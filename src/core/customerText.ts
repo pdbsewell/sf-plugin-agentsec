@@ -168,6 +168,11 @@ export class ObjectSchema {
     return this.fields.get(object.toLowerCase()) ?? [];
   }
 
+  /** Type of a field that the project defines, in lower case. */
+  public typeOf(object: string, field: string): string | undefined {
+    return this.types.get(`${object}.${field}`.toLowerCase());
+  }
+
   /** Every field of the object that holds customer-written text. */
   public textOf(object: string): TextSource[] {
     const key = object.toLowerCase();
@@ -188,7 +193,7 @@ export class ObjectSchema {
     if (listed(STANDARD_POSSIBLE)) return 'possible';
     if (!/__c$/i.test(field)) return undefined;
 
-    const type = this.types.get(`${object}.${field}`.toLowerCase());
+    const type = this.typeOf(object, field);
     const long = type !== undefined && LONG_TYPES.has(type);
     if (type !== undefined && !long && type !== 'text') return undefined;
     const ofField = words(field.replace(/__c$/i, ''));

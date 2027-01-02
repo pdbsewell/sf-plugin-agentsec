@@ -11,6 +11,7 @@ import { originalNames } from '../core/apexCalls.js';
 import { argumentsAt } from '../core/apexScope.js';
 import { Value } from '../core/apexText.js';
 import { isConfirmationVar } from '../core/callerReach.js';
+import { ContactLookups } from '../core/contactDetails.js';
 import type { TextSource } from '../core/customerText.js';
 import type { TextSources } from '../core/textSources.js';
 import type { AuditGap, Finding } from '../types.js';
@@ -26,6 +27,8 @@ interface Harm {
   minor?: boolean;
   /** Part of checking who someone is: sending a code, noting the result or looking up who they are. */
   verifies?: boolean;
+  /** Only hands back someone's contact details, which many ordinary service agents do. */
+  contact?: boolean;
 }
 
 interface Harms {
@@ -332,6 +335,38 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
     Object.values(use.args).some((a) => a.trim() === '...') ||
     [...`${Object.values(use.args).join(' ')} ${use.condition ?? ''}`.matchAll(/@variables\.(\w+)/g)].some((m) => steerable.has(m[1]));
 
+  /** Topics where the model sees results of this call, with those results. */
+  const seenIn = (use: ProgramActionUse, action: ProgramAction, results: Map<string, Value>): Array<{ topic: string; values: Value[] }> => {
+    const all = [...results];
+    const seen = [{ topic: topicOf(use), values: all.filter(([name]) => !action.outputsDef?.[name]?.hidden).map(([, value]) => value) }];
+    // An output that is kept from the model can still be shown to it through a variable
+    for (const { variable, output } of keptFrom(use)) {
+      const values = all.filter(([name]) => name.toLowerCase() === output.toLowerCase()).map(([, v]) => v);
+      for (const [topic, shown] of Object.entries(program.shownVariables)) if (shown.includes(variable)) seen.push({ topic, values });
+    }
+    return seen;
+  };
+  const contacts = new ContactLookups(sources);
+  /** Looks up contact details of whoever the chat names. Employees see these records with their own access anyway. */
+  const contactHarm = (use: ProgramActionUse, action: ProgramAction): Harm[] => {
+    const inputs = edgesOf(use);
+    if (employeeAgent || isVerification(action) || inputs.some((e) => e.trustedInputControlsSelection)) return [];
+    const fixed = (source: string): boolean => {
+      const variable = /^@variables\.(\w+)$/.exec(source.trim())?.[1];
+      return variable ? program.variables[variable]?.kind === 'fixed' : /^(?:"[^"]*"|'[^']*'|-?\d+(?:\.\d+)?|true|false|none)$/i.test(source.trim());
+    };
+    const details = contacts.of(
+      {
+        action,
+        chosenInChat: inputs.some((e) => e.trusted !== true && !fixed(e.source)),
+        trustedInputs: inputs.filter((e) => e.trusted === true).map((e) => e.arg),
+        openQueries: inputs[0]?.openQueries,
+      },
+      (results) => seenIn(use, action, results).flatMap((s) => s.values)
+    );
+    return details.length > 0 ? [{ does: `returns contact details of anyone it is asked for (${details.slice(0, 4).join(', ')})`, contact: true }] : [];
+  };
+
   const readers = new Map<string, Reader[]>();
   for (const { use, action, results } of reads) {
     const own = !employeeAgent && edgesOf(use).some((e) => e.trustedInputControlsSelection);
@@ -340,13 +375,7 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
       const unread = unique(values.flatMap((v) => [...v.unread]));
       if (found.length + unread.length > 0) readers.set(topic, [...(readers.get(topic) ?? []), { use, sources: found, unread, own }]);
     };
-    const all = [...results];
-    note(topicOf(use), all.filter(([name]) => !action.outputsDef?.[name]?.hidden).map(([, value]) => value));
-    // An output that is kept from the model can still be shown to it through a variable
-    for (const { variable, output } of keptFrom(use)) {
-      const value = all.filter(([name]) => name.toLowerCase() === output.toLowerCase()).map(([, v]) => v);
-      for (const [topic, shown] of Object.entries(program.shownVariables)) if (shown.includes(variable)) note(topic, value);
-    }
+    for (const { topic, values } of seenIn(use, action, results)) note(topic, values);
   }
 
   const findings: Finding[] = [];
@@ -361,7 +390,8 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
         const confirmed = confirmation(action, use);
         if (confirmed === 'yes') return [];
         const readsOnlyOwn = edgesOf(use).some((e) => e.trustedInputControlsSelection || e.limitedToSignedInUser);
-        const { found: harms, unread } = harmFinder.of(action, readsOnlyOwn, employeeAgent);
+        const { found, unread } = harmFinder.of(action, readsOnlyOwn, employeeAgent);
+        const harms = found.length > 0 ? found : contactHarm(use, action);
         if (harms.length === 0 && unread) unknown.set(action, unread);
         return harms.length > 0 ? [{ use, action, harms, confirmed }] : [];
       });
@@ -389,8 +419,12 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
     if (withText.length === 0) continue;
 
     const steered = harmful.filter((h) => withText.some((r) => definitionOf(program, r.use) !== h.action));
-    const serious = steered.some((h) => !h.confirmed && h.harms.some((x) => !x.minor));
-    const outsider = withText.some((r) => !r.own && r.sources.some((s) => s.author === 'customer'));
+    // Contact lookups never raise the rating, also not through the texts that only they pair up with
+    const weighed = steered.filter((h) => h.harms.some((x) => !x.contact));
+    const serious = weighed.some((h) => !h.confirmed && h.harms.some((x) => !x.minor));
+    const outsider = withText.some(
+      (r) => !r.own && r.sources.some((s) => s.author === 'customer') && weighed.some((h) => h.action !== definitionOf(program, r.use))
+    );
     const read = unique(withText.map((r) => `${r.use.action} returns ${unique(r.sources.map((s) => `${s.object}.${s.field}`)).slice(0, 5).join(', ')}`));
     const does = unique(steered.map((h) => `${h.use.action} ${unique(h.harms.map((x) => x.does)).slice(0, 4).join(' and ')}`));
     const notes = [
@@ -399,6 +433,8 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
       ...(steered.some((h) => h.confirmed) ? ['the model records the confirmation itself, so the text could steer that too'] : []),
     ];
     const actions = unique(steered.map((h) => h.use.action));
+    const lookups = unique(steered.filter((h) => h.harms.every((x) => x.contact)).map((h) => h.use.action));
+    const limit = lookups.length > 0 ? `Limit ${lookups.join(', ')} to the verified customer’s own record, or return only what the agent needs. ` : '';
     findings.push({
       ruleId: 'INJ-001',
       layer: 'taint',
@@ -408,7 +444,7 @@ export function auditCustomerText(program: ProgramModel, sources: TextSources, e
       file: program.file,
       line: withText[0].use.line,
       evidence: `In topic '${topic}', ${read.join('; ')}. In the same topic, ${does.join('; ')}, with no confirmation that Salesforce enforces${notes.length > 0 ? ` (${notes.join('; ')})` : ''}`,
-      remediation: `Move ${actions.join(', ')} to a topic that does not read this text, or set \`require_user_confirmation: True\` on each. Also check limits and ownership in the code behind them, because the text can ask for anything the action allows.`,
+      remediation: `${limit}${limit ? 'Otherwise, move' : 'Move'} ${actions.join(', ')} to a topic that does not read this text, or set \`require_user_confirmation: True\` on each. Also check limits and ownership in the code behind them, because the text can ask for anything the action allows.`,
       metadata: { topic, readers: unique(withText.map((r) => r.use.action)), actions, sources: unique(withText.flatMap((r) => r.sources.map((s) => `${s.object}.${s.field}`))) },
     });
   }
